@@ -17,9 +17,15 @@ Lines had the same gap for parallel circuits: ANDES took one circuit, so the tem
 instead of 1.030 pu. A line of n circuits now has 1/n of the impedance and n times the charging
 and conductance, as in the load flow.
 
+The transformer magnetising branch (pfe_kw, i0_percent) was left out of ANDES altogether, which
+put every bus of the template up to 1.8e-4 pu away from the load flow. It is now referred to the
+LV bus like the impedance, times the parallel count, and placed as in the load flow's T model
+(leakage impedance split half and half around it), which is an exact pi for that even split.
+
 The test network has off-nominal ratings on both windings, taps on the HV and the LV side, a
 tap_neutral that is not 0, two parallel transformer units, a tap that also turns the phase in a
-meshed part of the network, and a 20 kV cable of two parallel circuits in that mesh. The ANDES
+meshed part of the network, a 20 kV cable of two parallel circuits in that mesh, and iron losses
+and a no-load current on every transformer. The ANDES
 power flow must give the pandapower bus voltages (magnitude and angle), and a Transient Stability
 run without events must start, and stay, at them.
 
@@ -43,9 +49,11 @@ import andes_electrisim as ae  # noqa: E402
 
 CLIENT = app.app.test_client()
 
-# Both power flows solve the same equations to their own tolerance (they agree to ~1e-8 pu).
-V_TOL_PU = 1e-4
-A_TOL_DEG = 0.01
+# Both power flows solve the same equations to their own tolerance (they agree to ~3e-9 pu,
+# 1e-7 deg). The limits are tight on purpose: a second-order slip in the branch model, such as the
+# magnetising branch as a pi instead of the load flow's T, moves a bus by ~6e-6 pu, 7e-4 deg.
+V_TOL_PU = 1e-6
+A_TOL_DEG = 1e-4
 
 BUSES = [
     ("mxCell_b110", "Grid 110 kV", 110),
@@ -61,14 +69,14 @@ def bus(k, name, label, vn):
     return {"typ": f"Bus{k}", "name": name, "id": name, "vn_kv": str(vn), "userFriendlyName": label}
 
 
-def trafo(k, label, hv, lv, sn, vn_hv, vn_lv, vk, vkr, **tap):
+def trafo(k, label, hv, lv, sn, vn_hv, vn_lv, vk, vkr, pfe_kw, i0_percent, **fields):
     el = {"typ": f"Transformer{k}", "name": f"mxCell_t{k}", "id": f"t{k}", "userFriendlyName": label,
           "hv_bus": hv, "lv_bus": lv, "sn_mva": str(sn), "vn_hv_kv": str(vn_hv), "vn_lv_kv": str(vn_lv),
-          "vk_percent": str(vk), "vkr_percent": str(vkr), "pfe_kw": "0", "i0_percent": "0",
+          "vk_percent": str(vk), "vkr_percent": str(vkr), "pfe_kw": str(pfe_kw), "i0_percent": str(i0_percent),
           "vector_group": "Yy", "shift_degree": "0", "parallel": "1", "tap_side": "hv", "tap_pos": "0",
           "tap_neutral": "0", "tap_min": "-10", "tap_max": "10", "tap_step_percent": "1.5",
           "tap_step_degree": "0", "tap_changer_type": "Ratio", "in_service": "true"}
-    el.update({key: str(value) for key, value in tap.items()})
+    el.update({key: str(value) for key, value in fields.items()})
     return el
 
 
@@ -96,24 +104,26 @@ def elements(t2_tap=None):
         {"typ": "External Grid0", "name": "mxCell_eg", "id": "eg", "bus": "mxCell_b110", "vm_pu": "1.02",
          "va_degree": "0", "s_sc_max_mva": "5000", "s_sc_min_mva": "4000", "rx_max": "0.1", "rx_min": "0.1",
          "in_service": "true", "userFriendlyName": "Utility"},
+        # Every transformer has iron losses (pfe_kw) and a no-load current (i0_percent).
         # 115/21 kV on 110/20 kV buses, HV tap +3 x 1.25 %.
-        trafo(0, "T1 115/21 kV", "mxCell_b110", "mxCell_b20", 40, 115, 21, 12, 0.4,
+        trafo(0, "T1 115/21 kV", "mxCell_b110", "mxCell_b20", 40, 115, 21, 12, 0.4, 25, 0.5,
               tap_pos=3, tap_step_percent=1.25),
-        trafo(1, "T2 115/21 kV phase-turning tap", "mxCell_b110", "mxCell_b20f", 25, 115, 21, 11, 0.4,
+        trafo(1, "T2 115/21 kV phase-turning tap", "mxCell_b110", "mxCell_b20f", 25, 115, 21, 11, 0.4, 18, 0.5,
               **dict(T2_TAP, **(t2_tap or {}))),
         # Two parallel cable circuits: half the impedance and twice the charging of one.
         {"typ": "Line0", "name": "mxCell_l1", "id": "l1", "userFriendlyName": "2 x cable 20 kV",
          "busFrom": "mxCell_b20", "busTo": "mxCell_b20f", "length_km": "4", "parallel": "2", "df": "1",
          "r_ohm_per_km": "0.16", "x_ohm_per_km": "0.35", "c_nf_per_km": "300", "g_us_per_km": "0",
          "max_i_ka": "0.6", "type": "cs", "in_service": "true"},
-        # 20.5/0.42 kV, LV tap -2 x 2.5 %: the tap moves the LV rating, so the impedance too.
-        trafo(2, "T3 20.5/0.42 kV LV tap", "mxCell_b20f", "mxCell_b04", 2.5, 20.5, 0.42, 6, 1.0,
+        # 20.5/0.42 kV, LV tap -2 x 2.5 %: the tap moves the LV rating, so the impedance and the
+        # magnetising admittance too.
+        trafo(2, "T3 20.5/0.42 kV LV tap", "mxCell_b20f", "mxCell_b04", 2.5, 20.5, 0.42, 6, 1.0, 2.5, 1.0,
               tap_side="lv", tap_pos=-2, tap_step_percent=2.5, tap_changer_type="Symmetrical"),
         # Two parallel 10 MVA 20/6.3 kV units at tap 4 with the neutral tap at 2.
-        trafo(3, "T4 2 x 10 MVA 20/6.3 kV", "mxCell_b20", "mxCell_b6", 10, 20, 6.3, 8, 0.6,
+        trafo(3, "T4 2 x 10 MVA 20/6.3 kV", "mxCell_b20", "mxCell_b6", 10, 20, 6.3, 8, 0.6, 9, 0.6,
               tap_pos=4, tap_neutral=2, parallel=2),
         # Generator step-up 22/10.5 kV on 20/10.5 kV buses, LV tap +1 x 2 %.
-        trafo(4, "T5 22/10.5 kV step-up", "mxCell_b20", "mxCell_bg", 12, 22, 10.5, 10, 0.5,
+        trafo(4, "T5 22/10.5 kV step-up", "mxCell_b20", "mxCell_bg", 12, 22, 10.5, 10, 0.5, 10, 0.4,
               tap_side="lv", tap_pos=1, tap_step_percent=2.0),
         {"typ": "Generator", "name": "mxCell_g1", "id": "g1", "bus": "mxCell_bg", "userFriendlyName": "G1",
          "p_mw": "8", "vm_pu": "1.01", "sn_mva": "12", "scaling": "1", "slack": "false", "vn_kv": "10.5",
@@ -169,8 +179,8 @@ def compare(pp_result, andes_result, show=False):
         worst_v = max(worst_v, abs(vm_an - vm_pp))
         worst_a = max(worst_a, abs(va_an - va_pp))
     print(f"  worst difference {worst_v:.1e} pu, {worst_a:.1e} deg")
-    assert worst_v < V_TOL_PU, f"ANDES bus voltages differ from pandapower by up to {worst_v:.4f} pu"
-    assert worst_a < A_TOL_DEG, f"ANDES bus angles differ from pandapower by up to {worst_a:.4f} deg"
+    assert worst_v < V_TOL_PU, f"ANDES bus voltages differ from pandapower by up to {worst_v:.1e} pu"
+    assert worst_a < A_TOL_DEG, f"ANDES bus angles differ from pandapower by up to {worst_a:.1e} deg"
 
 
 def test_power_flow(pp_result):

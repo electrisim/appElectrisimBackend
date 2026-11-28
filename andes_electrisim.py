@@ -641,7 +641,12 @@ def build_system(
     #     tap = (vn_hv_kv / V_HV bus) / (vn_lv_kv / V_LV bus)
     # and the short-circuit impedance is referred to the LV bus:
     #     z = vk_percent / 100 * (S_base / sn_mva) * (vn_lv_kv / V_LV bus)^2 / parallel.
-    # Both go to ANDES on the bus bases (Vn1, Vn2 = bus kV, Sn = system base), so ANDES does not
+    # The magnetising admittance (pfe_kw, i0_percent) is referred to the LV bus the same way,
+    #     ym = (pfe - j sqrt((i0 sn)^2 - pfe^2)) / S_base * (V_LV bus / vn_lv_kv)^2 * parallel,
+    # and placed as in the load flow's T model (pandapower trafo_model "t", leakage impedance split
+    # half and half around ym). For an even split that is exactly a symmetric pi: series
+    # z (1 + z ym / 4) and a shunt ym / (1 + z ym / 4), half at each end (ANDES g, b).
+    # All go to ANDES on the bus bases (Vn1, Vn2 = bus kV, Sn = system base), so ANDES does not
     # rescale them. The vector-group shift is left out (phi): it turns the angles behind the
     # transformer but not the voltages or flows; the phase shift of a tap changer is kept.
     for _, el, typ in _iter_elements(in_data):
@@ -677,6 +682,18 @@ def build_system(
         scale = sn_base / sn_t * (vn_lv / vb2) ** 2 / parallel
         r_pu = r_t * scale
         x_pu = x_t * scale if x_t > 0 else 0.06 * scale
+        # Magnetising branch, as the load flow's T model
+        pfe_mw = _sf(el.get("pfe_kw"), 0.0) / 1000.0
+        sm_mva = _sf(el.get("i0_percent"), 0.0) / 100.0 * sn_t
+        y_scale = (vb2 / vn_lv) ** 2 * parallel / sn_base
+        ym = complex(pfe_mw, -math.sqrt(max(sm_mva ** 2 - pfe_mw ** 2, 0.0))) * y_scale
+        g_pu = b_pu = 0.0
+        if ym != 0:
+            t_to_pi = 1.0 + complex(r_pu, x_pu) * ym / 4.0
+            z_pi = complex(r_pu, x_pu) * t_to_pi
+            y_pi = ym / t_to_pi
+            r_pu, x_pu = z_pi.real, z_pi.imag
+            g_pu, b_pu = y_pi.real, y_pi.imag
         line_idx = f"Trafo_{name}"
         u = 1 if _sb(el.get("in_service"), True) else 0
         ss.add(
@@ -687,8 +704,8 @@ def build_system(
             bus2=bus2,
             r=r_pu,
             x=x_pu,
-            b=0.0,
-            g=0.0,
+            b=b_pu,
+            g=g_pu,
             Vn1=vb1,
             Vn2=vb2,
             Sn=sn_base,
