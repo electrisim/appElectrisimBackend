@@ -12,6 +12,7 @@ Run with ``python samples/test_grid_forming_statcom.py``.
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import math
@@ -77,9 +78,44 @@ def test_no_duty_means_no_bank():
     assert out["requirement"]["peak_mw"] == 0.0
 
 
-def _post_fixture(**params):
+def test_phase_jump_counts_the_internal_voltage():
+    """P = E·Vg·sin(Δθ)/(Xc + Xg) with E and Vg from the reactive power of the load flow."""
+    rating, xc, xg, deg = 200.0, 0.6003, 0.0527, 10.0
+    unit = rating * math.sin(math.radians(deg)) / (xc + xg)
+    # no reactive power: the old value with E = Vg = 1 p.u.
+    p, e = gfm.phase_jump_power(rating, xc, xg, deg)
+    assert abs(p - unit) < 1e-9 and e == 1.0
+    # 86 Mvar of 200 at 1.009 p.u. (the 900 MW template): E about 1.27 p.u., about 66 MW
+    p, e = gfm.phase_jump_power(rating, xc, xg, deg, 1.009, 86.14 / 200.0)
+    e_ref = 1.009 + xc * 0.4307 / 1.009
+    vg_ref = 1.009 - xg * 0.4307 / 1.009
+    assert abs(e - e_ref) < 1e-3 and abs(p - unit * e_ref * vg_ref) < 0.05, (p, e)
+    assert 65.0 < p < 67.5 and 1.25 < e < 1.28, (p, e)
+    # absorbing reactive power lowers E, but the result never counts less than at 1 p.u.
+    p, e = gfm.phase_jump_power(rating, xc, xg, deg, 1.0, -0.5)
+    assert abs(p - unit) < 1e-9 and e == 1.0
+    # a voltage outside the plausible range falls back to 1 p.u.
+    p, _ = gfm.phase_jump_power(rating, xc, xg, deg, 0.0, 0.0)
+    assert abs(p - unit) < 1e-9
+
+
+def _fixture():
     with open(os.path.join(FIXTURES, "study_offshore_wind_statcom.json"), encoding="utf-8") as fh:
-        data = json.load(fh)
+        return json.load(fh)
+
+
+def _fixture_with_second_statcom():
+    """The offshore fixture with a twin of its STATCOM on the same bus (two 200 MVA STATCOMs)."""
+    data = _fixture()
+    ssc = next(v for v in data.values() if isinstance(v, dict) and str(v.get("typ", "")).startswith("SSC"))
+    twin = copy.deepcopy(ssc)
+    twin.update(id=f"{ssc.get('id')}-twin", name=f"{ssc.get('name')}_twin", userFriendlyName="SSC twin")
+    data[str(max(int(k) for k in data if str(k).isdigit()) + 1)] = twin
+    return data
+
+
+def _post_fixture(data=None, **params):
+    data = data if data is not None else _fixture()
     key = next(k for k, v in data.items() if isinstance(v, dict) and "Parameters" in str(v.get("typ", "")))
     study = {"typ": "GridFormingStatcomSizing Parameters", "frequency": "50", "run_control": True,
              "run_control_trafo3w": True, "run_control_shunt": True, "user_email": "t@e.com"}
@@ -99,19 +135,43 @@ def test_offshore_wind_model():
     assert out["statcom"]["q_operating_mvar"] is not None
     assert out["grid"]["statcom_bus"]["sk_max_mva"] > 1000
     assert out["statcom"]["rating_ok"] is True
-    assert [row["item"] for row in out["checklist"]][:5] == ["15.3 a)", "15.3 b)", "15.4 a)", "15.4 b)", "15.4 c)"]
+    assert [row["item"] for row in out["checklist"]][:5] == ["Plant inertia", "Plant damping", "Voltage source",
+                                                               "STATCOM inertia", "STATCOM damping"]
+    # topics, not the item numbers of the connection conditions
+    assert not any(ch.isdigit() for row in out["checklist"] for ch in row["item"])
     # the older conditions ask for no grid forming: with its duties off there is nothing to store
     island = _post_fixture(requirement_set="pse_island", duty_inertia="false", duty_phase_jump="false",
                            duty_damping="false", duty_frequency_support="false",
                            activation_threshold_hz="0.5", activation_delay_s="1")
     assert island["storage_needed"] is False and island["bank"] is None
     assert island["statcom"]["rating_ok"] is True
-    assert any(row["item"] == "1.3.5" and row["status"] == "plant" for row in island["checklist"])
+    assert any(row["item"] == "Island detection" and row["status"] == "plant" for row in island["checklist"])
     assert any(row["item"] == "Energy storage" for row in island["checklist"])
+    assert not any(ch.isdigit() for row in island["checklist"] for ch in row["item"])
     # keeping the full reactive rating free leaves no room for active power
     full = _post_fixture(requirement_set="pse_grid_forming", q_reserve_mode="full")
     assert full["statcom"]["rating_ok"] is False
     assert full["statcom"]["required_rating_mva"] > 200.0
+    assert out["plant"]["share"] is None
+
+
+def test_two_statcoms_share_the_plant():
+    data = _fixture_with_second_statcom()
+    out = _post_fixture(data, requirement_set="pse_grid_forming")
+    assert out.get("study") == "grid_forming_statcom_sizing", out
+    share = out["plant"]["share"]
+    assert share and share["statcoms"] == 2 and share["basis"] == "rating", share
+    assert abs(share["percent"] - 50.0) < 1e-9 and abs(share["p_total_mw"] - 450.0) < 1e-6
+    # each STATCOM carries its half of the plant duties ...
+    assert abs(out["plant"]["p_mw"] - 225.0) < 1e-6
+    assert abs(out["inertia"]["base_mva"] - 225.0) < 1e-6
+    # ... but the plant's short-circuit ratio at the connection point is the whole plant's
+    cp = out["grid"]["connection_point"]
+    assert abs(cp["scr_max"] - cp["sk_max_mva"] / 450.0) < 0.01, cp
+    assert "sized for its part" in out["notes"][0]
+    # a rated power typed in the dialog is used as it is
+    typed = _post_fixture(_fixture_with_second_statcom(), requirement_set="pse_grid_forming", plant_mw="450")
+    assert typed["plant"]["share"] is None and abs(typed["plant"]["p_mw"] - 450.0) < 1e-6
 
 
 if __name__ == "__main__":

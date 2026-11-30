@@ -166,7 +166,27 @@ def event_profile(d, direction, phase_jump_mw):
             'p_support': p_support, 'p_total': total}
 
 
-def duty_table(d, phase_jump_mw):
+def phase_jump_power(rating_mva, xc_pu, xg_pu, deg, v_pu=1.0, q_pu=0.0):
+    """Active power right after a grid phase jump of ``deg`` (MW) and the internal voltage it is based on.
+
+    A grid-forming unit is a voltage E behind its coupling reactance Xc; the grid is a source Vg behind Xg.
+    Before the jump the unit carries reactive power only (q_pu of its rating, + = into the grid) at the bus
+    voltage v_pu, so E = V + Xc·Q/V and Vg = V − Xg·Q/V. Right after the jump P = E·Vg·sin(Δθ)/(Xc + Xg):
+    a STATCOM that supplies reactive power draws more than at 1 p.u. The result never counts less than
+    with E = Vg = 1 p.u., because the reactive operating point can move before the event."""
+    v = v_pu if v_pu and 0.5 < v_pu < 1.5 else 1.0
+    q = q_pu or 0.0
+    x = xc_pu + xg_pu
+    if x <= 0:
+        return 0.0, 1.0
+    unit = rating_mva * math.sin(math.radians(deg)) / x
+    e_int = v + xc_pu * q / v
+    v_grid = v - xg_pu * q / v
+    p = unit * e_int * v_grid
+    return (p, e_int) if p > unit else (unit, 1.0)
+
+
+def duty_table(d, phase_jump_mw, phase_note=None):
     """Peak power and energy of each duty on its own (closed-form, for the results table)."""
     f0 = d['f0']
     rows = []
@@ -185,7 +205,8 @@ def duty_table(d, phase_jump_mw):
         rows.append({
             'key': 'phase_jump', 'label': 'Phase jump (voltage source behaviour)',
             'peak_mw': phase_jump_mw, 'energy_discharge_mj': e, 'energy_charge_mj': e,
-            'basis': f"{d['phase_deg']:g}° step, decaying with {d['phase_tau']:g} s"})
+            'basis': f"{d['phase_deg']:g}° step, decaying with {d['phase_tau']:g} s"
+                     + (f"; {phase_note}" if phase_note else '')})
     if d['damping']:
         e = d['damping_mw'] / (math.pi * d['damping_hz'])
         rows.append({
@@ -412,7 +433,7 @@ def _downsample(arr, idx):
     return [round(float(v), 4) for v in np.asarray(arr)[idx]]
 
 
-def sizing_core(params, plant_mw, statcom_mva, phase_jump_mw, f0=50.0):
+def sizing_core(params, plant_mw, statcom_mva, phase_jump_mw, f0=50.0, phase_note=None):
     """Duties, event simulation and bank design. No network needed (used by the tests)."""
     d = read_duties(params, plant_mw, statcom_mva, f0)
     bank = read_bank(params)
@@ -459,7 +480,7 @@ def sizing_core(params, plant_mw, statcom_mva, phase_jump_mw, f0=50.0):
         'duties_settings': d,
         'storage_needed': True,
         'duties': [{**row, 'peak_mw': _r(row['peak_mw']), 'energy_discharge_mj': _r(row['energy_discharge_mj']),
-                    'energy_charge_mj': _r(row['energy_charge_mj'])} for row in duty_table(d, phase_jump_mw)],
+                    'energy_charge_mj': _r(row['energy_charge_mj'])} for row in duty_table(d, phase_jump_mw, phase_note)],
         'requirement': {'peak_mw': _r(peak_mw), 'energy_discharge_mj': _r(energy['under']),
                         'energy_charge_mj': _r(energy['over'])},
         'bank': {
@@ -513,6 +534,38 @@ def _find_statcom(net, ref):
                     return int(hit[0])
     active = net.ssc.index[net.ssc.in_service.astype(bool)]
     return int(active[0] if len(active) else net.ssc.index[0])
+
+
+def _statcom_rating(net, idx):
+    """Rating of STATCOM ``idx`` from its Q max / Q min (0 when neither is set)."""
+    rating = 0.0
+    for col in ('q_max_mvar', 'q_min_mvar'):
+        if col in net.ssc.columns:
+            rating = max(rating, abs(_num(net.ssc.at[idx, col], 0.0)))
+    return rating
+
+
+def facility_label(facility):
+    """'plant' for generation, 'facility' for a load such as a data centre."""
+    return 'plant' if (facility or {}).get('kind') != 'load' else 'facility'
+
+
+def _statcom_share(net, ssc_idx):
+    """The part of the plant STATCOM ``ssc_idx`` serves when several STATCOMs are in service.
+
+    The plant is split by rating; in equal parts when a STATCOM has no rating. None when the
+    STATCOM is the only one in service (or is itself out of service).
+    """
+    if not len(net.ssc):
+        return None
+    active = [int(i) for i in net.ssc.index[net.ssc.in_service.astype(bool)]]
+    if int(ssc_idx) not in active or len(active) < 2:
+        return None
+    ratings = {i: _statcom_rating(net, i) for i in active}
+    basis = 'rating'
+    if any(r <= 0 for r in ratings.values()):
+        ratings, basis = {i: 1.0 for i in active}, 'equal'
+    return {'fraction': ratings[int(ssc_idx)] / sum(ratings.values()), 'indices': active, 'basis': basis}
 
 
 def _diagram_loads(in_data):
@@ -634,19 +687,21 @@ def _checklist(kind, ctx):
     agreed = ('The connection conditions leave the values to be agreed with the Operator at the design stage; '
               'the numbers used here are your assumptions.')
     if kind == 'pse_grid_forming':
-        rows.append({'item': '15.3 a)', 'requirement': 'Offshore wind farm: synthetic inertia',
+        rows.append({'item': 'Plant inertia', 'requirement': 'Offshore wind farm: synthetic inertia',
                      'result': inertia_txt or off, 'status': conv if d['inertia'] else 'check'})
-        rows.append({'item': '15.3 b)', 'requirement': 'Offshore wind farm: damping of oscillations',
+        rows.append({'item': 'Plant damping', 'requirement': 'Offshore wind farm: damping of oscillations',
                      'result': damping_txt or off, 'status': conv if d['damping'] else 'check'})
+        e_txt = (f" (internal voltage {ctx['phase_e']:.2f} p.u. with the reactive power of the load flow)"
+                 if ctx.get('phase_e', 1.0) > 1.0 else '')
         vs = (f"Coupling reactance {ctx['x_pu']:.2f} p.u.; a {d['phase_deg']:g}° phase jump draws "
-              f"{ctx['phase_mw']:.1f} MW at once") if d['phase_jump'] else off
-        rows.append({'item': '15.4 a)', 'requirement': 'STATCOM in grid-forming mode: behaves as a voltage source',
+              f"{ctx['phase_mw']:.1f} MW at once{e_txt}") if d['phase_jump'] else off
+        rows.append({'item': 'Voltage source', 'requirement': 'STATCOM in grid-forming mode: behaves as a voltage source',
                      'result': vs, 'status': conv if d['phase_jump'] else 'check'})
-        rows.append({'item': '15.4 b)', 'requirement': 'STATCOM in grid-forming mode: synthetic inertia',
+        rows.append({'item': 'STATCOM inertia', 'requirement': 'STATCOM in grid-forming mode: synthetic inertia',
                      'result': inertia_txt or off, 'status': conv if d['inertia'] else 'check'})
-        rows.append({'item': '15.4 c)', 'requirement': 'STATCOM in grid-forming mode: damping of oscillations',
+        rows.append({'item': 'STATCOM damping', 'requirement': 'STATCOM in grid-forming mode: damping of oscillations',
                      'result': damping_txt or off, 'status': conv if d['damping'] else 'check'})
-        rows.append({'item': '15.3 / 15.4', 'requirement': 'Detailed scope, control and activation of grid forming',
+        rows.append({'item': 'Agreement', 'requirement': 'Detailed scope, control and activation of grid forming',
                      'result': agreed, 'status': 'info'})
     elif kind == 'pse_island':
         # These conditions put FSM / LFSM and island operation on the plant (turbines and park
@@ -655,30 +710,30 @@ def _checklist(kind, ctx):
         if d['support'] and ctx['storage']:
             extra = (f" Added by you: the STATCOM bridges up to {d['support_cap_mw']:.1f} MW "
                      f"for {d['support_time']:g} s.")
-        rows.append({'item': '1.1', 'requirement': 'FSM capability as in NC RfG',
+        rows.append({'item': 'FSM', 'requirement': 'FSM capability as in NC RfG',
                      'result': 'Turbines and park controller.' + extra, 'status': 'plant'})
-        rows.append({'item': '1.2', 'requirement': 'Island operation, NC RfG art. 15(5)(b)',
+        rows.append({'item': 'Island operation', 'requirement': 'Island operation as in NC RfG',
                      'result': ('Asked for in islands that keep inertia and short-circuit power from synchronous '
                                 'machines; it may not be kept where the plant is the only source. No grid forming is asked for.'),
                      'status': 'plant'})
-        rows.append({'item': '1.3.1', 'requirement': 'Voltage and reactive power control in island operation',
+        rows.append({'item': 'Voltage control', 'requirement': 'Voltage and reactive power control in island operation',
                      'result': (f"STATCOM and turbines, reactive power only: {ctx['q_reserved']:.0f} Mvar "
                                 f"of the {ctx['rating']:.0f} MVA STATCOM in use"), 'status': conv})
         db_ok = d['deadband_hz'] <= 0.020 + 1e-9
-        rows.append({'item': '1.3.2 to 1.3.4', 'requirement': 'FSM, LFSM-O and LFSM-U in island operation, deadband not above 20 mHz',
+        rows.append({'item': 'Frequency control', 'requirement': 'FSM, LFSM-O and LFSM-U in island operation, deadband not above 20 mHz',
                      'result': ('Turbines and park controller, from synchronisation power to maximum power. '
                                 f"Deadband entered here: {d['deadband_hz'] * 1000:g} mHz" +
                                 ('' if db_ok else ' (above 20 mHz)') + '.' + extra),
                      'status': 'plant' if db_ok else 'check'})
         th_ok = 0.5 - 1e-9 <= d['activation_hz'] <= 1.0 + 1e-9 and abs(d['activation_delay'] - 1.0) < 1e-6
-        rows.append({'item': '1.3.5', 'requirement': 'Automatic island mode at a frequency deviation of ±0.5 to ±1.0 Hz, 1 s delay',
+        rows.append({'item': 'Island detection', 'requirement': 'Automatic island mode at a frequency deviation of ±0.5 to ±1.0 Hz, 1 s delay',
                      'result': (f"Setting of the plant controller. Entered here: ±{d['activation_hz']:g} Hz, "
                                 f"delay {d['activation_delay']:g} s."),
                      'status': 'plant' if th_ok else 'check'})
-        rows.append({'item': '1.4', 'requirement': 'Black start (NC RfG art. 15(5)(a))',
+        rows.append({'item': 'Black start', 'requirement': 'Black start',
                      'result': 'Not required', 'status': 'info'})
         sk = ctx.get('pcc_sk_min')
-        rows.append({'item': '1.5', 'requirement': 'Minimum short-circuit power and inertia needed to start generation, to be given to the TSO',
+        rows.append({'item': 'Grid data', 'requirement': 'Minimum short-circuit power and inertia needed to start generation, to be given to the TSO',
                      'result': ((f"Model: S\"k min at the connection point {sk:,.0f} MVA. " if sk else '') +
                                 'The turbine supplier states the minimum the turbines need.'),
                      'status': 'info'})
@@ -692,7 +747,7 @@ def _checklist(kind, ctx):
         base = 'the STATCOM rating' if frt['base_kind'] == 'statcom' else 'the facility rated power'
         formula = 'k·ΔU' if frt['characteristic'] == 'step' else 'k·(ΔU − deadband)'
         share = '' if frt['statcom_share_percent'] >= 99.95 else f", {frt['statcom_share_percent']:g} % of it from the STATCOM"
-        rows.append({'item': 'FRT 1',
+        rows.append({'item': 'Reactive current',
                      'requirement': (f"Additional reactive current in a voltage dip, ΔIq = {formula} outside a "
                                      f"±{frt['deadband_percent']:g} % deadband, up to {frt['iq_max_pu']:g} p.u."),
                      'result': (f"Dip to {frt['retained_pu']:g} p.u. (ΔU = {frt['delta_u_pu']:g} p.u.), k = {frt['k_factor']:g}: "
@@ -700,7 +755,7 @@ def _checklist(kind, ctx):
                                 f"{frt['delta_iq_mva']:,.0f} MVA at rated voltage{share}"
                                 + (' (limited)' if frt['delta_iq_limited'] else '') + '.'),
                      'status': 'ok' if frt['rating_ok'] else 'check'})
-        rows.append({'item': 'FRT 2',
+        rows.append({'item': 'Converter current',
                      'requirement': 'Converter current through the dip within its short-time current capability',
                      'result': (f"{frt['iq_pre_mva']:,.0f} MVA before the dip + ΔIq"
                                 + (f", limited to {frt['iq_max_pu']:g} p.u.," if frt['iq_total_capped'] else '')
@@ -710,11 +765,11 @@ def _checklist(kind, ctx):
                                 f"{ctx['rating']:,.0f} MVA)."),
                      'status': 'ok' if frt['rating_ok'] else 'check'})
     elif kind == 'data_centre_frt':
-        rows.append({'item': 'FRT 1', 'requirement': 'Additional reactive current in a voltage dip (k-factor)',
+        rows.append({'item': 'Reactive current', 'requirement': 'Additional reactive current in a voltage dip (k-factor)',
                      'result': 'Duty switched off in this study', 'status': 'check'})
     if kind == 'data_centre_frt':
         fac = ctx.get('facility') or {}
-        rows.append({'item': 'FRT 3',
+        rows.append({'item': 'Load ride-through',
                      'requirement': 'The facility stays connected and keeps drawing its power through the dip (load ride-through)',
                      'result': ((f"Facility: {fac.get('name')}. " if fac.get('kind') == 'load' else '') +
                                 'Not decided by this sizing. Run Transient Stability (ANDES) with a fault at the connection '
@@ -728,7 +783,7 @@ def _checklist(kind, ctx):
     return rows
 
 
-def _study(in_data, x):
+def _study(in_data, x, _internals=None):
     import pandapower_electrisim as pe
     import voltage_stability_electrisim as vs
 
@@ -761,6 +816,7 @@ def _study(in_data, x):
                           'the STATCOM rating in this dialog.')
 
     plant_mw = _num(params.get('plant_mw'), 0.0)
+    plant_typed = plant_mw > 0
     facility = _facility(in_data, net, params.get('facility_id'))
     plant_units = facility['units']
     plant_mva = facility['s_mva']
@@ -775,14 +831,22 @@ def _study(in_data, x):
                           'the computational load model switched on), so the facility rated power is unknown. '
                           'Choose the facility in this dialog or type its rated power.')
     facility_mva = max(plant_mva, plant_mw)
+    # Several STATCOMs share the plant: size this one for its part, unless a power was typed.
+    plant_total_mw = plant_mw
+    share = None if plant_typed else _statcom_share(net, ssc_idx)
+    if share:
+        plant_mw = plant_total_mw * share['fraction']
+        facility_mva = facility_mva * share['fraction']
 
     # reactive power the STATCOM carries in the solved model
     q_operating = None
+    ssc_vm = None
     op_summary = {}
     try:
         op = _operating_point(in_data, x, params, f0)
         if op.get('ok'):
             q_operating = op['sscs'].get(ssc_name, {}).get('q_inject_mvar')
+            ssc_vm = op['sscs'].get(ssc_name, {}).get('vm_pu')
             op_summary = op.get('summary') or {}
             for w in op.get('warnings') or []:
                 warnings.append(str(w))
@@ -821,9 +885,15 @@ def _study(in_data, x):
         x_grid = 0.0
         warnings.append('The grid reactance is unknown, so the phase-jump power counts the coupling reactance only.')
     phase_deg = min(max(_num(params.get('phase_jump_deg'), 10.0), 0.0), 90.0)
-    phase_mw = vn * vn / (x_c + x_grid) * math.sin(math.radians(phase_deg))
+    # at the reactive power of the load flow: a STATCOM that supplies reactive power has an internal voltage
+    # above 1 p.u. and draws more in the jump (the EMT test starts from the same operating point)
+    phase_mw, phase_e = phase_jump_power(rating, x_c / z_base, x_grid / z_base, phase_deg, ssc_vm,
+                                         (q_operating / rating) if q_operating is not None else 0.0)
+    phase_e = round(phase_e, 2)  # as printed: the notes and the results dialog show the same two decimals
+    phase_note = (f"internal voltage {phase_e:.2f} p.u. with {q_operating:,.0f} Mvar in the load flow"
+                  if phase_e > 1.0 and q_operating is not None else None)
 
-    core = sizing_core(params, plant_mw, rating, phase_mw, f0)
+    core = sizing_core(params, plant_mw, rating, phase_mw, f0, phase_note)
     d = core.pop('duties_settings')
     peak = core['requirement']['peak_mw']
     required_events = math.hypot(peak, q_reserved) / overload
@@ -861,7 +931,7 @@ def _study(in_data, x):
 
     grid_statcom = _bus_strength(ssc_bus)
     grid_pcc = _bus_strength(pcc_bus)
-    for g, base in ((grid_statcom, rating), (grid_pcc, plant_mw)):
+    for g, base in ((grid_statcom, rating), (grid_pcc, plant_total_mw)):
         if g:
             for case in ('max', 'min'):
                 if g.get(f'sk_{case}_mva'):
@@ -877,7 +947,7 @@ def _study(in_data, x):
     kind = str(params.get('requirement_set', 'custom')).strip().lower()
     checklist = _checklist(kind, {
         'd': d, 'rating_ok': events_ok, 'rating': rating, 'q_reserved': q_reserved, 'x_pu': x_c / z_base,
-        'phase_mw': phase_mw, 'kinetic': kinetic,
+        'phase_mw': phase_mw, 'phase_e': phase_e, 'kinetic': kinetic,
         'inertia_peak': inertia_row['peak_mw'] if inertia_row else 0.0,
         'inertia_e': inertia_row['energy_discharge_mj'] if inertia_row else 0.0,
         'pcc_sk_min': (grid_pcc or {}).get('sk_min_mva'), 'storage': core['storage_needed'],
@@ -907,6 +977,29 @@ def _study(in_data, x):
         notes.append(
             'Whether the facility itself rides through (UPS transfer, IT load lost) is simulated by Transient Stability '
             '(ANDES), which includes this STATCOM and the computational loads.')
+    share_out = None
+    if share:
+        share_names = [friendly.get(str(net.ssc.at[i, 'name']), str(net.ssc.at[i, 'name'])) for i in share['indices']]
+        share_out = {
+            'statcoms': len(share['indices']), 'names': share_names, 'basis': share['basis'],
+            'percent': _r(share['fraction'] * 100.0, 2), 'p_total_mw': _r(plant_total_mw, 2),
+        }
+        how = 'by rating' if share['basis'] == 'rating' else 'in equal parts (a STATCOM has no rating)'
+        notes.insert(0, (
+            f"{len(share['indices'])} STATCOMs are in service, so '{friendly.get(ssc_name, ssc_name)}' is sized for "
+            f"its part of the {facility_label(facility)}, split {how}: {plant_mw:,.0f} MW of {plant_total_mw:,.0f} MW "
+            f"({share['fraction'] * 100.0:.4g} %). The short-circuit ratio at the connection point uses the whole "
+            f"{facility_label(facility)}. Size each STATCOM in turn, or type the facility rated power to size for "
+            'another value.'))
+    if _internals is not None:
+        # what the time-domain test (grid_forming_emt_electrisim) builds its model from
+        _internals.update({
+            'ssc_bus': ssc_bus, 'ssc_name': ssc_name, 'vn_kv': vn, 'rating_mva': rating,
+            'r_coupling_ohm': abs(_num(ssc.get('r_ohm'), 0.0)), 'x_coupling_ohm': x_c,
+            'q_operating_mvar': q_operating, 'vm_pu': ssc_vm, 'strength': strength.get(ssc_bus, {}),
+            'plant_mw': plant_mw, 'duties': d, 'overload_pu': overload, 'q_reserved_mvar': q_reserved,
+            'phase_jump_mw': phase_mw, 'friendly': friendly,
+        })
     return {
         'study': 'grid_forming_statcom_sizing',
         'requirement_set': kind,
@@ -921,9 +1014,11 @@ def _study(in_data, x):
             'required_rating_events_mva': _r(required_events, 1), 'rating_ok_events': events_ok,
             'x_coupling_ohm': _r(x_c, 3), 'x_coupling_pu': _r(x_c / z_base, 3),
             'phase_jump_mw': _r(phase_mw, 2) if d['phase_jump'] else None,
+            'phase_jump_e_pu': _r(phase_e, 2) if d['phase_jump'] else None,
         },
         'plant': {'p_mw': _r(plant_mw, 2), 'p_model_mw': _r(model_mw, 2), 's_mva': _r(plant_mva, 2), 'units': plant_units,
-                  'kind': facility['kind'], 'name': facility['name'], 'base_mva': _r(facility_mva, 2)},
+                  'kind': facility['kind'], 'name': facility['name'], 'base_mva': _r(facility_mva, 2),
+                  'share': share_out},
         'frt': frt,
         'inertia': {
             'enabled': d['inertia'], 'h_s': d['h_s'], 'base_mva': _r(d['inertia_base_mva'], 2),
