@@ -1,481 +1,191 @@
-# Electrisim Backend API
-
-## About
-
-This repository  contains the backend API server for **[Electrisim](https://app.electrisim.com/)** - an open-source web-based application for comprehensive power system modeling, simulation, and analysis. The backend provides REST API endpoints for power system calculations and simulations using industry-standard libraries.
-
-🌐 **Online Application**: [app.electrisim.com](https://app.electrisim.com/)  
-📁 **Frontend Repository**: [Frontend Code](https://github.com/electrisim/appElectrisimFrontend)
-
-## Features
-
-The Electrisim backend provides computational engines for:
-
-- **Power Flow Analysis** 
-- **Optimal Power Flow (OPF)** 
-- **Short-Circuit Analysis** 
-- **Contingency Analysis** 
-- **Controller Simulation** 
-- **Time Series Simulation** 
-
-
-## Technology Stack
-
-- **Framework**: Flask (Python web framework)
-- **Simulation Engines**: 
-  - [pandapower](https://pandapower.readthedocs.io/) - Primary power system analysis library
-  - [OpenDSS](https://www.epri.com/pages/sa/opendss) - Alternative simulation engine via py-dss-interface
-- **Scientific Computing**: NumPy, SciPy, pandas
-- **Web Server**: Gunicorn (production WSGI server)
-- **Testing**: pytest
-- **Deployment**: Heroku/Render ready with Procfile 
-
-## Architecture
-
-```
-├── app.py                          # Main Flask application and API routes
-├── pandapower_electrisim.py        # pandapower simulation engine wrapper
-├── opendss_electrisim.py          # OpenDSS simulation engine wrapper
-├── requirements.txt               # Python dependencies
-├── Procfile                      # Heroku/Render deployment configuration
-├── runtime.txt                   # Python version specification
-└── test_*.py                     # Test suites for various components
-```
-
-## Prerequisites
-
-Before deploying the Electrisim backend, ensure you have:
-
-- **Python 3.9.18** (specified in runtime.txt)
-- **pip** (Python package manager)
-- **Git** (version control)
-- **Virtual Environment** tools (venv or virtualenv)
-
-## Step-by-Step Deployment Guide
-
-### 1. Clone the Repository
-
-```bash
-git clone <repository-url>
-cd appElectrisimBackend
-```
-
-### 2. Create Virtual Environment
-
-```bash
-# Create virtual environment
-python -m venv .venv
-
-# Activate virtual environment
-# On Windows:
-.venv\Scripts\activate
-# On macOS/Linux:
-source .venv/bin/activate
-```
-
-### 3. Install Dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Local Development Setup
-
-#### Run Development Server:
-```bash
-# Set Flask environment variables
-export FLASK_APP=app.py
-export FLASK_ENV=development
-
-# Run the application
-flask run
-
-# Or run directly with Python
-python app.py
-```
-
-The server will start on `http://localhost:5000` by default.
-
-#### Test the API:
-```bash
-# Test basic connectivity
-curl http://localhost:5000/
-
-# Test API endpoint (requires JSON data)
-curl -X POST http://localhost:5000/ \
-  -H "Content-Type: application/json" \
-  -d '{"test": "data"}'
-```
-
-### 5. Production Deployment
-
-#### Option A: Heroku Deployment
-
-1. **Install Heroku CLI** and login:
-```bash
-heroku login
-```
-
-2. **Create Heroku application**:
-```bash
-heroku create your-electrisim-backend
-```
-
-3. **Deploy to Heroku**:
-```bash
-git add .
-git commit -m "Deploy to Heroku"
-git push heroku main
-```
-
-4. **Configure environment variables**:
-```bash
-heroku config:set FLASK_ENV=production
-heroku config:set FLASK_APP=app.py
-```
-
-#### Option B: Render Deployment
-
-1. **Connect Repository**: Link your GitHub repository to Render
-2. **Configure Build Settings**:
-   - **Build Command**: `pip install -r requirements.txt`
-   - **Start Command**: `gunicorn app:app`
-   - **Environment**: Python 3.9.18
-
-3. **Deploy**: Render will automatically deploy from your repository
-
-#### Option C: Self-Hosted Server
-
-1. **Install system dependencies**:
-```bash
-# Ubuntu/Debian
-sudo apt update
-sudo apt install python3.9 python3-pip python3-venv nginx
-
-# CentOS/RHEL
-sudo yum install python39 python3-pip nginx
-```
-
-2. **Setup application**:
-```bash
-# Clone and setup
-git clone <repository-url> /opt/electrisim-backend
-cd /opt/electrisim-backend
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-3. **Create systemd service** (`/etc/systemd/system/electrisim-backend.service`):
-```ini
-[Unit]
-Description=Electrisim Backend API
-After=network.target
-
-[Service]
-User=www-data
-Group=www-data
-WorkingDirectory=/opt/electrisim-backend
-Environment=PATH=/opt/electrisim-backend/.venv/bin
-ExecStart=/opt/electrisim-backend/.venv/bin/gunicorn --workers 3 --bind 127.0.0.1:5000 app:app
-Restart=always
-
-[Install]
-WantedBy=multi-user.target
-```
-
-4. **Configure Nginx reverse proxy**:
-```nginx
-server {
-    listen 80;
-    server_name your-backend-domain.com;
-    
-    location / {
-        proxy_pass http://127.0.0.1:5000;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
-```
-
-5. **Start services**:
-```bash
-sudo systemctl enable electrisim-backend
-sudo systemctl start electrisim-backend
-sudo systemctl reload nginx
-```
-
-### 6. SSL/HTTPS Configuration
-
-For production deployments, configure SSL:
-
-```bash
-# Using Certbot (Let's Encrypt)
-sudo certbot --nginx -d your-backend-domain.com
-```
-
-### 7. Environment Configuration
-
-#### CORS Settings
-The backend is configured to accept requests from:
-- Development: `localhost:5500`, `localhost:5501`, `127.0.0.1:5500`, `127.0.0.1:5501`
-- Production: `app.electrisim.com`, `www.electrisim.com`, `electrisim.com`
-
-Update CORS origins in `app.py` if deploying to different domains.
-
-#### Environment Variables
-```bash
-# Production settings
-export FLASK_ENV=production
-export FLASK_APP=app.py
-
-# Optional: Database configuration (if using database)
-export DATABASE_URL=your_database_url
-
-# Optional: API keys for external services
-export API_KEY=your_api_key
-```
-
-## API Documentation
-
-### Base URL
-- **Development**: `http://localhost:5000`
-- **Production**: `https://your-backend-domain.com`
-
-### Endpoints
-
-#### `GET /`
-**Description**: Health check endpoint  
-**Response**: `"Please send data to backend"`
-
-#### `POST /`
-**Description**: Main simulation endpoint  
-**Content-Type**: `application/json`
-
-**Request Body Structure**:
-```json
-{
-  "simulationType": "powerflow|shortcircuit|contingency|timeseries",
-  "elements": {
-    "element_id": {
-      "typ": "element_type",
-      "name": "element_name",
-      "parameters": {...}
-    }
-  },
-  "settings": {
-    "solver": "pandapower|opendss",
-    "tolerance": 1e-6,
-    "max_iteration": 100
-  }
-}
-```
-
-**Response Structure**:
-```json
-{
-  "success": true,
-  "results": {
-    "busbars": [...],
-    "lines": [...],
-    "transformers": [...],
-    "generators": [...],
-    "loads": [...]
-  },
-  "convergence": true,
-  "iterations": 5
-}
-```
-
-### Simulation Types
-
-1. **Power Flow Analysis**
-   - Steady-state AC power flow
-   - Voltage and power calculations
-   - Loss analysis
-
-2. **Short Circuit Analysis**
-   - Three-phase fault calculations
-   - Line-to-ground faults
-   - Protection coordination
-
-3. **Contingency Analysis**
-   - N-1 security assessment
-   - Critical element identification
-   - System stability evaluation
-
-4. **Time Series Simulation**
-   - Load profile analysis
-   - Renewable integration studies
-   - Dynamic system behavior
-
-## Testing
-
-### Run Test Suite
-
-```bash
-# Run all tests
-pytest
-
-# Run specific test files
-pytest test_pandapower.py
-pytest test_opendss.py
-
-# Run with coverage
-pytest --cov=. --cov-report=html
-```
-
-### Test Files Overview
-
-- `test_numeric_conversion_fix.py` - Data validation tests
-- `test_transformer_parallel_fix.py` - Transformer modeling tests
-- `test_busbar_count.py` - Bus system validation
-- `test_voltage_and_generator_fixes.py` - Voltage calculation tests
-- `test_comprehensive_fixes.py` - Integration tests
-
-## Dependencies
-
-### Core Dependencies
-- **Flask 2.2.2** - Web framework
-- **Flask-CORS 3.0.10** - Cross-origin resource sharing
-- **pandapower 2.14.11** - Power system analysis
-- **py-dss-interface 2.0.4** - OpenDSS integration
-- **numpy 1.23** - Numerical computing
-- **pandas 2.1.4** - Data manipulation
-- **scipy 1.11.4** - Scientific computing
-
-### Production Dependencies
-- **gunicorn 20.1.0** - WSGI HTTP server
-
-### Development Dependencies
-- **pytest 7.4.3** - Testing framework
-
-## Troubleshooting
-
-### Common Issues
-
-1. **Import Errors**:
-   ```bash
-   # Ensure all dependencies are installed
-   pip install -r requirements.txt
-   
-   # Check Python version
-   python --version  # Should be 3.9.18
-   ```
-
-2. **CORS Issues**:
-   - Verify frontend URL is in CORS origins list in `app.py`
-   - Check that requests include proper headers
-
-3. **Simulation Errors**:
-   - Validate input data format
-   - Check pandapower/OpenDSS installation
-   - Review error logs for specific issues
-
-4. **Performance Issues**:
-   - Consider increasing Gunicorn workers
-   - Monitor memory usage for large networks
-   - Implement caching for repetitive calculations
-
-5. **Deployment Issues**:
-   ```bash
-   # Check logs
-   heroku logs --tail  # For Heroku
-   
-   # Verify environment variables
-   heroku config  # For Heroku
-   
-   # Test locally first
-   gunicorn app:app --bind 0.0.0.0:5000
-   ```
-
-## Development
-
-### Project Structure
+# Electrisim Backend
+
+The simulation server behind **[Electrisim](https://app.electrisim.com/)**, a web application for drawing power system single-line diagrams and running engineering studies on them.
+
+The frontend sends the diagram as JSON. This Flask server builds the network in pandapower, OpenDSS or ANDES, runs the study and returns the results that the frontend puts back on the diagram.
+
+- 🌐 **Application**: [app.electrisim.com](https://app.electrisim.com/)
+- 📖 **Documentation**: [electrisim.com/documentation.html](https://electrisim.com/documentation.html)
+- 📁 **Frontend repository**: [electrisim/appElectrisimFrontend](https://github.com/electrisim/appElectrisimFrontend)
+- 🏷️ **Current release**: 1.24.0
+
+## Studies
+
+The studies follow the groups of the **Simulate** menu in the frontend.
+
+| Group | Study | Engine / standard | Module |
+|---|---|---|---|
+| **Power Flow** | Load Flow (Newton-Raphson, Iwamoto, BFSW, Gauss-Seidel, FDBX/FDXB; tap-changer and shunt controllers; Q limits) | pandapower; lightsim2grid for large Newton-Raphson cases | `pandapower_electrisim.py`, `warm_loadflow.py` |
+| | Load Flow on OpenDSS (Snapshot, Daily, Yearly, Duty cycle, Monte Carlo) | OpenDSSDirect.py | `opendss_electrisim.py` |
+| | Contingency Analysis (N-1, islanding) | pandapower | `pandapower_electrisim.py` |
+| | Time Series Simulation | pandapower | `pandapower_electrisim.py` |
+| | Optimal Power Flow (AC/DC) | pandapower | `pandapower_electrisim.py` |
+| **Short Circuit & Protection** | Short Circuit IEC 60909 (3-phase, 2-phase, 1-phase; min/max; 50/60 Hz; converter contribution; unearthed networks) | pandapower | `pandapower_electrisim.py`, `converter_sc_electrisim.py`, `sc_zero_sequence_zbus.py`, `sc_fault_location.py` |
+| | Breaking current, DC component and IEC 62271-100 circuit-breaker check | IEC 60909 / IEC 62271-100 | `iec_breaking_electrisim.py` |
+| | Short Circuit ANSI/IEEE C37 (momentary and interrupting duty) | ANSI/IEEE C37 | `ansi_shortcircuit_electrisim.py` |
+| | Short Circuit on OpenDSS | OpenDSSDirect.py | `opendss_electrisim.py` |
+| | POI fault study (breaker duty, NGR grounding, close-in vs remote) | IEC 60909 | `poi_fault_study_electrisim.py` |
+| | Protection Coordination (IDMT/definite time relays, fuses) | pandapower | `pandapower_electrisim.py` |
+| | Arc Flash | IEEE 1584-2018 | `arcflash_electrisim.py` |
+| **Stability & Dynamics** | Voltage Stability Margin (P-V curves) | pandapower | `voltage_stability_electrisim.py` |
+| | Motor Starting (steady-state locked rotor and dynamic run-up) | pandapower / ANDES | `motor_starting_electrisim.py` |
+| | Transient Stability (incl. STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
+| | Eigenvalue Analysis | ANDES | `andes_electrisim.py` |
+| | Small-signal screening of a converter plant on a weak grid | CIGRE TB 928 | `small_signal_tb928_electrisim.py` |
+| | Grid-Forming STATCOM EMT Test (STATCOM and supercapacitors in the time domain) | own EMT model | `grid_forming_emt_electrisim.py` |
+| **Grid Connection & Power Quality** | Grid Code Compliance P-Q and V-Q (U-Q/Pmax) at the point of connection | pandapower | `grid_code_pq_electrisim.py`, `grid_code_vq_electrisim.py` |
+| | Reactive Power Capability (park controller, plant supervisory controller) | pandapower | `park_q_control.py`, `plant_supervisory_control.py`, `storage_q_capability.py` |
+| | Weak Grid Connection of a wind power plant | CIGRE TB 671 | `weak_grid_connection_electrisim.py` |
+| | Harmonic Analysis | OpenDSS | `opendss_electrisim.py`, `harmonic_operating_point.py` |
+| | DG Interconnection Screening | OpenDSS | `opendss_electrisim.py` |
+| **Planning & Sizing** | BESS Preliminary Design (load-flow cases, rating checks, P/Q envelope, tap sweep) | pandapower | `bess_preliminary_electrisim.py` |
+| | BESS Sizing for busbar requirements | pandapower | `pandapower_electrisim.py` |
+| | BESS Dispatch Reversal (IEEE 1547 inverter) | OpenDSS + EPRI OpenDER | `opender_electrisim.py` |
+| | Grid-Forming STATCOM Sizing (converter rating and supercapacitor bank) | pandapower | `grid_forming_statcom_electrisim.py` |
+| | Data Center Site Screening (MW sweep, headroom, N-1, N-1-1) | pandapower | `data_center_site_screening_electrisim.py` |
+| | Economic Analysis | pandapower | `pandapower_electrisim.py` |
+
+Also supported:
+
+- **Import** of pandapower `.py` scripts (run in a restricted sandbox, see `script_guard.py`) and OpenDSS `.dss` files into a diagram.
+- **Export** of the network as a pandapower Python script, and of the pandapower/OpenDSS results as text.
+- **WECC aggregation** of a wind farm collector system into an equivalent for power flow (`wecc_aggregation_electrisim.py`).
+
+## Technology
+
+| | |
+|---|---|
+| Web framework | Flask 3, Flask-CORS, Gunicorn |
+| Power flow / short circuit | [pandapower](https://pandapower.readthedocs.io/) 3.3.2, [lightsim2grid](https://github.com/Grid2Op/lightsim2grid) 1.0.0, numba |
+| Distribution / harmonics | [OpenDSSDirect.py](https://github.com/dss-extensions/OpenDSSDirect.py) |
+| Dynamics | [ANDES](https://github.com/CURENT/andes) |
+| Inverter models | [EPRI OpenDER](https://github.com/epri-dev/OpenDER) |
+| Arc flash | arcflash-calc, pint |
+| Numerics | NumPy, pandas, matplotlib |
+
+All versions are in [requirements.txt](requirements.txt).
+
+## Project structure
 
 ```
 appElectrisimBackend/
-├── app.py                          # Flask application entry point
-├── pandapower_electrisim.py        # pandapower simulation wrapper
-├── opendss_electrisim.py          # OpenDSS simulation wrapper
-├── requirements.txt               # Python dependencies
-├── runtime.txt                   # Python version for deployment
-├── Procfile                      # Process configuration for cloud deployment
-├── test_*.py                     # Test suites
-└── README.md                     # This file
+├── app.py                         # Flask app: CORS, request handling, study dispatch, import endpoints
+├── pandapower_electrisim.py       # Builds the pandapower network; load flow, SC, OPF, contingency, time series, protection, economics
+├── opendss_electrisim.py          # OpenDSS load flow, short circuit, harmonics, DG screening
+├── andes_electrisim.py            # ANDES transient stability and eigenvalues
+├── *_electrisim.py                # One module per study (see the table above)
+├── script_guard.py                # Sandbox for uploaded pandapower scripts
+├── create_network_from_data.py    # Writes a pandapower .py model from diagram JSON
+├── samples/
+│   ├── run_all_tests.py           # Runs every smoke test
+│   ├── test_*.py                  # Standalone smoke tests, one per feature
+│   ├── fixtures/                  # Diagram JSON payloads used by the tests
+│   └── *.py                       # Example networks
+├── requirements.txt
+├── runtime.txt                    # Python version
+├── Procfile                       # web: gunicorn app:app
+└── railway.toml                   # Railway deployment
 ```
 
-### Adding New Features
+## Running locally
 
-1. **Create feature branch**:
+Requires Python 3.10 or 3.11.
+
 ```bash
-git checkout -b feature/new-analysis-type
+git clone https://github.com/electrisim/appElectrisimBackend.git
+cd appElectrisimBackend
+
+python -m venv .venv
+# Windows
+.venv\Scripts\activate
+# macOS / Linux
+source .venv/bin/activate
+
+pip install -r requirements.txt
+python app.py
 ```
 
-2. **Implement changes**:
-   - Add new simulation functions to appropriate engine file
-   - Update API routes in `app.py`
-   - Add corresponding tests
+The server listens on `http://127.0.0.1:5000` and logs to the terminal and to `electrisim-dev.log`. If the port is already taken by another `app.py`, it stops with a message.
 
-3. **Test thoroughly**:
+When the frontend runs on `localhost` or `127.0.0.1`, it sends its requests to `http://127.0.0.1:5000` automatically. You can force a backend with `?backend=local` or `?backend=tunnel` in the frontend URL.
+
+### Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `5000` | Port to listen on (Railway sets it) |
+| `HOST` | `0.0.0.0` | Bind address in development |
+| `CORS_ORIGINS` | see below | Comma-separated list of allowed origins |
+| `FLASK_DEBUG` | off | `1` turns on the Werkzeug debugger. Never enable it on a reachable port: it allows code execution |
+| `FLASK_ENV` / `RAILWAY_ENVIRONMENT` | — | Either one switches to production mode |
+
+When `CORS_ORIGINS` is not set, the server allows any `localhost` / `127.0.0.1` / `[::1]` port, `*.devtunnels.ms`, `*.githubpreview.dev`, `app.electrisim.com`, `www.electrisim.com` and `electrisim.com`.
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/` | Health check |
+| `POST` | `/` | Run a study |
+| `POST` | `/import-pandapower` | `{"content": "<pandapower .py script>"}` → diagram JSON |
+| `POST` | `/import-opendss` | `{"content": "<OpenDSS .dss text>"}` → diagram JSON |
+| `GET` | `/robots.txt` | Disallows indexing |
+
+### `POST /`
+
+The body is a JSON object of diagram elements keyed by index. Each element has a `typ`. One entry carries the study and its settings; its `typ` selects the study, for example `PowerFlowPandaPower Parameters`, `ShortCircuitPandaPower`, `TransientStabilityAndes` or `WeakGridConnectionTB671`.
+
+```json
+{
+  "0": { "typ": "PowerFlowPandaPower Parameters", "frequency": "50", "algorithm": "nr",
+         "calculate_voltage_angles": "auto", "initialization": "auto" },
+  "1": { "typ": "External Grid0", "name": "mxCell_5128", "bus": "mxCell_5020",
+         "vm_pu": "1.03", "va_degree": "0", "s_sc_max_mva": "10000" },
+  "2": { "typ": "Bus0", "name": "mxCell_5020", "vn_kv": "380" }
+}
+```
+
+Full payloads are in [samples/fixtures](samples/fixtures).
+
+- The request body may be gzip-compressed (`Content-Encoding: gzip`), and responses over 1 KB are gzip-compressed when the client accepts it.
+- Long studies (BESS preliminary design, reactive power capability, grid code P-Q / V-Q, data center site screening) can stream progress as NDJSON when the frontend asks for it.
+- Errors come back as JSON with an `error` field. Results are keyed by element so the frontend can place them on the diagram.
+
+## Tests
+
+Each `samples/test_*.py` is a standalone smoke test that exits non-zero on failure.
+
 ```bash
-pytest test_new_feature.py
+python samples/run_all_tests.py                 # run all
+python samples/run_all_tests.py -k ansi grid    # only files whose name contains a term
+python samples/run_all_tests.py --timeout 900   # per-file timeout in seconds (default 600)
+python samples/test_weak_grid_connection.py     # run one
 ```
 
-4. **Submit pull request** with comprehensive description
+## Deployment
 
-## Performance Considerations
+Production runs on [Railway](https://railway.app) at `https://sim.electrisim.com`, built with Nixpacks from [railway.toml](railway.toml) and started with `gunicorn app:app`. Railway redeploys on every push to `main`.
 
-- **Memory Usage**: Large power systems may require significant RAM
-- **CPU Usage**: Complex simulations are computationally intensive
-- **Scaling**: Consider horizontal scaling for high-traffic deployments
-- **Caching**: Implement Redis/Memcached for repeated calculations
+Any host that runs a Python WSGI app works the same way:
 
-## Security
+```bash
+pip install -r requirements.txt
+gunicorn app:app --bind 0.0.0.0:$PORT
+```
 
-- **CORS Configuration**: Properly configured for known domains
-- **Input Validation**: Implement comprehensive input sanitization
-- **Rate Limiting**: Consider adding rate limiting for production
-- **HTTPS**: Always use HTTPS in production environments
+Put it behind HTTPS and set `CORS_ORIGINS` to the domain that serves the frontend.
 
 ## Contributing
 
-We welcome contributions! Please:
-
-1. Fork the repository
-2. Create a feature branch
-3. Make changes with tests
-4. Submit a pull request
-
-### Development Guidelines
-- Follow Python PEP 8 style guidelines
-- Add unit tests for new features
-- Update documentation for API changes
-- Ensure backward compatibility
+1. Create a branch from `main`.
+2. Add the study as its own `*_electrisim.py` module and dispatch it from `app.py` on its `typ`.
+3. Add a `samples/test_*.py` smoke test, with a fixture in `samples/fixtures/` if it needs a diagram.
+4. Run `python samples/run_all_tests.py` and open a pull request.
 
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
-
-## Support
-
-- **Documentation**: [GitHub Wiki](../../wiki)
-- **Issues**: [GitHub Issues](../../issues)
-- **API Questions**: Use the `electrisim-api` tag on Stack Overflow
-
-## Roadmap
-
-🚧 **Upcoming Features**:
-- integrating OpenDSS for further functionality- 
-- Enhanced caching mechanisms
-- Machine learning integration
-- Distributed computing support
-- Integrating AI
+Apache License 2.0.
 
 ---
 
-**Electrisim Backend** - Powering electrical engineering calculations with robust, scalable APIs.
-
-For frontend repository and user interface, visit: [Frontend Repository](../appElectrisim/)
+For the editor, the dialogs and the result views, see the [frontend repository](https://github.com/electrisim/appElectrisimFrontend).
