@@ -510,7 +510,7 @@ def simulation():
                         f"raw_shunt={in_data[x].get('run_control_shunt')!r}"
                     )
 
-                    net = pp.create_empty_network(f_hz=frequency)
+                    net = pandapower_electrisim.electrisim_empty_network(f_hz=frequency)
 
                     Busbars = pandapower_electrisim.create_busbars(in_data, net)
                     pandapower_electrisim.create_other_elements(in_data, net, x, Busbars)
