@@ -872,7 +872,9 @@ def simulation():
                 # Extract user email for logging
                 user_email = in_data[x].get('user_email', 'unknown@user.com')
 
-                net = pp.create_empty_network()
+                # The system frequency sets the DC time constant of the breaking current and the
+                # line charging (C0) that carries single-phase faults on unearthed systems.
+                net = pp.create_empty_network(f_hz=_iec_60909_frequency(in_data[x].get('frequency', '50')))
                 Busbars = pandapower_electrisim.create_busbars(in_data, net)
                 pandapower_electrisim.create_other_elements(in_data, net, x, Busbars)
                 export_python = _coerce_export_flag(in_data[x].get('exportPython', False))
