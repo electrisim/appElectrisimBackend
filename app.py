@@ -1240,6 +1240,38 @@ def simulation():
                     return response
                 return response_data
 
+            if "WeakGridConnectionTB671" in typ:
+                import weak_grid_connection_electrisim
+                user_email = in_data[x].get('user_email', 'unknown@user.com')
+                print(f"=== WEAK GRID CONNECTION (CIGRE TB 671) REQUESTED BY USER: {user_email} ===")
+                response_data = weak_grid_connection_electrisim.weak_grid_connection_study(in_data, x)
+
+                accept_encoding = request.headers.get('Accept-Encoding', '')
+                if 'gzip' in accept_encoding and len(response_data) > 1024:
+                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    response = make_response(compressed)
+                    response.headers['Content-Encoding'] = 'gzip'
+                    response.headers['Content-Type'] = 'application/json'
+                    response.headers['Content-Length'] = len(compressed)
+                    return response
+                return response_data
+
+            if "GridFormingStatcomEmt" in typ:
+                import grid_forming_emt_electrisim
+                user_email = in_data[x].get('user_email', 'unknown@user.com')
+                print(f"=== GRID-FORMING STATCOM EMT TEST REQUESTED BY USER: {user_email} ===")
+                response_data = grid_forming_emt_electrisim.grid_forming_emt_study(in_data, x)
+
+                accept_encoding = request.headers.get('Accept-Encoding', '')
+                if 'gzip' in accept_encoding and len(response_data) > 1024:
+                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    response = make_response(compressed)
+                    response.headers['Content-Encoding'] = 'gzip'
+                    response.headers['Content-Type'] = 'application/json'
+                    response.headers['Content-Length'] = len(compressed)
+                    return response
+                return response_data
+
             if "GridFormingStatcomSizing" in typ:
                 import grid_forming_statcom_electrisim
                 user_email = in_data[x].get('user_email', 'unknown@user.com')
