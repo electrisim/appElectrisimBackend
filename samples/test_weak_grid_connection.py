@@ -400,6 +400,10 @@ def test_small_signal_two_statcoms():
     split = _post(_fixture_with_second_statcom(), sk_min_mva="1000", outages="false", ss_statcom_mva="100")
     units = split["small_signal"]["statcom"]["units"]
     assert [round(u["s_mva"], 6) for u in units] == [50.0, 50.0], units
+    # a typed rating is a converter of that size with the same coupling reactance in ohms: on 50 MVA instead of
+    # 200 MVA the per-unit reactance is a quarter
+    x200 = {u["name"]: u["x_coupling_pu"] for u in st["units"]}
+    assert all(abs(u["x_coupling_pu"] - x200[u["name"]] * 50.0 / 200.0) < 1e-3 for u in units), (units, x200)
 
 
 if __name__ == "__main__":
