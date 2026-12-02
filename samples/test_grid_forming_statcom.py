@@ -155,6 +155,31 @@ def test_offshore_wind_model():
     assert out["plant"]["share"] is None
 
 
+def test_larger_converter_keeps_the_reactive_range_free():
+    """A converter typed above the Q range of its STATCOM keeps that range for voltage control; the rest of its
+    current is free for active power, and the phase jump is sized at the reactive power kept free."""
+    lf = _post_fixture(requirement_set="pse_grid_forming")
+    out = _post_fixture(requirement_set="pse_grid_forming", q_reserve_mode="full", statcom_rating_mva="280")
+    st = out["statcom"]
+    assert st["rating_mva"] == 280.0 and st["rating_from_model_mva"] == 200.0, st
+    assert st["q_reserve_mode"] == "full" and abs(st["q_reserved_mvar"] - 200.0) < 1e-6, st
+    # the same coupling reactance in ohms, on the larger rating
+    assert abs(st["x_coupling_ohm"] - lf["statcom"]["x_coupling_ohm"]) < 0.5, (st, lf["statcom"])
+    # the phase jump at 200 Mvar: a higher internal voltage than at the reactive power of the load flow
+    assert abs(st["phase_jump_q_mvar"] - 200.0) < 1e-6 and st["phase_jump_e_pu"] > lf["statcom"]["phase_jump_e_pu"]
+    assert st["phase_jump_mw"] > lf["statcom"]["phase_jump_mw"]
+    jump = next(d for d in out["duties"] if d["key"] == "phase_jump")
+    assert "kept free for reactive power" in jump["basis"], jump["basis"]
+    # converter check: the peak active power on top of the 200 Mvar kept free
+    peak = out["requirement"]["peak_mw"]
+    assert abs(st["required_rating_mva"] - (peak ** 2 + 200.0 ** 2) ** 0.5) < 0.2, (st, peak)
+    assert st["rating_ok"] is True
+    assert abs(st["p_headroom_mw"] - (280.0 ** 2 - 200.0 ** 2) ** 0.5) < 0.5, st
+    # in the load-flow mode the reactive power of the load flow is used, as before
+    assert lf["statcom"]["q_reserve_mode"] == "load_flow"
+    assert abs(lf["statcom"]["phase_jump_q_mvar"] - lf["statcom"]["q_operating_mvar"]) < 0.01
+
+
 def test_two_statcoms_share_the_plant():
     data = _fixture_with_second_statcom()
     out = _post_fixture(data, requirement_set="pse_grid_forming")

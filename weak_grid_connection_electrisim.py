@@ -1273,12 +1273,14 @@ def _small_signal(ctx, st, ind_min, params, f0, scr_low):
     ss_mva = _num(params.get('ss_statcom_mva'), 0.0)
     stat = [d for d in ctx.devices if d['kind'] == 'STATCOM' and d['bus'] in st.pos]
 
-    def _coupling(d):
+    def _coupling(d, s_mva):
+        # the coupling reactance of the STATCOM in the model, in ohms, on the rating used here: a rating typed in
+        # the dialog is a larger (or smaller) converter with the same reactance, as in the sizing and the EMT test
         idx = d.get('index')
         if idx is not None and 'ssc' in net and idx in net.ssc.index:
             row = net.ssc.loc[idx]
             vn = float(net.bus.at[d['bus'], 'vn_kv'])
-            z_base = vn * vn / d['mva']
+            z_base = vn * vn / s_mva
             x_c = abs(_num(row.get('x_ohm'), 0.0))
             r_c = abs(_num(row.get('r_ohm'), 0.0))
             if x_c > 0:
@@ -1294,13 +1296,14 @@ def _small_signal(ctx, st, ind_min, params, f0, scr_low):
             seen[name] = seen.get(name, 0) + 1
             if seen[name] > 1:
                 name = f'{name} ({seen[name]})'
-            statcoms.append({'name': name, 'bus': d['bus'],
-                             's_mva': ss_mva * d['mva'] / total if ss_mva > 0 else d['mva'],
-                             'zc': _coupling(d) or ss.STATCOM_COUPLING_PU, 'assumed': False})
+            s_unit = ss_mva * d['mva'] / total if ss_mva > 0 else d['mva']
+            statcoms.append({'name': name, 'bus': d['bus'], 's_mva': s_unit,
+                             'zc': _coupling(d, s_unit) or ss.STATCOM_COUPLING_PU, 'assumed': False})
     elif stat:
         d = max(stat, key=lambda it: it['mva'])
-        statcoms = [{'name': d['name'], 'bus': d['bus'], 's_mva': ss_mva if ss_mva > 0 else d['mva'],
-                     'zc': _coupling(d) or ss.STATCOM_COUPLING_PU, 'assumed': False}]
+        s_unit = ss_mva if ss_mva > 0 else d['mva']
+        statcoms = [{'name': d['name'], 'bus': d['bus'], 's_mva': s_unit,
+                     'zc': _coupling(d, s_unit) or ss.STATCOM_COUPLING_PU, 'assumed': False}]
     else:
         statcoms = [{'name': 'STATCOM (assumed)', 'bus': ctx.poc, 's_mva': ss_mva if ss_mva > 0 else 0.2 * plant_p,
                      'zc': ss.STATCOM_COUPLING_PU, 'assumed': True}]

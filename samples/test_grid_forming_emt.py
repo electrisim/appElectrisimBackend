@@ -144,6 +144,7 @@ def test_offshore_wind_model():
     assert out.get("study") == "grid_forming_statcom_emt", out
     assert out["modes"] == ["gfm", "gfl"]
     assert out["statcom"]["rating_mva"] == 200.0 and out["bank"] is not None
+    assert out["statcom"]["rating_diagram_mva"] == 200.0
     assert abs(out["control"]["gfm"]["h_s"] - 3.0 * 450.0 / 200.0) < 1e-6
     items = [row["item"] for row in out["checks"]]
     assert "Voltage source" in items and "Inertia" in items and "Bank" in items
@@ -173,6 +174,17 @@ def test_offshore_wind_model():
     refused = _post_fixture("pse_island", control="gfm")
     assert "bank" in refused.get("error", ""), refused
 
+
+
+def test_sizing_rating_above_the_diagram_statcom():
+    """A sizing run on a typed 280 MVA converter: the EMT uses it and still names the 200 MVA STATCOM of the diagram."""
+    sizing = dict(SIZING_SETS["pse_grid_forming"], requirement_set="pse_grid_forming",
+                  statcom_rating_mva="280", q_reserve_mode="full")
+    out = _post_fixture("pse_grid_forming", sizing_json=json.dumps(sizing), ev_rocof="false",
+                        ev_oscillation="false", ev_dip="false", ev_design="false")
+    st = out["statcom"]
+    assert st["rating_mva"] == 280.0 and st["rating_model_mva"] == 280.0, st
+    assert st["rating_diagram_mva"] == 200.0, st
 
 
 def test_time_step_from_the_eigenvalues():

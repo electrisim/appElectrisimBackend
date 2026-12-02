@@ -1134,6 +1134,7 @@ def _study(in_data, x):
             'name': sized['statcom'].get('name'), 'bus': bus_name, 'vn_kv': case['vn_kv'],
             'rating_mva': _r(case['s_mva'], 2), 'rating_model_mva': _r(case['s_model_mva'], 2),
             'required_rating_mva': sized['statcom'].get('required_rating_mva'),
+            'rating_diagram_mva': sized['statcom'].get('rating_from_model_mva'),
             'i_max_pu': case['i_max'], 'q0_mvar': _r(case['q0'] * case['s_mva'], 2), 'v0_pu': _r(case['v0'], 4),
             'x_coupling_pu': _r(case['xc'], 4), 'r_coupling_pu': _r(case['rc'], 4),
         },

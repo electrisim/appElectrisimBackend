@@ -691,7 +691,9 @@ def _checklist(kind, ctx):
                      'result': inertia_txt or off, 'status': conv if d['inertia'] else 'check'})
         rows.append({'item': 'Plant damping', 'requirement': 'Offshore wind farm: damping of oscillations',
                      'result': damping_txt or off, 'status': conv if d['damping'] else 'check'})
-        e_txt = (f" (internal voltage {ctx['phase_e']:.2f} p.u. with the reactive power of the load flow)"
+        q_txt = ('the reactive power kept free' if ctx.get('phase_q_txt', '').startswith('kept')
+                 else 'the reactive power of the load flow')
+        e_txt = (f" (internal voltage {ctx['phase_e']:.2f} p.u. with {q_txt})"
                  if ctx.get('phase_e', 1.0) > 1.0 else '')
         vs = (f"Coupling reactance {ctx['x_pu']:.2f} p.u.; a {d['phase_deg']:g}° phase jump draws "
               f"{ctx['phase_mw']:.1f} MW at once{e_txt}") if d['phase_jump'] else off
@@ -858,7 +860,9 @@ def _study(in_data, x, _internals=None):
 
     q_mode = str(params.get('q_reserve_mode', 'load_flow')).strip().lower()
     if q_mode == 'full':
-        q_reserved = rating
+        # the reactive power range of the STATCOM in the model (its Q max / Q min): a converter rated above it
+        # in this dialog keeps that range for voltage control and has the rest of its current for active power
+        q_reserved = min(rating_model, rating) if rating_model > 0 else rating
     elif q_mode == 'percent':
         q_reserved = min(max(_num(params.get('q_reserve_percent'), 50.0), 0.0), 100.0) / 100.0 * rating
     else:
@@ -885,13 +889,17 @@ def _study(in_data, x, _internals=None):
         x_grid = 0.0
         warnings.append('The grid reactance is unknown, so the phase-jump power counts the coupling reactance only.')
     phase_deg = min(max(_num(params.get('phase_jump_deg'), 10.0), 0.0), 90.0)
-    # at the reactive power of the load flow: a STATCOM that supplies reactive power has an internal voltage
-    # above 1 p.u. and draws more in the jump (the EMT test starts from the same operating point)
+    # a STATCOM that supplies reactive power has an internal voltage above 1 p.u. and draws more in the jump.
+    # By default at the reactive power of the load flow (the EMT test starts from the same operating point);
+    # with reactive power kept free for voltage control, the jump may come while the STATCOM gives all of it.
+    q_phase, q_phase_txt = q_operating, 'in the load flow'
+    if q_mode in ('full', 'percent') and (q_operating is None or q_reserved > q_operating):
+        q_phase, q_phase_txt = q_reserved, 'kept free for reactive power'
     phase_mw, phase_e = phase_jump_power(rating, x_c / z_base, x_grid / z_base, phase_deg, ssc_vm,
-                                         (q_operating / rating) if q_operating is not None else 0.0)
+                                         (q_phase / rating) if q_phase is not None else 0.0)
     phase_e = round(phase_e, 2)  # as printed: the notes and the results dialog show the same two decimals
-    phase_note = (f"internal voltage {phase_e:.2f} p.u. with {q_operating:,.0f} Mvar in the load flow"
-                  if phase_e > 1.0 and q_operating is not None else None)
+    phase_note = (f"internal voltage {phase_e:.2f} p.u. with {q_phase:,.0f} Mvar {q_phase_txt}"
+                  if phase_e > 1.0 and q_phase is not None else None)
 
     core = sizing_core(params, plant_mw, rating, phase_mw, f0, phase_note)
     d = core.pop('duties_settings')
@@ -947,7 +955,7 @@ def _study(in_data, x, _internals=None):
     kind = str(params.get('requirement_set', 'custom')).strip().lower()
     checklist = _checklist(kind, {
         'd': d, 'rating_ok': events_ok, 'rating': rating, 'q_reserved': q_reserved, 'x_pu': x_c / z_base,
-        'phase_mw': phase_mw, 'phase_e': phase_e, 'kinetic': kinetic,
+        'phase_mw': phase_mw, 'phase_e': phase_e, 'phase_q_txt': q_phase_txt, 'kinetic': kinetic,
         'inertia_peak': inertia_row['peak_mw'] if inertia_row else 0.0,
         'inertia_e': inertia_row['energy_discharge_mj'] if inertia_row else 0.0,
         'pcc_sk_min': (grid_pcc or {}).get('sk_min_mva'), 'storage': core['storage_needed'],
@@ -1009,12 +1017,14 @@ def _study(in_data, x, _internals=None):
             'bus': friendly.get(str(net.bus.at[ssc_bus, 'name']), str(net.bus.at[ssc_bus, 'name'])),
             'vn_kv': vn, 'rating_mva': _r(rating, 2), 'rating_from_model_mva': _r(rating_model, 2),
             'q_operating_mvar': _r(q_operating, 2), 'q_reserved_mvar': _r(q_reserved, 2),
+            'q_reserve_mode': q_mode if q_mode in ('full', 'percent') else 'load_flow',
             'overload_pu': overload, 'p_headroom_mw': _r(headroom, 2),
             'required_rating_mva': _r(required_rating, 1), 'rating_ok': rating_ok,
             'required_rating_events_mva': _r(required_events, 1), 'rating_ok_events': events_ok,
             'x_coupling_ohm': _r(x_c, 3), 'x_coupling_pu': _r(x_c / z_base, 3),
             'phase_jump_mw': _r(phase_mw, 2) if d['phase_jump'] else None,
             'phase_jump_e_pu': _r(phase_e, 2) if d['phase_jump'] else None,
+            'phase_jump_q_mvar': _r(q_phase, 2) if d['phase_jump'] and q_phase is not None else None,
         },
         'plant': {'p_mw': _r(plant_mw, 2), 'p_model_mw': _r(model_mw, 2), 's_mva': _r(plant_mva, 2), 'units': plant_units,
                   'kind': facility['kind'], 'name': facility['name'], 'base_mva': _r(facility_mva, 2),
