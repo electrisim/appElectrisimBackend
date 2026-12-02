@@ -684,7 +684,7 @@ def _checklist(kind, ctx):
     damping_txt = f"±{d['damping_mw']:.1f} MW at {d['damping_hz']:g} Hz" if d['damping'] else None
     conv = 'ok' if ctx['rating_ok'] else 'check'
     off = 'Duty switched off in this study'
-    agreed = ('The connection conditions leave the values to be agreed with the Operator at the design stage; '
+    agreed = ('The TSO requirements leave the values to be agreed with the Operator at the design stage; '
               'the numbers used here are your assumptions.')
     if kind == 'pse_grid_forming':
         rows.append({'item': 'Plant inertia', 'requirement': 'Offshore wind farm: synthetic inertia',
@@ -738,8 +738,8 @@ def _checklist(kind, ctx):
                                 'The turbine supplier states the minimum the turbines need.'),
                      'status': 'info'})
         rows.append({'item': 'Energy storage', 'requirement': 'Supercapacitors on the STATCOM',
-                     'result': ('Not asked for by these conditions.' if not ctx['storage'] else
-                                'Not asked for by these conditions; the bank below covers only the duties you switched on.'),
+                     'result': ('Not asked for by the 1st set of requirements.' if not ctx['storage'] else
+                                'Not asked for by the 1st set of requirements; the bank below covers only the duties you switched on.'),
                      'status': 'info'})
 
     frt = ctx.get('frt') or {}
