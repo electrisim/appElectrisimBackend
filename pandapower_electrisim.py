@@ -17699,13 +17699,15 @@ def _prot_extract_devices_for_ui(net, attach_summaries):
 
 
 def _prot_fault_bus_label(net, fault_bus_idx):
-    """Best-effort label for the fault bus (id, name, or index)."""
+    """Label of the fault bus: its name on the diagram (else its id, pandapower name or index)."""
     try:
         if fault_bus_idx in net.bus.index:
             row = net.bus.loc[fault_bus_idx]
             label_id = row['id'] if 'id' in row.index and pd.notna(row['id']) else None
             label_name = row['name'] if 'name' in row.index and pd.notna(row['name']) else None
-            return str(label_id or label_name or fault_bus_idx)
+            names = getattr(net, 'user_friendly_names', None) or {}
+            friendly = names.get(str(label_name)) if label_name is not None else None
+            return str(friendly or label_id or label_name or fault_bus_idx)
     except Exception:
         pass
     return str(fault_bus_idx)
@@ -17825,6 +17827,16 @@ def _prot_extract_short_circuit_at_bus(net_sc, bus_idx):
 
 def _prot_switch_current_ka(net_sc, sw_idx, fault_bus_idx=None):
     """Best available branch current at a switch for Electrisim-side relays."""
+    # The switch current is the branch current on the switch's own side (see
+    # _prot_copy_switch_currents); the branch tables below are the fallback.
+    try:
+        res = getattr(net_sc, 'res_switch_sc', None)
+        if res is not None and 'ikss_ka' in res.columns and int(sw_idx) in res.index:
+            value = res.at[int(sw_idx), 'ikss_ka']
+            if pd.notna(value):
+                return abs(float(value))
+    except Exception:
+        pass
     try:
         sw = net_sc.switch.loc[int(sw_idx)]
         et, element = str(sw.get('et')), int(sw.get('element'))
@@ -18021,6 +18033,136 @@ def _prot_native_and_custom_trips(net_sc, attach_summaries, summary_by_sw_idx, f
     return trip, warning
 
 
+def _prot_line_label(net, line_idx):
+    """The line's name on the diagram (else its pandapower name or index)."""
+    try:
+        raw = net.line.at[int(line_idx), 'name']
+    except Exception:
+        return str(line_idx)
+    names = getattr(net, 'user_friendly_names', None) or {}
+    label = names.get(str(raw)) if pd.notna(raw) else None
+    return str(label or (raw if pd.notna(raw) else None) or line_idx)
+
+
+def _prot_resolve_line_idx(net, value):
+    """pandapower index of the faulted line: an index, or the line's diagram id or name.
+
+    Returns (index, None), or (None, message) when no line matches.
+    """
+    text = str(value).strip()
+    try:
+        idx = int(float(text))
+        if float(text) == idx:
+            if idx in net.line.index:
+                return idx, None
+            known = f"0 to {int(net.line.index.max())}" if len(net.line) else "none"
+            return None, f"There is no line with index {idx} (line indices in this model: {known})."
+    except (TypeError, ValueError):
+        pass
+    names = getattr(net, 'user_friendly_names', None) or {}
+    for column in ('id', 'name'):
+        if column in net.line.columns:
+            hits = net.line.index[net.line[column].astype(str) == text].tolist()
+            if hits:
+                return int(hits[0]), None
+    hits = [int(i) for i in net.line.index if str(names.get(str(net.line.at[i, 'name']), '')) == text]
+    if len(hits) == 1:
+        return hits[0], None
+    return None, f'The faulted line "{text}" was not found in the model. Pick the line again in the Fault tab.'
+
+
+def _prot_split_line(base_net, line_idx, fraction):
+    """Copy of the network with a fault bus on the line at `fraction` of its length from its from-bus.
+
+    pandapower's create_sc_bus built the second part of the line from R, X, C and the current
+    rating only, so that part had no zero-sequence data (a single-phase fault stopped with
+    "invalid value encountered in divide"), one system instead of `parallel`, and no G or
+    derating factor. Here both parts keep every line parameter. A line switch at the to-bus
+    moves to the second part. Returns (network, fault bus index).
+    """
+    net = deepcopy(base_net)
+    line_idx = int(line_idx)
+    row = net.line.loc[line_idx]
+    from_bus, to_bus = int(row['from_bus']), int(row['to_bus'])
+    length = float(row['length_km'])
+    fault_bus = int(pp.get_free_id(net.bus))
+    pp.create_bus(net, vn_kv=float(net.bus.at[from_bus, 'vn_kv']), index=fault_bus, type='b',
+                  name=f"{_prot_line_label(net, line_idx)} at {fraction * 100:g} %",
+                  zone=net.bus.at[from_bus, 'zone'] if 'zone' in net.bus.columns else None)
+    try:  # the fault bus between the line's ends on the plot
+        ends = [json.loads(net.bus.at[b, 'geo'])['coordinates'] for b in (from_bus, to_bus)]
+        point = [a + fraction * (b - a) for a, b in zip(ends[0], ends[1])]
+        net.bus.at[fault_bus, 'geo'] = json.dumps({'type': 'Point', 'coordinates': point})
+    except Exception:
+        pass
+    second = int(pp.get_free_id(net.line))
+    part = net.line.loc[[line_idx]].copy()
+    part.index = pd.Index([second], dtype=net.line.index.dtype)
+    part['from_bus'] = fault_bus
+    part['length_km'] = length * (1.0 - fraction)
+    net.line = pd.concat([net.line, part])
+    net.line.at[line_idx, 'to_bus'] = fault_bus
+    net.line.at[line_idx, 'length_km'] = length * fraction
+    at_to_end = (net.switch['et'] == 'l') & (net.switch['element'] == line_idx) & (net.switch['bus'] == to_bus)
+    net.switch.loc[at_to_end, 'element'] = second
+    return net, fault_bus
+
+
+def _prot_copy_switch_currents(net):
+    """Each line or transformer switch gets the current of its branch on the switch's own side.
+
+    pandapower copies only line and two-winding transformer currents (a three-winding
+    transformer switch stayed empty, so its relay never tripped).
+    """
+    res = getattr(net, 'res_switch_sc', None)
+    if res is None or net.switch.empty:
+        return
+    tables = {'l': ('line', 'res_line_sc'), 't': ('trafo', 'res_trafo_sc'), 't3': ('trafo3w', 'res_trafo3w_sc')}
+    for sw_idx, sw in net.switch.iterrows():
+        et = str(sw['et'])
+        if et not in tables or sw_idx not in res.index:
+            continue
+        element_table, result_table = tables[et]
+        element = int(sw['element'])
+        result = getattr(net, result_table, None)
+        if result is None or element not in result.index or element not in net[element_table].index:
+            continue
+        if et == 'l':
+            column = 'ikss_ka'
+        else:
+            sides = ('hv', 'mv', 'lv') if et == 't3' else ('hv', 'lv')
+            side = next((s for s in sides if int(net[element_table].at[element, f'{s}_bus']) == int(sw['bus'])), None)
+            if side is None:
+                continue
+            column = f'ikss_{side}_ka'
+        if column in result.columns:
+            res.at[sw_idx, 'ikss_ka'] = result.at[element, column] if bool(sw['closed']) else 0.0
+    if 'in_ka' in net.switch.columns and 'ikss_ka' in res.columns:
+        rated = pd.to_numeric(net.switch['in_ka'], errors='coerce').reindex(res.index)
+        res['loading_percent'] = res['ikss_ka'] / rated * 100.0
+
+
+def _prot_relay_currents(net_sc, fault_type, case, fault_bus):
+    """Make the switch currents the relays read the largest phase current of each branch.
+
+    For a single-phase fault pandapower spread the whole fault current over the
+    positive-sequence network, and for a two-phase fault it left out the transformer phase
+    shift: behind a Dyn transformer a relay saw sqrt(3) times its current for a single-phase
+    fault and 2/sqrt(3) less for a two-phase fault. electrisim_branch_sc_results gives the
+    line and transformer currents of the IEC Short Circuit study. Returns a warning or None.
+    """
+    warning = None
+    if fault_type in ('1ph', '2ph'):
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                electrisim_branch_sc_results(net_sc, fault=fault_type, case=case, bus=int(fault_bus))
+        except Exception as e:
+            warning = (f'The phase currents of the {fault_type} fault could not be calculated ({e}). The relays '
+                       'used pandapower branch currents, which are wrong behind a transformer with a phase shift.')
+    _prot_copy_switch_currents(net_sc)
+    return warning
+
+
 def _prot_run_bus_scenario(base_net, fault_bus_idx, fault_type, case, attach_summaries):
     """Short-circuit and protection times for a fault placed directly on a bus."""
     summary_by_sw_idx = {int(s['sw_idx']): s for s in attach_summaries if s.get('sw_idx') is not None}
@@ -18038,6 +18180,7 @@ def _prot_run_bus_scenario(base_net, fault_bus_idx, fault_type, case, attach_sum
             'short_circuit': {},
         }
 
+    current_warning = _prot_relay_currents(net_sc, fault_type, case, fault_bus_idx)
     sc_info = _prot_extract_short_circuit_at_bus(net_sc, fault_bus_idx)
     trip, prot_warning = _prot_native_and_custom_trips(
         net_sc, attach_summaries, summary_by_sw_idx, fault_type, int(fault_bus_idx)
@@ -18053,8 +18196,9 @@ def _prot_run_bus_scenario(base_net, fault_bus_idx, fault_type, case, attach_sum
         'short_circuit': sc_info,
         'trip': trip,
     }
-    if prot_warning:
-        out['warning'] = prot_warning
+    warnings_text = ' '.join(w for w in (current_warning, prot_warning) if w)
+    if warnings_text:
+        out['warning'] = warnings_text
     return out
 
 
@@ -18063,47 +18207,35 @@ def _prot_run_scenario(base_net, sc_line_id, sc_fraction, fault_type, case, atta
     Run a single fault scenario on a copy of the network and return:
     - per-device trip rows (switch_id, tripped, t_trip_s, ikss_ka)
     - the fault bus label
-    Uses pandapower.protection.utility_functions.create_sc_bus + sc.calc_sc +
+    Splits the line at the fault (_prot_split_line), then sc.calc_sc and
     calculate_protection_times.
     """
-    try:
-        from pandapower.protection.utility_functions import create_sc_bus
-    except ImportError as e:
-        return {
-            'sc_line_id': int(sc_line_id),
-            'sc_fraction': float(sc_fraction),
-            'error': f'pandapower.protection is unavailable: {e}',
-            'fault_bus': None,
-            'trip': [],
-        }
-
     # Map sw_idx -> frontend summary so the trip rows show user-friendly labels.
     summary_by_sw_idx = {int(s['sw_idx']): s for s in attach_summaries if s.get('sw_idx') is not None}
+    line_name = _prot_line_label(base_net, sc_line_id)
+    failed = {
+        'fault_location_mode': 'line',
+        'sc_line_id': int(sc_line_id),
+        'sc_line_name': line_name,
+        'sc_fraction': float(sc_fraction),
+        'fault_bus': None,
+        'trip': [],
+    }
+    if not bool(base_net.line.at[int(sc_line_id), 'in_service']):
+        return {**failed, 'error': f'Line {line_name} (index {int(sc_line_id)}) is out of service.'}
 
     try:
-        net_sc = create_sc_bus(deepcopy(base_net), sc_line_id=int(sc_line_id), sc_fraction=float(sc_fraction))
+        net_sc, fault_bus = _prot_split_line(base_net, int(sc_line_id), float(sc_fraction))
     except Exception as e:
-        return {
-            'sc_line_id': int(sc_line_id),
-            'sc_fraction': float(sc_fraction),
-            'error': f'create_sc_bus failed: {e}',
-            'fault_bus': None,
-            'trip': [],
-        }
+        return {**failed, 'error': f'The fault bus could not be placed on line {line_name}: {e}'}
 
     try:
-        fault_bus = int(max(net_sc.bus.index))
         ensure_ext_grid_zero_sequence_min(net_sc)
         sc.calc_sc(net_sc, bus=fault_bus, branch_results=True, fault=fault_type, case=case)
     except Exception as e:
-        return {
-            'sc_line_id': int(sc_line_id),
-            'sc_fraction': float(sc_fraction),
-            'error': f'calc_sc failed: {e}',
-            'fault_bus': None,
-            'trip': [],
-        }
+        return {**failed, 'error': f'calc_sc failed: {e}'}
 
+    current_warning = _prot_relay_currents(net_sc, fault_type, case, fault_bus)
     trip, prot_warning = _prot_native_and_custom_trips(
         net_sc, attach_summaries, summary_by_sw_idx, fault_type, fault_bus
     )
@@ -18111,6 +18243,7 @@ def _prot_run_scenario(base_net, sc_line_id, sc_fraction, fault_type, case, atta
     out = {
         'fault_location_mode': 'line',
         'sc_line_id': int(sc_line_id),
+        'sc_line_name': line_name,
         'sc_fraction': float(sc_fraction),
         'fault_bus': _prot_fault_bus_label(net_sc, fault_bus),
         'fault_bus_idx': int(fault_bus),
@@ -18119,8 +18252,9 @@ def _prot_run_scenario(base_net, sc_line_id, sc_fraction, fault_type, case, atta
         'short_circuit': _prot_extract_short_circuit_at_bus(net_sc, fault_bus),
         'trip': trip,
     }
-    if prot_warning:
-        out['warning'] = prot_warning
+    warnings_text = ' '.join(w for w in (current_warning, prot_warning) if w)
+    if warnings_text:
+        out['warning'] = warnings_text
     return out
 
 
@@ -18194,6 +18328,7 @@ def _prot_check_miscoordination(net, scenarios, t_diff):
             if delta_t < t_diff:
                 miscoord.append({
                     'sc_line_id': scenario.get('sc_line_id'),
+                    'sc_line_name': scenario.get('sc_line_name'),
                     'sc_fraction': scenario.get('sc_fraction'),
                     'fault_bus': scenario.get('fault_bus'),
                     'primary_switch_id': primary.get('switch_id'),
@@ -18324,13 +18459,20 @@ def protection_coordination(net, prot_params, in_data):
                 }, separators=(',', ':'))
             scenarios.append(_prot_run_bus_scenario(net, fault_bus_idx, fault_type, case, attach_summaries))
         else:
-            if sc_line_id_raw in (None, '', 'all'):
+            if sc_line_id_raw is None or str(sc_line_id_raw).strip().lower() in ('', 'all'):
                 line_ids = [int(idx) for idx in net.line.index if net.line.at[idx, 'in_service']]
             else:
-                try:
-                    line_ids = [int(sc_line_id_raw)]
-                except (TypeError, ValueError):
-                    line_ids = [int(idx) for idx in net.line.index if net.line.at[idx, 'in_service']]
+                # The Fault tab sends the line's diagram id; older clients send its index.
+                line_idx, line_problem = _prot_resolve_line_idx(net, sc_line_id_raw)
+                if line_problem:
+                    return json.dumps({
+                        'error': True,
+                        'message': line_problem,
+                        'scenarios': [],
+                        'devices': [],
+                        'summary': {'converged': False},
+                    }, separators=(',', ':'))
+                line_ids = [line_idx]
             for line_id in line_ids:
                 scenarios.append(_prot_run_scenario(net, line_id, sc_fraction, fault_type, case, attach_summaries))
 
