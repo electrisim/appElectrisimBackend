@@ -112,16 +112,20 @@ def single_phase_charging_current() -> None:
 
 
 def earth_fault_relay_pickup() -> None:
-    # The relay of the faulted feeder, set 10 % above the current it measures at 50 Hz, picks the
-    # fault up only on a 60 Hz system.
-    i_relay_50 = 1000.0 * relay(run("50"), "EF-A")["ikss_ka"]
+    # The relay of the faulted feeder measures the residual current 3 I0 at its head: the charging
+    # current of the other feeder (10 of the 15 km of cable), as its own flows behind it.
+    data = run("50")
+    i_relay_50 = relay(data, "EF-A")["evaluation"]["residual_current_a"]
+    share = i_relay_50 / (1000.0 * fault_current_ka(data))
+    assert abs(share - 10.0 / 15.0) < 0.01, f"EF-A residual {i_relay_50} A is {share:.4f} of the fault current"
+    # Set 10 % above that current at 50 Hz, it picks the fault up only on a 60 Hz system.
     pickup = 1.1 * i_relay_50
     at50 = relay(run("50", pickup), "EF-A")
     at60 = relay(run("60", pickup), "EF-A")
     assert not at50["tripped"], at50
     assert at60["tripped"] and at60["t_trip_s"] == 0.5, at60
     print(f"EF-A set at {pickup:.1f} A: no trip at 50 Hz, trips at 60 Hz "
-          f"({1000.0 * at60['ikss_ka']:.1f} A)")
+          f"({at60['evaluation']['residual_current_a']:.1f} A)")
 
 
 def defaults() -> None:
