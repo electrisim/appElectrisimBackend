@@ -10263,7 +10263,7 @@ def electrisim_1ph_ip_ith(net, case='max', bus=None, tk_s=1.0, lv_tol_percent=10
 
 
 def electrisim_branch_sc_results(net, fault='3ph', case='max', bus=None, tk_s=1.0, lv_tol_percent=10,
-                                 r_fault_ohm=0.0, x_fault_ohm=0.0):
+                                 r_fault_ohm=0.0, x_fault_ohm=0.0, residual=False):
     """Line and transformer short-circuit currents as Electrisim reports them (IEC 60909-0).
 
     pandapower gives one current per branch over all the studied fault locations. Electrisim
@@ -10282,6 +10282,12 @@ def electrisim_branch_sc_results(net, fault='3ph', case='max', bus=None, tk_s=1.
       three-winding transformer shows, per winding, the largest current for a fault at one of its
       own terminals (no single fault loads all three windings), with fault_bus None.
     * Column fault_bus: the bus whose fault gives the reported value.
+    * With residual=True, for a single-phase fault: the residual current 3|I0| at each branch
+      end, the current an earth-fault relay measures (columns residual_from_ka / residual_to_ka
+      of res_line_sc, residual_hv_ka / residual_lv_ka and for a three-winding transformer
+      residual_mv_ka). No zero-sequence current passes a delta winding, so the HV side of a Dyn
+      transformer has none for a fault on its LV side, and where the network is earthed at
+      several points each branch carries only its share of the fault's 3 I0.
 
     The maximum case keeps the largest value over all studied faults. Electrisim runs this after
     sc.calc_sc (and, for a single-phase fault, after electrisim_1ph_ip_ith); the exported Python
@@ -10455,6 +10461,10 @@ def electrisim_branch_sc_results(net, fault='3ph', case='max', bus=None, tk_s=1.
                 phase = phase * base_ka[bus_lookup[terminal_buses]][:, None]
                 phase[r1 < 0, :] = 0.0
                 columns[side] = phase.ravel()
+                if residual:  # |Ia + Ib + Ic| = 3 |I0| at this end
+                    i_residual = 3.0 * np.abs(i0) * base_ka[bus_lookup[terminal_buses]][:, None]
+                    i_residual[r1 < 0, :] = 0.0
+                    columns[side.replace('ikss_', 'residual_')] = i_residual.ravel()
             frame = pd.DataFrame(columns, index=pd.MultiIndex.from_product([table.index, faults],
                                                                             names=[element, 'bus']))
             if element == 'line':
@@ -10510,6 +10520,10 @@ def electrisim_branch_sc_results(net, fault='3ph', case='max', bus=None, tk_s=1.
         table = net[element]
         _table, terminals, sides = elements[element]
         side_columns = [s for s in sides if s in rows.columns]
+        residual_columns = [c for c in rows.columns if c.startswith('residual_')]
+        for column in residual_columns:  # columns pandapower does not have
+            if column not in frame.columns:
+                frame[column] = np.nan
         copy_columns = [c for c in rows.columns if c in frame.columns]
         current_columns = [c for c in copy_columns if c.endswith('_ka')]
         rows = rows.copy()
@@ -10562,9 +10576,10 @@ def electrisim_branch_sc_results(net, fault='3ph', case='max', bus=None, tk_s=1.
             # the transformer's own terminals, and no single fault bus is named.
             own_rows = rows[own & carrying]
             if not own_rows.empty:
-                per_winding = own_rows[side_columns].groupby(level=0).max()
+                winding_columns = side_columns + residual_columns
+                per_winding = own_rows[winding_columns].groupby(level=0).max()
                 per_winding = per_winding[per_winding.index.isin(frame.index)]
-                for column in side_columns:
+                for column in winding_columns:
                     frame.loc[per_winding.index, column] = per_winding[column].values
                 frame.loc[per_winding.index, 'fault_bus'] = None
     return True
@@ -17856,6 +17871,15 @@ def _prot_switch_current_ka(net_sc, sw_idx, fault_bus_idx=None):
     return None
 
 
+def _prot_switch_residual_ka(net_sc, sw_idx):
+    """Residual current 3|I0| at a switch in kA (see _prot_copy_switch_currents), else None."""
+    try:
+        value = net_sc.res_switch_sc.at[int(sw_idx), 'residual_ka']
+    except Exception:
+        return None
+    return abs(float(value)) if pd.notna(value) else None
+
+
 def _prot_custom_trip_rows(net_sc, attach_summaries, fault_type, fault_bus_idx=None):
     """Evaluate IEEE, earth-fault, directional, 87 and 21 devices from SC results."""
     rows = []
@@ -17866,6 +17890,7 @@ def _prot_custom_trip_rows(net_sc, attach_summaries, fault_type, fault_bus_idx=N
         spec = summary.get('settings', {})
         current_ka = _prot_switch_current_ka(net_sc, summary.get('sw_idx'), fault_bus_idx)
         current_a = (float(current_ka) * 1000.0) if current_ka is not None else None
+        activation_ka = current_ka  # the current the device compares with its pickup
         tripped, t_trip, detail = False, None, {}
 
         if evaluator in ('ieee_oc', 'oc_electrisim'):
@@ -17879,12 +17904,19 @@ def _prot_custom_trip_rows(net_sc, attach_summaries, fault_type, fault_bus_idx=N
                     detail['multiple'] = current_a / pickup
         elif evaluator == _PROTECTION_KIND_EARTH_FAULT:
             pickup = spec.get('I_e_a') or 1.0
-            # For a 1ph SC, Ikss is the fault-loop current and is the available
-            # residual-current estimate. Other fault types have no residual trip.
-            residual_a = current_a if fault_type == '1ph' else 0.0
-            tripped = residual_a >= pickup
+            # The relay measures the residual current 3|I0| at its switch: none behind a delta
+            # winding, only its branch's share where the network is earthed at several points,
+            # and none for a two- or three-phase fault. Where 3|I0| was not calculated (a bus
+            # coupler, or the sequence currents failed) the phase current stands in for it.
+            if fault_type == '1ph':
+                residual_ka = _prot_switch_residual_ka(net_sc, summary.get('sw_idx'))
+                residual_a = residual_ka * 1000.0 if residual_ka is not None else current_a
+            else:
+                residual_a = 0.0
+            tripped = residual_a is not None and residual_a >= pickup
             t_trip = spec.get('t_e', 0.2) if tripped else None
             detail = {'residual_current_a': residual_a, 'pickup_a': pickup}
+            activation_ka = residual_a / 1000.0 if residual_a is not None else None
         elif evaluator == _PROTECTION_KIND_DIRECTIONAL:
             # SC branch results contain magnitude but no reliable phasor angle in
             # every pandapower version. Relay orientation is therefore the switch
@@ -17934,7 +17966,7 @@ def _prot_custom_trip_rows(net_sc, attach_summaries, fault_type, fault_bus_idx=N
             'device': summary.get('kind'), 'device_kind': summary.get('kind'),
             'is_fuse': False, 'tripped': bool(tripped), 't_trip_s': _prot_clean_scalar(t_trip),
             't_melt_s': None, 'trip_melt_time_s': None, 'ikss_ka': _prot_clean_scalar(current_ka),
-            'activation_parameter_value': _prot_clean_scalar(current_ka),
+            'activation_parameter_value': _prot_clean_scalar(activation_ka),
             'evaluation': detail,
         })
     return rows
@@ -18112,11 +18144,14 @@ def _prot_copy_switch_currents(net):
     """Each line or transformer switch gets the current of its branch on the switch's own side.
 
     pandapower copies only line and two-winding transformer currents (a three-winding
-    transformer switch stayed empty, so its relay never tripped).
+    transformer switch stayed empty, so its relay never tripped). Where
+    electrisim_branch_sc_results gave residual currents (single-phase fault), the switch also
+    gets 3|I0| of its own branch end in column residual_ka; elsewhere residual_ka stays empty.
     """
     res = getattr(net, 'res_switch_sc', None)
     if res is None or net.switch.empty:
         return
+    res['residual_ka'] = np.nan
     tables = {'l': ('line', 'res_line_sc'), 't': ('trafo', 'res_trafo_sc'), 't3': ('trafo3w', 'res_trafo3w_sc')}
     for sw_idx, sw in net.switch.iterrows():
         et = str(sw['et'])
@@ -18129,14 +18164,21 @@ def _prot_copy_switch_currents(net):
             continue
         if et == 'l':
             column = 'ikss_ka'
+            ends = [e for e in ('from', 'to') if int(net.line.at[element, f'{e}_bus']) == int(sw['bus'])]
+            residual_columns = [f'residual_{e}_ka' for e in ends or ('from', 'to')]
         else:
             sides = ('hv', 'mv', 'lv') if et == 't3' else ('hv', 'lv')
             side = next((s for s in sides if int(net[element_table].at[element, f'{s}_bus']) == int(sw['bus'])), None)
             if side is None:
                 continue
             column = f'ikss_{side}_ka'
+            residual_columns = [f'residual_{side}_ka']
+        closed = bool(sw['closed'])
         if column in result.columns:
-            res.at[sw_idx, 'ikss_ka'] = result.at[element, column] if bool(sw['closed']) else 0.0
+            res.at[sw_idx, 'ikss_ka'] = result.at[element, column] if closed else 0.0
+        residual_columns = [c for c in residual_columns if c in result.columns]
+        if residual_columns:
+            res.at[sw_idx, 'residual_ka'] = result.loc[element, residual_columns].max() if closed else 0.0
     if 'in_ka' in net.switch.columns and 'ikss_ka' in res.columns:
         rated = pd.to_numeric(net.switch['in_ka'], errors='coerce').reindex(res.index)
         res['loading_percent'] = res['ikss_ka'] / rated * 100.0
@@ -18149,16 +18191,22 @@ def _prot_relay_currents(net_sc, fault_type, case, fault_bus):
     positive-sequence network, and for a two-phase fault it left out the transformer phase
     shift: behind a Dyn transformer a relay saw sqrt(3) times its current for a single-phase
     fault and 2/sqrt(3) less for a two-phase fault. electrisim_branch_sc_results gives the
-    line and transformer currents of the IEC Short Circuit study. Returns a warning or None.
+    line and transformer currents of the IEC Short Circuit study. For a single-phase fault it
+    also gives the residual current 3|I0| at each branch end, which the earth-fault relays
+    read (they used the phase current, so a relay behind a delta winding tripped on current
+    that has no zero-sequence part). Returns a warning or None.
     """
     warning = None
     if fault_type in ('1ph', '2ph'):
         try:
             with contextlib.redirect_stdout(io.StringIO()):
-                electrisim_branch_sc_results(net_sc, fault=fault_type, case=case, bus=int(fault_bus))
+                electrisim_branch_sc_results(net_sc, fault=fault_type, case=case, bus=int(fault_bus),
+                                             residual=fault_type == '1ph')
         except Exception as e:
             warning = (f'The phase currents of the {fault_type} fault could not be calculated ({e}). The relays '
                        'used pandapower branch currents, which are wrong behind a transformer with a phase shift.')
+            if fault_type == '1ph':
+                warning += ' Earth-fault relays used the phase current as their residual current.'
     _prot_copy_switch_currents(net_sc)
     return warning
 
