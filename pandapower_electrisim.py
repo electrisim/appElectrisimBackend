@@ -3802,6 +3802,29 @@ def _electrisim_lf_solver_kwargs(net, algorithm, first_attempt):
     return kw
 
 
+def _electrisim_gen_at_q_limit(net, index, q_mvar):
+    """'min' or 'max' when Q limits were enforced and generator ``index`` sits on one, else None.
+
+    A generator on its limit no longer holds its voltage setpoint, so the result says so.
+    """
+    if not getattr(net, '_electrisim_enforce_q_lims', False):
+        return None
+    try:
+        q = float(q_mvar)
+        if not math.isfinite(q) or bool(net.gen.at[index, 'slack']):
+            return None
+        for side in ('min', 'max'):
+            col = f'{side}_q_mvar'
+            if col not in net.gen.columns:
+                continue
+            lim = float(net.gen.at[index, col])
+            if math.isfinite(lim) and abs(q - lim) <= max(1e-3, 1e-6 * abs(lim)):
+                return side
+    except Exception:
+        return None
+    return None
+
+
 def _electrisim_enforce_q_lims_kw(net):
     """Keyword args for pp.runpp when static generator Q capability curves are present."""
     return {'enforce_q_lims': bool(getattr(net, '_electrisim_enforce_q_lims', False))}
@@ -9436,9 +9459,14 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 if(net.res_gen.empty):
                     pass
                 else:                    
-                        for index, row in net.res_gen.iterrows():    
-                            generator = GeneratorOut(name=net.gen._get_value(index, 'name'), id = net.gen._get_value(index, 'id'), p_mw=row['p_mw'], q_mvar=row['q_mvar'], va_degree=row['va_degree'], vm_pu=row['vm_pu'])        
-                            generatorsList.append(generator) 
+                        for index, row in net.res_gen.iterrows():
+                            generator = GeneratorOut(name=net.gen._get_value(index, 'name'), id = net.gen._get_value(index, 'id'), p_mw=row['p_mw'], q_mvar=row['q_mvar'], va_degree=row['va_degree'], vm_pu=row['vm_pu'])
+                            q_limit = _electrisim_gen_at_q_limit(net, index, row['q_mvar'])
+                            if q_limit:
+                                generator.q_limit = q_limit
+                                generator.q_limit_mvar = float(net.gen.at[index, f'{q_limit}_q_mvar'])
+                                generator.vm_set_pu = float(net.gen.at[index, 'vm_pu'])
+                            generatorsList.append(generator)
                             generators = GeneratorsOut(generators = generatorsList)
                         
                         result = {**result, **generators.__dict__}
