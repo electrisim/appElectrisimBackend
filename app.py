@@ -524,6 +524,7 @@ def simulation():
                     Busbars = pandapower_electrisim.create_busbars(in_data, net)
                     pandapower_electrisim.create_other_elements(in_data, net, x, Busbars)
                     pandapower_electrisim.apply_load_flow_dialog_settings(net, in_data[x])
+                    pandapower_electrisim.apply_ext_grid_source_impedance(net, in_data[x])
 
                     response_data = pandapower_electrisim.powerflow(
                         net, algorithm, calculate_voltage_angles, init, export_python, in_data, Busbars,

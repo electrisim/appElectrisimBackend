@@ -239,6 +239,11 @@ def solve_if_cached(in_data, params_key):
     if not _valid_key(topology_key):
         return _warm_miss('The saved load-flow model is no longer available.')
 
+    if str(params.get('ext_grid_model') or 'ideal').strip().lower() != 'ideal':
+        # External Grid behind its S"k impedance: the helper bus is built per full solve.
+        _drop(user_email, topology_key)
+        return _warm_miss('The External Grid model needs a full network build.')
+
     if str(params.get('algorithm')) != 'nr' or _flag(params.get('exportPython')) or _flag(params.get('exportPandapowerResults')):
         _drop(user_email, topology_key)
         return _warm_miss('This study needs a full network build.')
