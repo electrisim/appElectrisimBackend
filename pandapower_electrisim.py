@@ -1754,8 +1754,23 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
             ext_id = row.get('id') if hasattr(row, 'get') else (row['id'] if 'id' in row.index else None)
             in_elem = _electrisim_find_in_data_by_ext_grid(in_data, name, ext_id)
             sc_kwargs = _ext_grid_sc_kwargs_for_export(row, in_elem) + _export_out_of_service(row)
+            source = (getattr(net, '_electrisim_ext_grid_source_results', None) or {}).get(idx)
+            grid_bus = f"bus_{bus}"
+            if source:
+                # Load Flow option "External Grid model": voltage source behind its S"k impedance.
+                z_pu = float(net.sn_mva) / float(source['s_sc_mva'])
+                x_pu = z_pu / math.sqrt(1.0 + float(source['rx']) ** 2)
+                r_pu = float(source['rx']) * x_pu
+                grid_bus = f"grid_source_{idx}"
+                src_name = _py_str(str(name) + ' source')
+                z_name = _py_str(str(name) + ' grid impedance')
+                lines.append(f"# External Grid behind its S\"k {source['model'][3:]} impedance "
+                             f"({float(source['s_sc_mva']):g} MVA, R/X {float(source['rx']):g})")
+                lines.append(f"{grid_bus} = pp.create_bus(net, vn_kv={float(net.bus.at[bus, 'vn_kv'])}, name={src_name})")
+                lines.append(f"pp.create_impedance(net, from_bus={grid_bus}, to_bus=bus_{bus}, rft_pu={r_pu!r}, "
+                             f"xft_pu={x_pu!r}, sn_mva={float(net.sn_mva)!r}, name={z_name})")
             lines.append(
-                f"pp.create_ext_grid(net, bus=bus_{bus}, vm_pu={vm_pu}, va_degree={va_degree}, "
+                f"pp.create_ext_grid(net, bus={grid_bus}, vm_pu={vm_pu}, va_degree={va_degree}, "
                 f"name={_py_str(name)}{sc_kwargs})"
             )
         lines.append("")
@@ -3788,6 +3803,111 @@ def apply_load_flow_dialog_settings(net, params):
 
     net._electrisim_lf_max_iteration = _positive('max_iteration', int)
     net._electrisim_lf_tolerance_mva = _positive('tolerance_mva', float)
+
+
+_EXT_GRID_SOURCE_BUS_PREFIX = '__electrisim_grid_source_'
+
+
+def apply_ext_grid_source_impedance(net, params):
+    """Load Flow "External Grid model" (``ext_grid_model``).
+
+    - ``ideal`` (default): the External Grid is an ideal voltage source at its busbar, so that
+      busbar sits at the grid's voltage setpoint whatever flows through it (pandapower, and the
+      slack bus of PowerFactory / PSS(R)E load flows).
+    - ``sk_max`` / ``sk_min``: the grid's voltage setpoint is the voltage behind its
+      short-circuit impedance, |Z| = Un^2 / S"k with R/X from the same case (as the OpenDSS
+      engine models it). The busbar voltage then moves with the P and Q the network exchanges.
+
+    For the solve each External Grid sits on a helper bus joined to its busbar by that impedance;
+    ``fold_ext_grid_source_impedance`` takes the helper elements out again after the power flow
+    and reports the grid's P/Q at its busbar. Returns the number of grids moved.
+    """
+    mode = str((params or {}).get('ext_grid_model') or 'ideal').strip().lower()
+    net._electrisim_ext_grid_model = 'ideal'
+    net._electrisim_ext_grid_sources = []
+    if mode not in ('sk_max', 'sk_min') or not hasattr(net, 'ext_grid') or net.ext_grid.empty:
+        return 0
+    case = mode[3:]
+    sources = []
+    for idx in list(net.ext_grid.index):
+        try:
+            if not bool(net.ext_grid.at[idx, 'in_service']):
+                continue
+        except Exception:
+            pass
+        name = _electrisim_display_name(net, 'ext_grid', idx)
+        s_sc = rx = float('nan')
+        try:
+            s_sc = float(net.ext_grid.at[idx, f's_sc_{case}_mva'])
+            rx = float(net.ext_grid.at[idx, f'rx_{case}'])
+        except Exception:
+            pass
+        if not math.isfinite(s_sc) or s_sc <= 0:
+            _electrisim_add_warning(
+                net,
+                f"External Grid '{name}': S\"k {case} is not set, so in this Load Flow it stays an "
+                f"ideal source holding its busbar at the voltage setpoint."
+            )
+            continue
+        if not math.isfinite(rx) or rx < 0:
+            rx = 0.0
+        bus = int(net.ext_grid.at[idx, 'bus'])
+        z_pu = float(net.sn_mva) / s_sc
+        x_pu = z_pu / math.sqrt(1.0 + rx * rx)
+        aux = pp.create_bus(net, vn_kv=float(net.bus.at[bus, 'vn_kv']),
+                            name=f"{_EXT_GRID_SOURCE_BUS_PREFIX}{idx}")
+        if 'zone' in net.bus.columns:
+            net.bus.at[aux, 'zone'] = net.bus.at[bus, 'zone']
+        imp = pp.create_impedance(net, aux, bus, rft_pu=rx * x_pu, xft_pu=x_pu,
+                                  sn_mva=float(net.sn_mva), name=f"{_EXT_GRID_SOURCE_BUS_PREFIX}z_{idx}")
+        net.ext_grid.at[idx, 'bus'] = aux
+        sources.append({'ext_grid': idx, 'bus': bus, 'aux_bus': aux, 'impedance': imp,
+                        'case': case, 's_sc_mva': s_sc, 'rx': rx})
+    if sources:
+        net._electrisim_ext_grid_model = mode
+        net._electrisim_ext_grid_sources = sources
+    return len(sources)
+
+
+def fold_ext_grid_source_impedance(net):
+    """Undo ``apply_ext_grid_source_impedance`` after a solved power flow.
+
+    Each External Grid goes back to its busbar and its result becomes the P/Q it delivers into
+    that busbar (through its impedance). The helper bus and impedance leave the tables and the
+    results, so no result list shows them. Per grid, the voltage behind the impedance and the
+    busbar voltage are kept in ``net._electrisim_ext_grid_source_results``.
+    """
+    sources = getattr(net, '_electrisim_ext_grid_sources', None) or []
+    net._electrisim_ext_grid_source_results = {}
+    if not sources:
+        return
+    for src in sources:
+        idx, bus, aux, imp = src['ext_grid'], src['bus'], src['aux_bus'], src['impedance']
+        try:
+            p_in = -float(net.res_impedance.at[imp, 'p_to_mw'])
+            q_in = -float(net.res_impedance.at[imp, 'q_to_mvar'])
+            net._electrisim_ext_grid_source_results[idx] = {
+                'model': f"sk_{src['case']}",
+                's_sc_mva': float(src['s_sc_mva']),
+                'rx': float(src['rx']),
+                'vm_source_pu': float(net.res_bus.at[aux, 'vm_pu']),
+                'va_source_degree': float(net.res_bus.at[aux, 'va_degree']),
+                'vm_bus_pu': float(net.res_bus.at[bus, 'vm_pu']),
+                'p_source_mw': float(net.res_ext_grid.at[idx, 'p_mw']),
+                'q_source_mvar': float(net.res_ext_grid.at[idx, 'q_mvar']),
+            }
+            net.res_ext_grid.at[idx, 'p_mw'] = p_in
+            net.res_ext_grid.at[idx, 'q_mvar'] = q_in
+        except Exception:
+            pass
+        net.ext_grid.at[idx, 'bus'] = bus
+        for table, row in (('impedance', imp), ('res_impedance', imp), ('bus', aux), ('res_bus', aux)):
+            try:
+                if row in net[table].index:
+                    net[table].drop(index=row, inplace=True)
+            except Exception:
+                pass
+    net._electrisim_ext_grid_sources = []
 
 
 def _electrisim_lf_solver_kwargs(net, algorithm, first_attempt):
@@ -8924,6 +9044,9 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 # Restore stdout/stderr after successful power flow
                 sys.stdout = _orig_stdout
                 sys.stderr = _orig_stderr
+                # External Grid behind its S"k impedance (Load Flow option): helper bus and
+                # impedance out of the tables and results, grid P/Q reported at its busbar.
+                fold_ext_grid_source_impedance(net)
                 
                 class BusbarOut(object):
                     def __init__(self, name: str, id: str, vm_pu: float, va_degree: float, p_mw: float, q_mvar: float, pf: float, q_p: float,
@@ -9445,6 +9568,11 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 else:                    
                         for index, row in net.res_ext_grid.iterrows():    
                             externalgrid = ExternalGridOut(name=net.ext_grid._get_value(index, 'name'), id = net.ext_grid._get_value(index, 'id'), p_mw=row['p_mw'], q_mvar=row['q_mvar'], pf = row['p_mw']/math.sqrt(math.pow(row['p_mw'],2)+math.pow(row['q_mvar'],2)), q_p=row['q_mvar']/row['p_mw'])        
+                            _eg_source = (getattr(net, '_electrisim_ext_grid_source_results', None) or {}).get(index)
+                            if _eg_source:
+                                externalgrid.source_model = _eg_source['model']
+                                externalgrid.vm_source_pu = round(_eg_source['vm_source_pu'], 6)
+                                externalgrid.vm_bus_pu = round(_eg_source['vm_bus_pu'], 6)
                             externalgridsList.append(externalgrid) 
                             externalgrids = ExternalGridsOut(externalgrids = externalgridsList) 
                         result = {**result, **externalgrids.__dict__}          
@@ -16307,9 +16435,12 @@ def _electrisim_attach_discrete_tap_controllers(net, attach_trafo=True, attach_t
         _electrisim_add_warning(
             net,
             f"{label[element]} '{_electrisim_display_name(net, element, element_index)}': "
-            f"tap control does nothing because its control side ({control_side.upper()}) is "
-            f"{_electrisim_bus_label(net, bus)}, which has an External Grid holding its voltage. "
-            f"Choose a control side whose busbar has no External Grid."
+            f"tap control does nothing because Control Side is {control_side.upper()}, "
+            f"so it tries to regulate {_electrisim_bus_label(net, bus)}, whose voltage is held by an "
+            f"External Grid. Control Side is the busbar whose voltage the tap changer regulates; "
+            f"Tap Side is the winding that carries the tap changer, and it can stay on the grid "
+            f"winding. Set Control Side to {'LV' if control_side == 'hv' else 'HV'} to regulate "
+            f"the other busbar."
         )
 
     def _attach_one(element, element_index, control_side, vm_lower_pu, vm_upper_pu):
