@@ -1716,11 +1716,26 @@ def pandapower_net_to_json(net):
                 nm = r.get('name', f'Gen_{idx}')
                 if _is_blank_name(nm):
                     nm = f'Gen_{idx}'
+                rdss_ohm = _scalar(r.get('rdss_ohm'))
+                rdss_pu = _scalar(r.get('rdss_pu'))
+                if rdss_ohm is None and rdss_pu is not None:
+                    # pandapower has no rdss_pu column (scripts that pass it get an extra column),
+                    # so convert it on the machine base: Z_base = vn_kv^2 / sn_mva
+                    vn = _scalar(r.get('vn_kv'))
+                    sn = _scalar(r.get('sn_mva'))
+                    try:
+                        if vn and sn and float(sn) > 0:
+                            rdss_ohm = float(rdss_pu) * float(vn) ** 2 / float(sn)
+                    except (TypeError, ValueError):
+                        rdss_ohm = None
                 sidecar['gen'][str(nm)] = {
                     'vn_kv': _scalar(r.get('vn_kv')),
                     'xdss_pu': _scalar(r.get('xdss_pu')),
-                    'rdss_ohm': _scalar(r.get('rdss_ohm')),
-                    'rdss_pu': _scalar(r.get('rdss_pu')),
+                    'rdss_ohm': rdss_ohm,
+                    'rdss_pu': rdss_pu,
+                    'cos_phi': _scalar(r.get('cos_phi')),
+                    'pg_percent': _scalar(r.get('pg_percent')),
+                    'power_station_trafo': _scalar(r.get('power_station_trafo')),
                     'min_p_mw': _scalar(r.get('min_p_mw')),
                     'max_p_mw': _scalar(r.get('max_p_mw')),
                 }
@@ -1734,6 +1749,7 @@ def pandapower_net_to_json(net):
                     'max_ik_ka': _scalar(r.get('max_ik_ka')),
                     'rx': _scalar(r.get('rx')),
                     'k': _scalar(r.get('k')),
+                    'kappa': _scalar(r.get('kappa')),
                     'current_source': _scalar(r.get('current_source')),
                     'lrc_pu': _scalar(r.get('lrc_pu')),
                 }
@@ -1840,15 +1856,68 @@ def pandapower_net_to_json(net):
         'parallel', 'type', 'in_service',
     ]
 
+    # Zero-sequence / SC columns appended after line_cols (positions 14-17). pandapower only
+    # has them when the script sets them, so they are None otherwise.
+    line_sc_cols = ['r0_ohm_per_km', 'x0_ohm_per_km', 'c0_nf_per_km', 'endtemp_degree']
+
     def normalize_line_rows():
+        """Each row: line_cols then line_sc_cols, always in that order.
+
+        Columns pandapower does not have become None instead of being dropped, so the
+        frontend's fixed positions never shift (a missing g_us_per_km used to move
+        max_i_ka, parallel and type one place left).
+        """
         df = net.line
         if df.empty:
             return []
-        slim = df[[c for c in line_cols if c in df.columns]].copy()
-        for idx in slim.index:
-            if _is_blank_name(slim.at[idx, 'name']):
-                slim.at[idx, 'name'] = f'Line_{idx}'
-        return export_element_rows(slim)
+        rows = []
+        for idx in df.index:
+            r = df.loc[idx]
+            row = []
+            for c in line_cols + line_sc_cols:
+                v = _scalar(r[c]) if c in df.columns else None
+                if c == 'name' and _is_blank_name(v):
+                    v = f'Line_{idx}'
+                elif c in ('from_bus', 'to_bus'):
+                    v = _pos_bus(v)
+                elif c == 'in_service':
+                    v = True if v is None else bool(v)
+                row.append(v)
+            rows.append(row)
+        return rows
+
+    def normalize_sgen_rows():
+        """Each row: [name, bus, p_mw, q_mvar, sn_mva, scaling, in_service, type, current_source].
+
+        The raw DataFrame export put pandapower 3 columns (min_q_mvar, max_q_mvar,
+        controllable, ...) where the frontend expects sn_mva, scaling and in_service.
+        """
+        df = net.sgen if hasattr(net, 'sgen') else None
+        if df is None or df.empty:
+            return []
+        rows = []
+        for idx in df.index:
+            r = df.loc[idx]
+            nm = _scalar(r['name']) if 'name' in df.columns else None
+            if _is_blank_name(nm):
+                nm = f'Sgen_{idx}'
+
+            def col(c, default=None):
+                v = _scalar(r[c]) if c in df.columns else None
+                return default if v is None else v
+
+            rows.append([
+                nm,
+                _pos_bus(r['bus']),
+                col('p_mw', 0.0),
+                col('q_mvar', 0.0),
+                col('sn_mva'),
+                col('scaling', 1.0),
+                bool(col('in_service', True)),
+                col('type', 'wye'),
+                bool(col('current_source', True)),
+            ])
+        return rows
 
     def normalize_switch_rows():
         """Export pandapower switches for Electrisim import (protection coordination).
@@ -1925,7 +1994,7 @@ def pandapower_net_to_json(net):
             },
             "sgen": {
                 "_object": json.dumps({
-                    "data": export_element_rows(net.sgen) if hasattr(net, 'sgen') and not net.sgen.empty else []
+                    "data": normalize_sgen_rows()
                 })
             },
             "asymmetric_sgen": {
