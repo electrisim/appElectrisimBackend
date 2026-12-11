@@ -1254,6 +1254,87 @@ def simulation():
                     return response
                 return response_data
 
+            if "HarmonicAssessmentPandaPower" in typ:
+                # Harmonic performance, resonance and harmonic stability assessment (scope of work,
+                # CIGRE TB 766 / TB 928): long study, streamed as NDJSON when rpc_stream is set.
+                import harmonic_assessment_electrisim
+                user_email = in_data[x].get('user_email', 'unknown@user.com')
+                print(f"=== HARMONIC ASSESSMENT (TB 766 / TB 928) REQUESTED BY USER: {user_email} ===")
+                use_stream = in_data[x].get('rpc_stream') in (True, 'true', '1', 1, 'yes')
+
+                if use_stream:
+                    def _harmonic_assessment_stream():
+                        q = queue.Queue()
+                        cancel_event = threading.Event()
+
+                        def _progress_cb(msg):
+                            if cancel_event.is_set():
+                                raise harmonic_assessment_electrisim.HarmonicAssessmentCancelled('Stopped by user')
+                            q.put(('p', msg))
+
+                        def _worker():
+                            try:
+                                out = harmonic_assessment_electrisim.harmonic_assessment_study(
+                                    in_data, x, progress=_progress_cb, cancel=cancel_event)
+                                q.put(('d', out))
+                            except harmonic_assessment_electrisim.HarmonicAssessmentCancelled:
+                                q.put(('c', 'Stopped by user'))
+                            except Exception as ex:
+                                q.put(('e', str(ex)))
+
+                        threading.Thread(target=_worker, daemon=True).start()
+                        try:
+                            while True:
+                                try:
+                                    kind, payload = q.get(timeout=10)
+                                except queue.Empty:
+                                    if cancel_event.is_set():
+                                        yield json.dumps({'type': 'cancelled', 'message': 'Stopped by user'}, ensure_ascii=False) + '\n'
+                                        break
+                                    yield json.dumps({'type': 'heartbeat'}, ensure_ascii=False) + '\n'
+                                    continue
+                                if kind == 'p':
+                                    yield json.dumps({'type': 'progress', 'message': payload}, ensure_ascii=False) + '\n'
+                                elif kind == 'd':
+                                    try:
+                                        obj = json.loads(payload)
+                                    except Exception:
+                                        yield json.dumps({'type': 'error', 'message': 'Invalid study JSON'}, ensure_ascii=False) + '\n'
+                                        break
+                                    if isinstance(obj, dict) and obj.get('error'):
+                                        yield json.dumps({'type': 'error', 'message': obj['error']}, ensure_ascii=False) + '\n'
+                                        break
+                                    yield json.dumps({'type': 'result', 'data': obj}, ensure_ascii=False, separators=(',', ':')) + '\n'
+                                    break
+                                elif kind == 'c':
+                                    yield json.dumps({'type': 'cancelled', 'message': payload or 'Stopped by user'}, ensure_ascii=False) + '\n'
+                                    break
+                                elif kind == 'e':
+                                    yield json.dumps({'type': 'error', 'message': payload}, ensure_ascii=False) + '\n'
+                                    break
+                        except GeneratorExit:
+                            cancel_event.set()
+
+                    resp = Response(
+                        stream_with_context(_harmonic_assessment_stream()),
+                        mimetype='application/x-ndjson',
+                    )
+                    resp.headers['Cache-Control'] = 'no-cache'
+                    resp.headers['X-Accel-Buffering'] = 'no'
+                    return resp
+
+                response_data = harmonic_assessment_electrisim.harmonic_assessment_study(in_data, x)
+
+                accept_encoding = request.headers.get('Accept-Encoding', '')
+                if 'gzip' in accept_encoding and len(response_data) > 1024:
+                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    response = make_response(compressed)
+                    response.headers['Content-Encoding'] = 'gzip'
+                    response.headers['Content-Type'] = 'application/json'
+                    response.headers['Content-Length'] = len(compressed)
+                    return response
+                return response_data
+
             if "WeakGridConnectionTB671" in typ:
                 import weak_grid_connection_electrisim
                 user_email = in_data[x].get('user_email', 'unknown@user.com')

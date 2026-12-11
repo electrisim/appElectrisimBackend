@@ -71,22 +71,16 @@ def _params_key(network):
     return None
 
 
-def controlled_operating_point(network, frequency=50.0):
-    """Run the pandapower load flow (with its controllers) on ``network``.
+def run_controlled_load_flow(network, frequency=50.0):
+    """Electrisim load flow (pandapower with its controllers) on ``network``.
 
-    ``network`` is the pandapower request the frontend builds for the Load Flow study. Returns a
-    dict: ``ok``, ``error``, ``warnings``, and per element name the values to fix in OpenDSS
-    (``sgen_q``, ``shunts``, ``taps``, ``sscs``, ``bus_vm_pu``).
-    """
-    op = {'ok': False, 'error': None, 'warnings': [], 'sgen_q': {}, 'shunts': {}, 'taps': {},
-          'sscs': {}, 'bus_vm_pu': {}, 'summary': {}}
+    Returns ``(net, result, error)``: the solved pandapower net, the parsed Load Flow result and
+    an error message (``None`` when the load flow solved)."""
     if not isinstance(network, dict) or not network:
-        op['error'] = 'no network data for the pandapower load flow'
-        return op
+        return None, None, 'no network data for the pandapower load flow'
     x = _params_key(network)
     if x is None:
-        op['error'] = 'the pandapower load flow settings are missing'
-        return op
+        return None, None, 'the pandapower load flow settings are missing'
     try:
         import pandapower as pp
         import pandapower_electrisim as ppe
@@ -104,13 +98,27 @@ def controlled_operating_point(network, frequency=50.0):
                 run_control_trafo2w=rc2, run_control_trafo3w=rc3, run_control_shunt=rcs)
         result = json.loads(raw) if isinstance(raw, str) else raw
     except Exception as exc:  # pragma: no cover - reported to the user
-        op['error'] = f'the pandapower load flow failed: {exc}'
-        return op
+        return None, None, f'the pandapower load flow failed: {exc}'
     if not isinstance(result, dict) or result.get('error'):
         message = result.get('error') if isinstance(result, dict) else 'no result'
         if isinstance(message, (dict, list)):
             message = json.dumps(message)[:300]
-        op['error'] = f'the pandapower load flow did not solve: {message}'
+        return net, result, f'the pandapower load flow did not solve: {message}'
+    return net, result, None
+
+
+def controlled_operating_point(network, frequency=50.0):
+    """Run the pandapower load flow (with its controllers) on ``network``.
+
+    ``network`` is the pandapower request the frontend builds for the Load Flow study. Returns a
+    dict: ``ok``, ``error``, ``warnings``, and per element name the values to fix in OpenDSS
+    (``sgen_q``, ``shunts``, ``taps``, ``sscs``, ``bus_vm_pu``).
+    """
+    op = {'ok': False, 'error': None, 'warnings': [], 'sgen_q': {}, 'shunts': {}, 'taps': {},
+          'sscs': {}, 'bus_vm_pu': {}, 'summary': {}}
+    net, result, error = run_controlled_load_flow(network, frequency)
+    if error:
+        op['error'] = error
         return op
 
     op['warnings'] = [str(w) for w in (result.get('warnings') or [])]
