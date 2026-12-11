@@ -1352,6 +1352,74 @@ def simulation():
                     return response
                 return response_data
 
+            if "OffshoreExportAvailability" in typ:
+                import export_availability_electrisim
+                user_email = in_data[x].get('user_email', 'unknown@user.com')
+                print(f"=== OFFSHORE EXPORT SYSTEM AVAILABILITY REQUESTED BY USER: {user_email} ===")
+                use_stream = in_data[x].get('rpc_stream') in (True, 'true', '1', 1, 'yes')
+
+                if use_stream:
+                    def _availability_ndjson_stream():
+                        q = queue.Queue()
+                        cancel_event = threading.Event()
+
+                        def _progress_cb(msg):
+                            q.put(('p', msg))
+
+                        def _worker():
+                            try:
+                                out = export_availability_electrisim.export_availability_study(
+                                    in_data, x, _progress_cb, cancel_event)
+                                q.put(('c', 'Stopped by user') if cancel_event.is_set() else ('d', out))
+                            except Exception as ex:
+                                q.put(('e', str(ex)))
+
+                        threading.Thread(target=_worker, daemon=True).start()
+                        try:
+                            while True:
+                                try:
+                                    kind, payload = q.get(timeout=10)
+                                except queue.Empty:
+                                    yield json.dumps({'type': 'heartbeat'}, ensure_ascii=False) + '\n'
+                                    continue
+                                if kind == 'p':
+                                    yield json.dumps({'type': 'progress', 'message': payload}, ensure_ascii=False) + '\n'
+                                    continue
+                                if kind == 'd':
+                                    try:
+                                        obj = json.loads(payload)
+                                    except Exception:
+                                        obj = {'error': 'Invalid study JSON'}
+                                    if isinstance(obj, dict) and obj.get('error'):
+                                        yield json.dumps({'type': 'error', 'message': obj['error']}, ensure_ascii=False) + '\n'
+                                    else:
+                                        yield json.dumps({'type': 'result', 'data': obj}, ensure_ascii=False,
+                                                         separators=(',', ':')) + '\n'
+                                elif kind == 'c':
+                                    yield json.dumps({'type': 'cancelled', 'message': payload}, ensure_ascii=False) + '\n'
+                                else:
+                                    yield json.dumps({'type': 'error', 'message': payload}, ensure_ascii=False) + '\n'
+                                break
+                        except GeneratorExit:
+                            cancel_event.set()
+
+                    resp = Response(stream_with_context(_availability_ndjson_stream()),
+                                    mimetype='application/x-ndjson')
+                    resp.headers['Cache-Control'] = 'no-cache'
+                    resp.headers['X-Accel-Buffering'] = 'no'
+                    return resp
+
+                response_data = export_availability_electrisim.export_availability_study(in_data, x)
+                accept_encoding = request.headers.get('Accept-Encoding', '')
+                if 'gzip' in accept_encoding and len(response_data) > 1024:
+                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    response = make_response(compressed)
+                    response.headers['Content-Encoding'] = 'gzip'
+                    response.headers['Content-Type'] = 'application/json'
+                    response.headers['Content-Length'] = len(compressed)
+                    return response
+                return response_data
+
             if "GridFormingStatcomEmt" in typ:
                 import grid_forming_emt_electrisim
                 user_email = in_data[x].get('user_email', 'unknown@user.com')
