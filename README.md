@@ -37,6 +37,7 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | Reactive Power Capability (park controller, plant supervisory controller) | pandapower | `park_q_control.py`, `plant_supervisory_control.py`, `storage_q_capability.py` |
 | | Weak Grid Connection of a wind power plant | CIGRE TB 671 | `weak_grid_connection_electrisim.py` |
 | | Harmonic Analysis | OpenDSS | `opendss_electrisim.py`, `harmonic_operating_point.py` |
+| | Harmonic Performance, Resonance and Harmonic Stability Assessment of a converter plant (scenarios, frequency scans with refinement, grid impedance locus, IEC 61000-3-6 allocation and summation, Monte Carlo, equipment duty, sensitivity, stability screening, damped filter design, registers of the scope of work; requirement sets from grid codes, TSO loci, OEM admittance tables) | CIGRE TB 766 / TB 928, IEC 61000-3-6 | `harmonic_assessment_electrisim.py`, `harmonic_fd_model.py`, `harmonic_assessment_requirements.py`, `harmonic_assessment_presets.py` |
 | | DG Interconnection Screening | OpenDSS | `opendss_electrisim.py` |
 | **Planning & Sizing** | BESS Preliminary Design (load-flow cases, rating checks, P/Q envelope, tap sweep) | pandapower | `bess_preliminary_electrisim.py` |
 | | BESS Sizing for busbar requirements | pandapower | `pandapower_electrisim.py` |
@@ -148,8 +149,36 @@ The body is a JSON object of diagram elements keyed by index. Each element has a
 Full payloads are in [samples/fixtures](samples/fixtures).
 
 - The request body may be gzip-compressed (`Content-Encoding: gzip`), and responses over 1 KB are gzip-compressed when the client accepts it.
-- Long studies (BESS preliminary design, reactive power capability, grid code P-Q / V-Q, data center site screening) can stream progress as NDJSON when the frontend asks for it.
+- Long studies (BESS preliminary design, reactive power capability, grid code P-Q / V-Q, data center site screening, harmonic assessment) can stream progress as NDJSON when the frontend asks for it (`"rpc_stream": true`): `progress` and `heartbeat` lines, then one `result`, `error` or `cancelled` line. Closing the stream stops the study.
 - Errors come back as JSON with an `error` field. Results are keyed by element so the frontend can place them on the diagram.
+
+### Harmonic assessment inputs
+
+`HarmonicAssessmentPandaPower Parameters` carries the options of the dialog. The example data sets are in `harmonic_assessment_presets.py`. The grid-code sets are examples: the connection agreement or the TSO allocation for the connection replaces them. The generic converter models are illustrative, not manufacturer data.
+
+- `requirement_set` selects the limits:
+  - `iec` (default): IEC/TR 61000-3-6 planning levels and allocation by the share of the supply capacity.
+  - `pl_reg_gen`: Poland, regulation of 22 March 2023 on the detailed conditions of operation of the power system (Dz.U. 2025 poz. 919) § 45 ust. 4. A generating module at 110 kV or above may cause at most 50 % of the § 45 ust. 1 table at each order and a THD of 1.5 %, 99 % of each week.
+  - `pl_iriesp_220`, `pl_iriesp_110`: PSE IRiESP 2.2.3.3.3.8.3 and .8.4. A wind farm may cause 1.0 % per order and a THD of 1.5 % at 220 kV and above, or 1.5 % and 2.5 % on the coordinated 110 kV network.
+  - `ie_eirgrid`: EirGrid Policy on Harmonics, issue 3 (2021). The plant gets 30 % of the headroom above the background increased by 20 %, at orders 2 to 40.
+  - `dk_tr327`: the Energinet TR 3.2.7 rev. 2 method. The limit is the planning level minus the background and a planning margin (`planning_margin_pct`), shared by apparent power.
+  - `custom`: the values entered.
+
+  `emission_limits`, `planning_levels`, `emission_thd_pct` and `planning_thd_pct` replace the values of the set. Order lists are `5:1.1, 7:0.8`, or one `order value` per row.
+- `locus_type` is `sector` (`locus_angle_min_deg`, `locus_angle_max_deg`), `sector_bands` (`locus_bands`), `tso` (`tso_loci_text`) or `none`. The loci have one shape per row, in ohm at the PoC:
+
+  ```text
+  2-4: circle 40, 120, 110, 2         # centre R, centre X, radius, optional minimum R
+  5-13: polygon 2,20; 80,300; 400,200; 500,-100; 80,-350; 2,-30
+  14-25: sector -80, 80, 50, 900      # angle limits, optional |Z| range
+  1250-2500 Hz: sector -75, 75        # a band in Hz
+  ```
+
+- `background_type` is `fraction` (`background_percent_of_planning`), `illustrative_ehv`, `none` or `values` (`background_values`).
+- `wtg_model` is `tb928_gfl`, `gfm`, `filter_only`, `ideal` or `table`. `statcom_model` is `mmc_gfl`, `mmc_gfm`, `mmc_gfl_slow`, `ideal` or `table`.
+  - A Norton admittance table (`wtg_admittance_table`, `statcom_admittance_table`) has rows `f, a, b[, a_neg, b_neg]`.
+  - `*_table_form` is `z_polar`, `z_rect` or `y_rect`. `*_table_unit` is `pu` (on the converter rating) or `si`.
+  - Outside the frequency range of the table the generic model is used.
 
 ## Tests
 
