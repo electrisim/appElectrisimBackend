@@ -800,6 +800,25 @@ class _Grid:
                          'resonance identification; upper bound of the amplification (informative)')
         self.compliance_cases = [c for c in self.cases if c['compliance']]
 
+    def locus_pack(self):
+        """The locus as entered, in ohm at the PoC, for the charts of the results: the shapes per order
+        band, the generic sector used where no shape applies, and the short-circuit range."""
+        s = self.s
+        shapes = []
+        for sh in (self.shapes if self.locus in ('sector_bands', 'tso') else []):
+            d = {k: (float(v) if isinstance(v, (int, float, np.floating)) else v) for k, v in sh.items() if k != 'points'}
+            if 'points' in sh:
+                d['points'] = [[float(a), float(b)] for a, b in sh['points']]
+            shapes.append(d)
+        return {'type': self.locus, 'vn_kv': float(self.vn), 'f1_hz': float(s['f1']),
+                'sc_max_mva': float(self.sc_max), 'sc_min_mva': float(self.sc_min),
+                'rx_max': float(self.rx_max), 'rx_min': float(self.rx_min),
+                'z_sc_at_sc_max_ohm': float(self.vn ** 2 / self.sc_max),
+                'z_sc_at_sc_min_ohm': float(self.vn ** 2 / self.sc_min),
+                'generic_sector_deg': [float(s['locus_angle_min']), float(s['locus_angle_max'])],
+                'shapes': shapes, 'uncovered_orders': [int(h) for h in self.uncovered],
+                'description': next((c['name'] for c in self.cases if c['kind'] == 'locus'), 'none')}
+
     def y_sc(self, case_id, h):
         if case_id == 'G1':
             return 1.0 / _z_sc(h, self.sc_max, self.rx_max, self.vn)
@@ -3107,6 +3126,7 @@ def _report(s, net, m0, plant, grid_info, grid, topo, obs_pts, scen, solutions, 
         'deliverables': deliverables, 'compliance_matrix': matrix,
         'requirements_register': req.requirements_register(s['tso_name']),
         'requirement_set': dict(s['limit_basis']),
+        'impedance_locus': grid.locus_pack(),
         'converter_models': _converter_models(s, plant),
         'data_register': data_register, 'data_qa': data_qa, 'study_basis': _study_basis(s, grid, obs_pts, scen, plant, grid_info),
         'model_data': _model_data(m0, topo),
