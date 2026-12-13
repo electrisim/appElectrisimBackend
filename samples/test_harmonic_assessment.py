@@ -87,7 +87,7 @@ def test_presets():
     assert lim[2] == 0.75 and lim[5] == 1.0 and abs(lim[29] - 0.5 * (0.2 + 0.5 * 25 / 29)) < 1e-12, lim
     assert presets.emission_thd(rs, [0.1], 3.0, 1.0, 900, 3600)[0] == 1.5
     assert presets.planning_thd(rs, 400) == 3.0 and rs['max_order'] == 50
-    # PSE IRiESP 2.2.3.3.3.8.3 / .4: 1.0 % (220 kV and above) and 1.5 % (110 kV) per order
+    # TSO IRiESP 2.2.3.3.3.8.3 / .4: 1.0 % (220 kV and above) and 1.5 % (110 kV) per order
     _, r220 = presets.requirement_set('pl_iriesp_220')
     _, r110 = presets.requirement_set('pl_iriesp_110')
     assert presets.emission_limit(r220, 7, 2.0, 1.0, 900, 3600) == 1.0 and r220['emission_thd'] == 1.5
