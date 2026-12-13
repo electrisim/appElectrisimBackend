@@ -159,7 +159,7 @@ Full payloads are in [samples/fixtures](samples/fixtures).
 - `requirement_set` selects the limits:
   - `iec` (default): IEC/TR 61000-3-6 planning levels and allocation by the share of the supply capacity.
   - `pl_reg_gen`: Poland, regulation of 22 March 2023 on the detailed conditions of operation of the power system (Dz.U. 2025 poz. 919) § 45 ust. 4. A generating module at 110 kV or above may cause at most 50 % of the § 45 ust. 1 table at each order and a THD of 1.5 %, 99 % of each week.
-  - `pl_iriesp_220`, `pl_iriesp_110`: PSE IRiESP 2.2.3.3.3.8.3 and .8.4. A wind farm may cause 1.0 % per order and a THD of 1.5 % at 220 kV and above, or 1.5 % and 2.5 % on the coordinated 110 kV network.
+  - `pl_iriesp_220`, `pl_iriesp_110`: TSO grid code (IRiESP) 2.2.3.3.3.8.3 and .8.4. A wind farm may cause 1.0 % per order and a THD of 1.5 % at 220 kV and above, or 1.5 % and 2.5 % on the coordinated 110 kV network.
   - `ie_eirgrid`: EirGrid Policy on Harmonics, issue 3 (2021). The plant gets 30 % of the headroom above the background increased by 20 %, at orders 2 to 40.
   - `dk_tr327`: the Energinet TR 3.2.7 rev. 2 method. The limit is the planning level minus the background and a planning margin (`planning_margin_pct`), shared by apparent power.
   - `custom`: the values entered.

@@ -38,7 +38,7 @@ LIMIT_FLOOR = 0.01          # % : smallest emission limit used (a zero limit has
 _PL_REG = ('Regulation of the Polish Minister of Climate and Environment of 22 March 2023 on the detailed '
            'conditions of operation of the power system (Dz.U. 2023 poz. 819, amended by Dz.U. 2023 poz. 2280; '
            'consolidated text Dz.U. 2025 poz. 919)')
-_PL_IRIESP = ('PSE S.A., IRiESP - Warunki korzystania, prowadzenia ruchu, eksploatacji i planowania rozwoju sieci, '
+_PL_IRIESP = ('TSO grid code (IRiESP) - Warunki korzystania, prowadzenia ruchu, eksploatacji i planowania rozwoju sieci, '
               'consolidated text in force from 13 May 2022 (update cards up to CK/16/2022)')
 
 
@@ -95,7 +95,7 @@ REQUIREMENT_SETS = {
         ],
     },
     'pl_iriesp_220': {
-        'label': ('Poland: PSE IRiESP 2.2.3.3.3.8.3, wind farm at 220 kV or above '
+        'label': ('Poland: TSO grid code (IRiESP) 2.2.3.3.3.8.3, wind farm at 220 kV or above '
                   '(1.0 % per order, THD below 1.5 %, 99 % of each week)'),
         'short': 'Poland, IRiESP 2.2.3.3.3.8.3 (wind farm, 220 kV and above)',
         'planning': 'pl_s45', 'max_order': 50, 'min_kv': 220.0,
@@ -114,7 +114,7 @@ REQUIREMENT_SETS = {
         ],
     },
     'pl_iriesp_110': {
-        'label': ('Poland: PSE IRiESP 2.2.3.3.3.8.4, wind farm on the coordinated 110 kV network '
+        'label': ('Poland: TSO grid code (IRiESP) 2.2.3.3.3.8.4, wind farm on the coordinated 110 kV network '
                   '(1.5 % per order, THD below 2.5 %, 99 % of each week)'),
         'short': 'Poland, IRiESP 2.2.3.3.3.8.4 (wind farm, coordinated 110 kV network)',
         'planning': 'pl_s45', 'max_order': 50, 'min_kv': 110.0, 'max_kv': 110.0,
