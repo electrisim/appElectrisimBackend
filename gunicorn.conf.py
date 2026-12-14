@@ -9,10 +9,27 @@
 # runs, so a long study is no longer killed; the timeout (250 s, set with --timeout in the start
 # commands of railway.toml and the Procfile) only catches a worker that hangs.
 # One thread per worker keeps one study at a time per process: OpenDSS keeps its circuit in global
-# state, so two studies must not run in the same process at once. Raise `workers` (memory allowing)
-# to run studies of several users side by side.
+# state, so two studies must not run in the same process at once.
+#
+# Two worker processes let a second user's study run while a long one (the P-Q study of the 900 MW
+# example takes about 12 minutes) is still going. Each worker holds its own model and OpenDSS
+# engine; the service peaked at 1.1 GB of its 8 GB with one worker (Railway metrics, December 2026).
+#
+# OpenDSS writes files under fixed names (e.g. OpenDSS_Circuit_SavedVoltages.dbl in harmonics mode)
+# into the working folder, so post_fork gives each worker its own folder: two harmonic runs in
+# different workers then never read each other's file. Imports are unaffected, as gunicorn puts the
+# app folder on sys.path as an absolute path, and the app opens no files by relative path.
+
+import os
+import tempfile
 
 worker_class = "gthread"
-workers = 1
+workers = 2
 threads = 1
 graceful_timeout = 30
+
+
+def post_fork(server, worker):
+    folder = tempfile.mkdtemp(prefix=f'electrisim-worker-{os.getpid()}-')
+    os.chdir(folder)
+    server.log.info('Worker %s works in %s', os.getpid(), folder)
