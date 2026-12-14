@@ -2,7 +2,7 @@
 builder = "nixpacks"
 
 [deploy]
-startCommand = "gunicorn app:app -c gunicorn.conf.py"
+startCommand = "gunicorn app:app -c gunicorn.conf.py --timeout 250"
 restartPolicyType = "on_failure"
 restartPolicyMaxRetries = 10
 
