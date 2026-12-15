@@ -39,8 +39,12 @@ Criterion 2: the design availability with the FCU of the export cable line added
 design availability) is at least 99 % (98 % with one export cable).
 
 The failure data are the TSO reference values (CIGRE TB 379, TB 815, TB 509-514, TB 642, ENTSO-E,
-IEEE) or, for comparison, the values of the latest CIGRE surveys (TB 815 cables, TB 947 and TB 513
-switchgear and circuit breakers, TB 939 transformers and reactors).
+IEEE), the values of the latest CIGRE surveys (TB 815 cables, TB 947 and TB 513 switchgear and circuit
+breakers, TB 939 transformers and reactors), or for each device the lower failure rate of the two sets
+with the repair time of the same set. The STATCOM and its coupling transformer, which the TSO list does
+not give, have Electrisim defaults in every set.
+
+The export system ends at the connection point: the TSO's bays and circuit breakers there are not counted.
 """
 from __future__ import annotations
 
@@ -84,6 +88,7 @@ DEVICE_TYPES = {
     'sl_trafo': ('sl', 'Transformer {kv} kV', 'pcs', False),
     'sl_lv_switchgear': ('sl', 'Switchgear {kv} kV (busbar system or section)', 'pcs', False),
     'sl_lv_cb': ('sl', 'Circuit breaker {kv} kV', 'pcs', False),
+    'sl_mv_cb': ('sl', 'Circuit breaker {kv} kV (MV winding of the transformer)', 'pcs', False),
     'sl_reactor': ('sl', 'Shunt reactor {kv} kV (export cable compensation)', 'pcs', False),
     'land_cable': ('land', 'Cable {kv} kV, onshore', 'km', True),
     'land_joint': ('land', 'Cable joint {kv} kV, onshore', 'pcs', True),
@@ -96,6 +101,7 @@ DEVICE_TYPES = {
     'sm_reactor': ('sm', 'Shunt reactor {kv} kV (export cable compensation)', 'pcs', False),
     'interlink_cable': ('sm', 'Interlink cable {kv} kV between offshore substations', 'km', False),
     'statcom': ('other', 'STATCOM {kv} kV', 'pcs', False),
+    'statcom_trafo': ('other', 'STATCOM transformer {kv} kV (part of the STATCOM)', 'pcs', False),
     'svc': ('other', 'SVC {kv} kV', 'pcs', False),
     'capacitor': ('other', 'Shunt capacitor {kv} kV', 'pcs', False),
     'other_trafo': ('other', 'Other transformer {kv} kV', 'pcs', False),
@@ -114,6 +120,8 @@ TSO_DATA = {
     'sl_trafo': (0.006000, 93.20, 'CIGRE TB 642', 'TSO'),
     'sl_lv_switchgear': (0.003600, 46.50, 'DNV (CIGRE TB 509-514)', 'TSO, as the circuit breaker'),
     'sl_lv_cb': (0.005900, 46.50, 'ENTSO-E Nordic and Baltic Grid Disturbance Statistics', 'TSO'),
+    'sl_mv_cb': (0.005900, 46.50, 'TSO, as the onshore circuit breaker on the export cable side (the TSO list has no '
+                 'MV circuit breaker)', 'TSO, as that circuit breaker'),
     'sl_reactor': (0.005500, 93.20, 'DNV (CIGRE TB 642)', 'TSO, as the transformer'),
     'land_cable': (0.000670, 45.00, 'CIGRE TB 379, internal failures only', 'CIGRE TB 379, OFGEM'),
     'land_joint': (0.000266, 26.50, 'CIGRE TB 815, internal failures only', 'CIGRE TB 815'),
@@ -127,6 +135,20 @@ TSO_DATA = {
     'interlink_cable': (0.000377, 65.00, 'TSO, as the offshore export cable', 'TSO, as the offshore export cable'),
 }
 NO_DATA = (None, None, 'no reference value: enter FR and MTTR to include it', '')
+
+# Devices the TSO list does not give: the same values in every data set. Replace them with the supplier's data
+# (TSO procedure, step 2: values other than the reference values need the supplier's statement).
+OWN_DATA = {
+    'statcom': (0.063, 0.25, 'Electrisim default for the STATCOM (converter, cooling and control); no TSO reference '
+                'value, replace it with the supplier\'s data', 'Electrisim default (6 hours)'),
+    'statcom_trafo': (0.024, 90.0, 'Electrisim default for the STATCOM coupling transformer; no TSO reference value, '
+                      'replace it with the supplier\'s data', 'Electrisim default'),
+}
+DATA_SET_NAMES = {
+    'tso': 'TSO reference values',
+    'cigre': 'Latest CIGRE surveys',
+    'lowest': 'Lowest failure rate of the TSO and CIGRE sets',
+}
 
 
 def _kv_class(kv):
@@ -189,9 +211,31 @@ def cigre_value(key, kv):
     return NO_DATA
 
 
+def lowest_value(key, kv):
+    """The lower failure rate of the TSO and the CIGRE set, with the repair time of the same set; with the same failure
+    rate in both, the shorter repair time."""
+    tso = TSO_DATA.get(key, NO_DATA)
+    cig = cigre_value(key, kv)
+    if tso[0] is None:
+        return cig
+    if cig[0] is None:
+        return tso
+    if cig[0] < tso[0] - 1e-12:
+        return (cig[0], cig[1], f'CIGRE, lower than the TSO value {tso[0]:g}: {cig[2]}', cig[3])
+    if tso[0] < cig[0] - 1e-12:
+        return (tso[0], tso[1], f'TSO, lower than the CIGRE value {cig[0]:g}: {tso[2]}', tso[3])
+    if cig[1] is not None and tso[1] is not None and cig[1] < tso[1] - 1e-12:
+        return (cig[0], cig[1], f'CIGRE (the same FR in both sets, shorter repair time): {cig[2]}', cig[3])
+    return (tso[0], tso[1], f'TSO (the same FR in both sets): {tso[2]}', tso[3])
+
+
 def failure_data(key, kv, data_set):
+    if key in OWN_DATA:
+        return OWN_DATA[key]
     if data_set == 'cigre':
         return cigre_value(key, kv)
+    if data_set == 'lowest':
+        return lowest_value(key, kv)
     return TSO_DATA.get(key, NO_DATA)
 
 
@@ -1361,7 +1405,8 @@ class _Evaluator:
         self.state = {}
         self.t_hint = {}
         self.q_hits = 0                       # operating points that missed the reactive power target
-        self.limit = limits['loading']
+        self.lim_line = limits['loading_lines']
+        self.lim_trafo = limits['loading_trafos']
         self.vmin, self.vmax = limits['vmin'], limits['vmax']
         self.tol = limits['tol_mw']
         self.progress = progress
@@ -1393,7 +1438,8 @@ class _Evaluator:
             out.update(self._check(work, out))
             out['turbine_q'] = self._turbine_q(work)
         else:
-            out.update({'ok': False, 'thermal_only': False, 'max_loading': None, 'worst': None, 'vm_min': None,
+            out.update({'ok': False, 'thermal_only': False, 'max_loading': None, 'max_ratio': None, 'worst': None,
+                        'vm_min': None,
                         'vm_max': None, 'flows': [], 'p_poc_mw': None,
                         'violation': f'the load flow did not solve ({str(err)[:160]})'})
         self.cache[key] = out
@@ -1401,18 +1447,19 @@ class _Evaluator:
 
     def _check(self, work, sol=None):
         net, zu = work, self.zu
-        worst, worst_val = None, -1.0
+        # the element nearest its own limit: lines and transformers have their own loading limits
+        worst, worst_val, worst_ratio, worst_lim = None, -1.0, -1.0, None
         lines = [i for i in zu.lines if bool(net.line.at[i, 'in_service'])]
         for i in lines:
             v = _num(net.res_line.at[i, 'loading_percent'], float('nan'))
-            if math.isfinite(v) and v > worst_val:
-                worst, worst_val = ('line', i), v
+            if math.isfinite(v) and v / self.lim_line > worst_ratio:
+                worst, worst_val, worst_ratio, worst_lim = ('line', i), v, v / self.lim_line, self.lim_line
         for table, i in zu.sl_trafos:
             if not bool(net[table].at[i, 'in_service']):
                 continue
             v = _num(net['res_' + table].at[i, 'loading_percent'], float('nan'))
-            if math.isfinite(v) and v > worst_val:
-                worst, worst_val = (table, i), v
+            if math.isfinite(v) and v / self.lim_trafo > worst_ratio:
+                worst, worst_val, worst_ratio, worst_lim = (table, i), v, v / self.lim_trafo, self.lim_trafo
         vm = []
         check = set(zu.corridor)
         for info in self.live_groups.values():
@@ -1425,7 +1472,7 @@ class _Evaluator:
                     vm.append((v, b))
         vmin = min(vm) if vm else (None, None)
         vmax = max(vm) if vm else (None, None)
-        thermal = worst_val > self.limit + 1e-6
+        thermal = worst_ratio > 1.0 + 1e-8
         v_low = vmin[0] is not None and vmin[0] < self.vmin - 5e-4
         v_high = vmax[0] is not None and vmax[0] > self.vmax + 5e-4
         q_off = False
@@ -1437,7 +1484,7 @@ class _Evaluator:
             parts.append(f'the reactive power at the connection point stays at {float(sol["q_export"]):.0f} Mvar '
                          f'(target {float(sol["q_target"]):.0f} Mvar)')
         if thermal:
-            parts.append(f'{_el_label(self.net, worst[0], worst[1])} loaded {worst_val:.1f} %')
+            parts.append(f'{_el_label(self.net, worst[0], worst[1])} loaded {worst_val:.1f} % (limit {worst_lim:g} %)')
         if v_low:
             parts.append(f'{_bus_label(self.net, vmin[1])} at {vmin[0]:.3f} pu')
         if v_high:
@@ -1454,6 +1501,8 @@ class _Evaluator:
         return {'ok': not (thermal or v_low or v_high or q_off), 'thermal_only': thermal and not (v_low or v_high or q_off),
                 'worst_el': (worst[0], int(worst[1])) if (thermal and worst) else None, 'v_bus': v_bus,
                 'max_loading': worst_val if worst_val >= 0 else None,
+                'max_ratio': worst_ratio if worst_ratio >= 0 else None,
+                'loading_limit': worst_lim,
                 'worst': _el_label(self.net, worst[0], worst[1]) if worst else None,
                 'vm_min': vmin[0], 'vm_max': vmax[0], 'violation': ', '.join(parts), 'flows': flows,
                 'p_poc_mw': p_exp}
@@ -1463,9 +1512,9 @@ class _Evaluator:
         """Largest x in [lo, hi] that passes; make(x) gives the group scales, lo passes and hi fails."""
         while (hi - lo) > tol and budget() > 0:
             mid = 0.5 * (lo + hi)
-            if lo_r.get('max_loading') and hi_r.get('max_loading') and hi_r.get('conv') and hi_r.get('thermal_only') \
-                    and hi_r['max_loading'] > lo_r['max_loading'] + 1e-9:
-                guess = lo + (self.limit - lo_r['max_loading']) * (hi - lo) / (hi_r['max_loading'] - lo_r['max_loading'])
+            if lo_r.get('max_ratio') and hi_r.get('max_ratio') and hi_r.get('conv') and hi_r.get('thermal_only') \
+                    and hi_r['max_ratio'] > lo_r['max_ratio'] + 1e-11:
+                guess = lo + (1.0 - lo_r['max_ratio']) * (hi - lo) / (hi_r['max_ratio'] - lo_r['max_ratio'])
                 span = hi - lo
                 mid = min(max(guess, lo + 0.1 * span), hi - 0.1 * span) if span > 2 * tol else 0.5 * (lo + hi)
             r = self._solve(work, sig, make(mid), True)
@@ -1549,8 +1598,8 @@ class _Evaluator:
             tol_s = max(tol_s, 0.03)
         hi, hi_r, lo, lo_r = 1.0, first, None, None
         trials = []
-        if first['conv'] and first['thermal_only'] and first['max_loading']:
-            trials.append(min(0.999, self.limit / first['max_loading'] * 0.999))
+        if first['conv'] and first['thermal_only'] and first['max_ratio']:
+            trials.append(min(0.999, 1.0 / first['max_ratio'] * 0.999))
         trials += [0.75, 0.5, 0.25, 0.0]
         seen = set()
         for s in trials:
@@ -1633,7 +1682,9 @@ def _study(in_data, x, progress=None, cancel=None):
     t_start = time.time()
     params = in_data[x]
     f0 = 60.0 if abs(_num(params.get('frequency'), 50.0) - 60.0) < 1 else 50.0
-    data_set = 'cigre' if str(params.get('data_set') or '').strip().lower().startswith('cigre') else 'tso'
+    ds = str(params.get('data_set') or '').strip().lower()
+    data_set = 'cigre' if ds.startswith('cigre') else ('lowest' if ds.startswith('low') else 'tso')
+    basis = 'connection' if str(params.get('cdf_basis') or '').strip().lower().startswith('conn') else 'capability'
     warnings, notes = [], []
 
     def say(msg):
@@ -1668,9 +1719,18 @@ def _study(in_data, x, progress=None, cancel=None):
         raise _StudyError('Choose the connection point (bus) in the dialog.')
 
     units = _units(net, params)
-    zu_min = max(30.0, _num(params.get('zu_min_kv'), ZU_MIN_KV))
+    kv_in = params.get('export_kv', params.get('zu_min_kv'))
+    kv_auto = kv_in is None or str(kv_in).strip().lower() in ('', 'auto', 'none', 'nan', 'null')
+    zu_min = ZU_MIN_KV if kv_auto else max(30.0, _num(kv_in, ZU_MIN_KV))
     zu = find_export_system(net, poc, [u[1] for u in units], zu_min)
     notes += zu.notes
+    sm_kvs = sorted({_kv(net, b) for _t, _i, b in zu.sm_trafos})
+    export_kv = sm_kvs[0] if sm_kvs else zu_min
+    hv_txt = '/'.join(str(v) for v in sm_kvs)
+    export_kv_note = (f'the high-voltage side of the offshore substation transformers ({hv_txt} kV), the first transformers '
+                      f'that step the turbines up to {ZU_MIN_KV:g} kV or more on the way to the connection point'
+                      if kv_auto else
+                      f'entered in the dialog ({zu_min:g} kV): the offshore substation transformers step up to {hv_txt} kV')
 
     # turbines that reach the connection point
     import networkx as nx
@@ -1762,7 +1822,6 @@ def _study(in_data, x, progress=None, cancel=None):
     sl_bus = params.get('sl_busbar') or 'single'
     sm_bus = params.get('sm_busbar') or 'single'
     systems = {'sl': 2 if str(sl_bus).startswith('double') else 1, 'sm': 2 if str(sm_bus).startswith('double') else 1}
-    include_poc = _flag(params.get('include_poc_bays'), False)
     devices = []   # dicts: key, kv, count, group, comment
 
     def device(key, kv, count, gid, comment, cdf_zero=False):
@@ -1792,6 +1851,18 @@ def _study(in_data, x, progress=None, cancel=None):
         par = int(_num(net[table].at[idx, 'parallel'], 1)) if 'parallel' in net[table].columns else 1
         kvs = '/'.join(str(_kv(net, b)) for b in _trafo_buses(net, table, idx))
         device('sl_trafo', kvs, par, gid, f'{_el_label(net, table, idx)} ({kvs} kV)')
+        if table != 'trafo3w':
+            continue
+        # the MV winding (a tertiary feeding the auxiliary supply, say) has its own circuit breaker: it sits in the
+        # transformer's protection zone, so its failure takes the transformer out
+        for wb in _trafo_buses(net, table, idx):
+            if wb in zu.corridor or float(net.bus.vn_kv.at[wb]) >= zu_min - 1e-6:
+                continue
+            if not [a for a in _attached(net, wb) if a != (table, idx)]:
+                continue
+            device('sl_mv_cb', _kv(net, wb), par, gid,
+                   f'{_el_label(net, table, idx)}: circuit breaker of its {_kv(net, wb)} kV winding at {_bus_label(net, wb)} '
+                   '(in the transformer\'s protection zone: a failure takes the transformer out)')
     for table, idx, b in zu.sm_trafos:
         element_outage(table, idx, 'Offshore substation transformer', sm=True)
 
@@ -1814,6 +1885,10 @@ def _study(in_data, x, progress=None, cancel=None):
                 key, label = 'capacitor', 'Shunt capacitor'
             gid = element_outage(table, idx, label)
             device(key, _kv(net, b), 1, gid, f'{_el_label(net, table, idx)} at {_bus_label(net, b)}')
+            if table == 'ssc':
+                device('statcom_trafo', _kv(net, b), 1, gid,
+                       f'coupling transformer of {_el_label(net, table, idx)} (part of the STATCOM element: a failure takes '
+                       'the STATCOM out)')
             reactive.append((table, idx))
 
     # switchgear and circuit breakers at each substation of the export system
@@ -1851,32 +1926,28 @@ def _study(in_data, x, progress=None, cancel=None):
         bays_by_bus[b] = bays
         kv = _kv(net, b)
         if role == 'poc':
-            sw_key, cb_key = ('sl_hv_switchgear', 'sl_hv_cb')
-        elif offshore:
+            # the TSO's substation: its busbar, bays and circuit breakers are not part of the export system
+            substations.append({'bus': _bus_label(net, b), 'cell_id': _cell(net, 'bus', b), 'kv': kv,
+                                'role': role, 'bays': [x[0] for x in bays], 'systems': 1, 'counted': False})
+            continue
+        if offshore:
             sw_key, cb_key = 'sm_switchgear', 'sm_cb'
         elif role == 'sl_hv' or (zu.sl_hv and float(net.bus.vn_kv.at[b]) >= max(float(net.bus.vn_kv.at[h]) for h in zu.sl_hv) - 1e-6):
             sw_key, cb_key = 'sl_hv_switchgear', 'sl_hv_cb'
         else:
             sw_key, cb_key = 'sl_lv_switchgear', 'sl_lv_cb'
         nsys = systems['sm' if offshore else 'sl']
-        poc_note = ' (at the connection point: the TSO substation, not counted; set the count if it belongs to the export system)'
-        count_scale = 0 if (role == 'poc' and not include_poc) else 1
         if nsys == 1:
-            device(sw_key, kv, 1 * count_scale, bus_outage(b), f'busbar {_bus_label(net, b)}'
-                   + (poc_note if role == 'poc' and not include_poc else ''))
+            device(sw_key, kv, 1, bus_outage(b), f'busbar {_bus_label(net, b)}')
         else:
-            device(sw_key, kv, 2 * count_scale, None, f'busbar {_bus_label(net, b)}, double busbar: the bays move to the '
-                   'healthy busbar system, so a busbar outage does not limit the export' + (poc_note if role == 'poc' and not include_poc else ''),
-                   cdf_zero=True)
+            device(sw_key, kv, 2, None, f'busbar {_bus_label(net, b)}, double busbar: the bays move to the '
+                   'healthy busbar system, so a busbar outage does not limit the export', cdf_zero=True)
         for label, gid, par in bays:
-            n = par * count_scale
-            device(cb_key, kv, n, gid, f'{label} bay at {_bus_label(net, b)}' + (poc_note if role == 'poc' and not include_poc else ''),
-                   cdf_zero=gid is None)
+            device(cb_key, kv, par, gid, f'{label} bay at {_bus_label(net, b)}', cdf_zero=gid is None)
             if offshore:
-                device(sw_key, kv, n, gid, f'{label} bay at {_bus_label(net, b)}', cdf_zero=gid is None)
+                device(sw_key, kv, par, gid, f'{label} bay at {_bus_label(net, b)}', cdf_zero=gid is None)
         substations.append({'bus': _bus_label(net, b), 'cell_id': _cell(net, 'bus', b), 'kv': kv,
-                            'role': role, 'bays': [x[0] for x in bays], 'systems': nsys,
-                            'counted': role != 'poc' or include_poc})
+                            'role': role, 'bays': [x[0] for x in bays], 'systems': nsys, 'counted': True})
 
     # ------------------------------------------------------------------ load flows
     with contextlib.redirect_stdout(io.StringIO()):
@@ -1889,7 +1960,16 @@ def _study(in_data, x, progress=None, cancel=None):
     q_rule = {'zero': 'Q = 0 at the connection point', 'value': f'Q = {solver.q_value:g} Mvar at the connection point',
               'psc': solver.psc['label'] if solver.psc else 'Q = 0 at the connection point',
               'none': 'no reactive power control (STATCOMs and turbines as set in the diagram)'}[q_mode]
-    limits = {'loading': max(1.0, _num(params.get('max_loading_percent'), 100.0)),
+    legacy = params.get('max_loading_percent')
+
+    def loading_limit(name, default):
+        v = params.get(name)
+        if v is None or str(v).strip() == '':
+            v = legacy if legacy is not None and str(legacy).strip() != '' else default
+        return max(1.0, _num(v, default))
+
+    lim_lines, lim_trafos = loading_limit('max_loading_lines', 100.0), loading_limit('max_loading_trafos', 130.0)
+    limits = {'loading': lim_lines, 'loading_lines': lim_lines, 'loading_trafos': lim_trafos,
               'vmin': _num(params.get('v_min_pu'), 0.9), 'vmax': _num(params.get('v_max_pu'), 1.1),
               'tol_mw': max(0.5, 0.005 * p_ref), 'relief': _flag(params.get('turbine_q_relief'), True),
               'q_band': max(2.0 * solver.tol_q, _num(params.get('q_band_mvar'), 0.05 * p_ref))}
@@ -1925,9 +2005,17 @@ def _study(in_data, x, progress=None, cancel=None):
         ev.u_hint = intact.result['final']['u']
     ev.t_hint = dict(ev.state.get('t') or {})
     if intact.result['status'] != 'full':
-        warnings.append(f'With all devices in service the export system carries {p_intact:.1f} MW of {p_ref:.1f} MW '
-                        f'({intact.result.get("detail") or ""}). Each CDF is the share of that capability an outage takes '
-                        'away; check the ratings and the reactive power at the connection point.')
+        if basis == 'connection':
+            warnings.append(f'With all devices in service the export system carries {p_intact:.1f} MW of {p_ref:.1f} MW '
+                            f'({intact.result.get("detail") or ""}). The CDF is measured against the connection capacity, '
+                            f'so every outage, even one that costs no export, counts a CDF of at least '
+                            f'{max(0.0, 1.0 - p_intact / p_ref):.3f}. Check the ratings and the reactive power at the '
+                            'connection point.')
+        else:
+            warnings.append(f'With all devices in service the export system carries {p_intact:.1f} MW of {p_ref:.1f} MW '
+                            f'({intact.result.get("detail") or ""}). Each CDF is the share of that capability an outage '
+                            'takes away; check the ratings and the reactive power at the connection point, or measure '
+                            'the CDF against the connection capacity (dialog) as the TSO procedure states.')
     used = {d['group'] for d in devices if d['group']}
     todo = [o for gid, o in outages.items() if gid in used]
     for n, o in enumerate(todo, 1):
@@ -1938,21 +2026,26 @@ def _study(in_data, x, progress=None, cancel=None):
             continue
         o.result = ev.evaluate(o)
 
+    p_cdf = p_ref if basis == 'connection' else p_intact
+
     def cdf_of(gid):
-        # (P with all devices in service - P with the device out) / P with all devices in service. With an
-        # export system that carries the connection capacity this is the CDF of the TSO procedure.
-        if gid is None:
+        # capability: (P with all devices in service - P with the device out) / P with all devices in service.
+        # connection: (connection capacity - P with the device out) / connection capacity, the CDF of the TSO
+        # procedure. Both are the same when the export system carries the connection capacity.
+        # an outage never counts as better than the intact system (the reactive power can settle a little
+        # differently with a device out)
+        p_out = p_intact if gid is None else min(p_intact, outages[gid].result['p_max_mw'])
+        if basis != 'connection' and gid is None:
             return 0.0
-        r = outages[gid].result
-        if p_ref <= 0 or p_intact <= 0:
+        if p_ref <= 0 or p_cdf <= 0:
             return 1.0
-        return max(0.0, min(1.0, 1.0 - r['p_max_mw'] / p_intact))
+        return max(0.0, min(1.0, 1.0 - p_out / p_cdf))
 
     # ------------------------------------------------------------------ the TSO matrix
     merged = {}
     order = []
     for d in devices:
-        cdf = 0.0 if d['cdf_zero'] else cdf_of(d['group'])
+        cdf = cdf_of(None) if d['cdf_zero'] else cdf_of(d['group'])
         key = (d['key'], str(d['kv']), round(cdf, 6))
         if key not in merged:
             merged[key] = {'key': d['key'], 'kv': d['kv'], 'count': 0.0, 'cdf': cdf, 'groups': [], 'comments': [],
@@ -2048,9 +2141,10 @@ def _study(in_data, x, progress=None, cancel=None):
     for key in DEVICE_TYPES:
         kv = next((r['kv'] for r in rows if r['key'] == key), None)
         kv_txt = str(kv).split('/')[0] if kv is not None else '275'
-        t, c = TSO_DATA.get(key, NO_DATA), cigre_value(key, kv_txt)
+        t, c, lo = (failure_data(key, kv_txt, ds_) for ds_ in ('tso', 'cigre', 'lowest'))
         section, label, unit, export_cable = DEVICE_TYPES[key]
-        data_table[key] = {'tso': list(t), 'cigre': list(c), 'label': label.format(kv=kv if kv is not None else '…'),
+        data_table[key] = {'tso': list(t), 'cigre': list(c), 'lowest': list(lo),
+                           'label': label.format(kv=kv if kv is not None else '…'),
                            'section': section, 'unit': unit, 'export_cable': export_cable,
                            'in_matrix': kv is not None, 'kv': kv}
 
@@ -2058,7 +2152,9 @@ def _study(in_data, x, progress=None, cancel=None):
     return {
         'study': 'export_availability',
         'summary': dict(summary, **{
-            'data_set': data_set, 'multi': multi, 'export_cables': n_export,
+            'data_set': data_set, 'data_set_label': DATA_SET_NAMES[data_set], 'multi': multi, 'export_cables': n_export,
+            'export_kv': export_kv, 'export_kv_source': 'automatic' if kv_auto else 'entered in the dialog',
+            'export_kv_note': export_kv_note, 'cdf_basis': basis, 'p_cdf_mw': _r(p_cdf, 4),
             'poc': _bus_label(net, poc), 'poc_cell_id': _cell(net, 'bus', poc), 'poc_source': poc_source,
             'connection_mw': _r(conn, 3), 'connection_source': conn_source, 'installed_mw': _r(installed, 3),
             'p_ref_mw': _r(p_ref, 4), 'p_intact_mw': _r(p_intact, 4),
@@ -2085,28 +2181,32 @@ def _study(in_data, x, progress=None, cancel=None):
         'substations': substations,
         'data_sets': data_table,
         'sections': SECTIONS,
-        'assumptions': _assumptions(params, data_set, q_rule, limits, systems, p_ref, conn),
-        'inputs': _inputs(net, params, f0, data_set, zu_min, include_poc, systems, q_rule, limits, energy, poc,
-                          poc_source, conn, conn_source),
+        'assumptions': _assumptions(params, data_set, q_rule, limits, systems, p_ref, conn, basis),
+        'inputs': _inputs(net, params, f0, data_set, export_kv, export_kv_note, basis, systems, q_rule, limits, energy,
+                          poc, poc_source, conn, conn_source),
         'elements': _elements(net, zu, reactive),
         'warnings': warnings,
         'notes': notes,
     }
 
 
-def _inputs(net, params, f0, data_set, zu_min, include_poc, systems, q_rule, limits, energy, poc, poc_source,
-            conn, conn_source):
+def _inputs(net, params, f0, data_set, export_kv, export_kv_note, basis, systems, q_rule, limits, energy, poc,
+            poc_source, conn, conn_source):
     """The settings the study ran with, defaults filled in (the Inputs sheet of the Excel export)."""
     onshore = str(params.get('onshore_km') or '').strip()
     band = limits.get('q_band')
     rows = [
         ('poc_bus_id', 'Export system', 'Connection point', _bus_label(net, poc), '', poc_source),
         ('connection_mw', 'Export system', 'Connection capacity', _r(conn, 3), 'MW', conn_source),
-        ('zu_min_kv', 'Export system', 'Lowest voltage of the export system', zu_min, 'kV',
-         'devices at lower voltages belong to the wind farm'),
-        ('include_poc_bays', 'Export system', 'Count the connection point substation', 'yes' if include_poc else 'no', '',
-         'counted as asked in the dialog' if include_poc else
-         'left out: the TSO procedure counts the devices from the connection point bays onwards'),
+        ('cdf_basis', 'Export system', 'CDF measured against',
+         'the connection capacity' if basis == 'connection' else 'the export capability with all devices in service', '',
+         'TSO procedure: the share of the connection capacity that cannot be exported while the device is out'
+         if basis == 'connection' else
+         'the same as the connection capacity when the export system carries it with all devices in service'),
+        ('export_kv', 'Export system', 'Lowest voltage of the export system', export_kv, 'kV',
+         export_kv_note + '; devices at lower voltages belong to the wind farm'),
+        ('poc_bays', 'Export system', 'Bays and circuit breakers of the TSO at the connection point', 'not counted', '',
+         'they belong to the TSO, not to the export system'),
         ('frequency', 'Export system', 'System frequency', f0, 'Hz', ''),
         ('sl_busbar', 'Export system', 'Onshore substation (SL) busbars', 'double' if systems['sl'] == 2 else 'single',
          '', 'double: a busbar outage moves the bays to the other busbar'),
@@ -2119,8 +2219,9 @@ def _inputs(net, params, f0, data_set, zu_min, include_poc, systems, q_rule, lim
         ('onshore_km', 'Cable accessories', 'Onshore part of each export cable',
          _num(onshore, None) if onshore else 'from the diagram', 'km' if onshore else '',
          'entered in the dialog' if onshore else 'from the line names, else the first line of each cable'),
-        ('data_set', 'Failure data', 'Failure data (FR, MTTR)',
-         'Latest CIGRE surveys' if data_set == 'cigre' else 'TSO reference values', '', ''),
+        ('data_set', 'Failure data', 'Failure data (FR, MTTR)', DATA_SET_NAMES[data_set], '',
+         'for each device the lower FR of the two sets, with the repair time of the same set' if data_set == 'lowest'
+         else ''),
         ('q_mode', 'Load flows', 'Reactive power at the connection point', q_rule, '', ''),
         ('q_band_mvar', 'Load flows', 'Tolerance on that reactive power',
          _r(band, 3) if band is not None and math.isfinite(band) else None, 'Mvar',
@@ -2128,7 +2229,9 @@ def _inputs(net, params, f0, data_set, zu_min, include_poc, systems, q_rule, lim
          'not a condition: the export system cannot hold it even with all devices in service'),
         ('turbine_q_relief', 'Load flows', 'Turbine reactive power support', 'yes' if limits.get('relief', True) else 'no',
          '', 'the turbines behind each offshore substation balance the charging of their export cable'),
-        ('max_loading_percent', 'Load flows', 'Maximum loading of lines and transformers', limits['loading'], '%', ''),
+        ('max_loading_lines', 'Load flows', 'Maximum loading of lines and cables', limits['loading_lines'], '%', ''),
+        ('max_loading_trafos', 'Load flows', 'Maximum loading of transformers', limits['loading_trafos'], '%',
+         'the onshore substation transformers'),
         ('v_min_pu', 'Load flows', 'Minimum voltage', limits['vmin'], 'p.u.', ''),
         ('v_max_pu', 'Load flows', 'Maximum voltage', limits['vmax'], 'p.u.', ''),
         ('energy_estimate', 'Energy estimate', 'Expected Dp from a wind speed distribution', 'yes' if energy else 'no',
@@ -2201,12 +2304,19 @@ def _elements(net, zu, reactive):
     return out
 
 
-def _assumptions(params, data_set, q_rule, limits, systems, p_ref, conn):
+def _assumptions(params, data_set, q_rule, limits, systems, p_ref, conn, basis='capability'):
     land = _num(params.get('land_section_km'), 1.0)
     sea = _num(params.get('sea_section_km'), 50.0)
+    ds_text = {
+        'tso': 'TSO reference values (TSO procedure, July 2022)',
+        'cigre': 'latest CIGRE surveys, TSO values where the brochures give nothing newer',
+        'lowest': 'for each device the lower failure rate of the TSO and the CIGRE set, with the repair time of the '
+                  'same set',
+    }[data_set]
     return [
         f'Wind farm output {p_ref:.1f} MW: 100 % of the connection capacity ({conn:.1f} MW), as the TSO procedure requires.',
-        f'Failure data: {"TSO reference values (TSO procedure, July 2022)" if data_set == "tso" else "latest CIGRE surveys, TSO values where the brochures give nothing newer"}.',
+        f'Failure data: {ds_text}. The STATCOM (FR 0.063/yr, MTTR 0.25 days) and its coupling transformer (FR 0.024/yr, '
+        'MTTR 90 days) have Electrisim defaults: the TSO list gives no values for them.',
         'Only failures internal to the devices count: events caused by third parties and force majeure are '
         'excluded (regulation section 21.3), as in the TSO reference data.',
         f'CDF from load flows with the device out: {q_rule}, '
@@ -2222,17 +2332,21 @@ def _assumptions(params, data_set, q_rule, limits, systems, p_ref, conn):
         + ' Reactor steps and transformer taps stay as set in the diagram; Park Controllers and step control are '
         'not followed.',
         'Each export circuit (the turbines behind one offshore substation) is curtailed on its own: the CDF is the '
-        'export lost against the capability with all devices in service.',
-        f'Limits during the outage: loading of lines and transformers of the export system up to {limits["loading"]:g} %, '
-        f'bus voltages {limits["vmin"]:g} to {limits["vmax"]:g} pu.',
+        + ('share of the connection capacity that cannot be exported with the device out (TSO procedure).'
+           if basis == 'connection' else 'export lost against the capability with all devices in service.'),
+        f'Limits during the outage: loading of the lines and cables of the export system up to {limits["loading_lines"]:g} %, '
+        f'of the onshore substation transformers up to {limits["loading_trafos"]:g} %, bus voltages {limits["vmin"]:g} '
+        f'to {limits["vmax"]:g} pu.',
         f'Onshore cable sections of {land:g} km: a joint bay with 3 single-core joints at each section boundary; '
         f'offshore delivery length {sea:g} km: one three-core field joint at each boundary; 3 joints in a transition '
         'joint bay at the landfall; 3 single-core terminations at each end of a cable circuit (TB 815 counting).',
         f'Busbars: onshore {"double (bays move to the healthy busbar)" if systems["sl"] == 2 else "single (a busbar outage takes out all its bays)"}, '
         f'offshore {"double" if systems["sm"] == 2 else "single"}. Each busbar system or section counts once; at the offshore '
         'substation each switchgear bay counts too (TSO procedure).',
-        'A circuit breaker failure takes out its bay until the repair.',
-        'The connection point substation belongs to the TSO and is not counted unless chosen in the dialog.',
+        'A circuit breaker failure takes out its bay until the repair. The circuit breaker of the MV winding of a '
+        'three-winding onshore transformer sits in the transformer\'s protection zone: its failure takes the '
+        'transformer out.',
+        'The connection point substation belongs to the TSO: its busbar, bays and circuit breakers are not counted.',
     ]
 
 
