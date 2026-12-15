@@ -113,7 +113,7 @@ def test_assess_adds_the_export_cable_back_for_criterion_two():
 
 def test_cigre_values_follow_the_voltage_class():
     fr, mttr, src, _ = ea.cigre_value("land_cable", "275")
-    assert (fr, mttr) == (0.000202, 13.1) and "815" in src
+    assert (fr, mttr) == (0.00229, 13.1) and "815" in src and "as published" in src
     fr, mttr, _, _ = ea.cigre_value("land_cable", "400")
     assert (fr, mttr) == (0.000511, 23.8)
     fr, mttr, _, _ = ea.cigre_value("land_cable", "132")
@@ -130,8 +130,12 @@ def test_cigre_values_follow_the_voltage_class():
 
 
 def test_lowest_data_set_takes_the_lower_failure_rate_with_its_own_repair_time():
-    # onshore cable 275 kV: CIGRE 0.000202/13.1 d is lower than the TSO 0.00067/45 d
-    assert ea.failure_data("land_cable", "275", "lowest")[:2] == (0.000202, 13.1)
+    # onshore cable 275 kV: the TSO 0.00067/45 d is lower than CIGRE 0.00229/13.1 d (TB 815 Table 10a as published)
+    assert ea.failure_data("land_cable", "275", "lowest")[:2] == (0.00067, 45.0)
+    # at 275 kV every part of the export cable line keeps the TSO values: CIGRE is higher or the same
+    for key, (_, _, _, export_cable) in ea.DEVICE_TYPES.items():
+        if export_cable:
+            assert ea.failure_data(key, "275", "lowest")[:2] == ea.TSO_DATA[key][:2], key
     # offshore cable: the TSO 0.000377/65 d is lower than CIGRE 0.00103/105 d
     assert ea.failure_data("sea_cable", "275", "lowest")[:2] == (0.000377, 65.0)
     # the same failure rate in both sets: the shorter repair time (offshore joint: TSO 65 d, CIGRE 105 d)
@@ -280,7 +284,7 @@ def test_lowest_data_set_and_entered_export_voltage():
     s = out["summary"]
     assert s["data_set"] == "lowest" and s["export_kv"] == 275 and s["export_kv_source"] == "entered in the dialog"
     land = next(r for r in out["devices"] if r["key"] == "land_cable")
-    assert (land["fr"], land["mttr"]) == (0.000202, 13.1), land
+    assert (land["fr"], land["mttr"]) == (0.00067, 45.0), land
     assert s["availability_percent"] > _base()[0]["summary"]["availability_percent"]
     assert all("lowest" in d for d in out["data_sets"].values())
 

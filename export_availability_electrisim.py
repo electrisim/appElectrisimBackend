@@ -169,9 +169,12 @@ def cigre_value(key, kv):
     cls = _kv_class(kv)
     land_cls = '315-499' if float(kv or 0) >= 315 else ('220-314' if float(kv or 0) >= 220 else '110-219')
     if key in ('ppsl_cable', 'land_cable'):
-        fr = {'315-499': 0.000511, '220-314': 0.000202, '110-219': 0.000199}[land_cls]
+        # 220-314 kV: the published 0.229 per 100 km-year; the brochure gives 0.0202 if the oversheath failures of
+        # one utility (31 of the 34 faults) are left out, which rests on 3 faults and is not used
+        fr = {'315-499': 0.000511, '220-314': 0.00229, '110-219': 0.000199}[land_cls]
         mttr = {'315-499': 23.8, '220-314': 13.1, '110-219': 33.9}[land_cls]
-        note = ' (without the oversheath failures of one utility)' if land_cls == '220-314' else ''
+        note = (' (as published; 0.0202 per 100 km-year without the oversheath failures of one utility)'
+                if land_cls == '220-314' else '')
         return (fr, mttr, f'CIGRE TB 815 Table 10a: XLPE {land_cls} kV, internal failures{note}',
                 f'CIGRE TB 815 Table 17a: extruded cables {land_cls} kV, mean outage time')
     if key in ('ppsl_joint', 'land_joint'):
