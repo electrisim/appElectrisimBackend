@@ -113,7 +113,7 @@ def test_assess_adds_the_export_cable_back_for_criterion_two():
 
 def test_cigre_values_follow_the_voltage_class():
     fr, mttr, src, _ = ea.cigre_value("land_cable", "275")
-    assert (fr, mttr) == (0.000202, 13.1) and "815" in src
+    assert (fr, mttr) == (0.00229, 13.1) and "815" in src and "as published" in src
     fr, mttr, _, _ = ea.cigre_value("land_cable", "400")
     assert (fr, mttr) == (0.000511, 23.8)
     fr, mttr, _, _ = ea.cigre_value("land_cable", "132")
@@ -123,7 +123,26 @@ def test_cigre_values_follow_the_voltage_class():
     assert ea.cigre_value("sl_trafo", "220")[0] == 0.0029
     assert ea.cigre_value("sm_cb", "275")[0] == 0.000679
     # a device without reference data keeps no value in the TSO set
-    assert ea.failure_data("statcom", "275", "tso")[:2] == (None, None)
+    # the STATCOM and its coupling transformer: the same Electrisim defaults in every data set
+    for ds in ("tso", "cigre", "lowest"):
+        assert ea.failure_data("statcom", "275", ds)[:2] == (0.063, 0.25)
+        assert ea.failure_data("statcom_trafo", "275", ds)[:2] == (0.024, 90.0)
+
+
+def test_lowest_data_set_takes_the_lower_failure_rate_with_its_own_repair_time():
+    # onshore cable 275 kV: the TSO 0.00067/45 d is lower than CIGRE 0.00229/13.1 d (TB 815 Table 10a as published)
+    assert ea.failure_data("land_cable", "275", "lowest")[:2] == (0.00067, 45.0)
+    # at 275 kV every part of the export cable line keeps the TSO values: CIGRE is higher or the same
+    for key, (_, _, _, export_cable) in ea.DEVICE_TYPES.items():
+        if export_cable:
+            assert ea.failure_data(key, "275", "lowest")[:2] == ea.TSO_DATA[key][:2], key
+    # offshore cable: the TSO 0.000377/65 d is lower than CIGRE 0.00103/105 d
+    assert ea.failure_data("sea_cable", "275", "lowest")[:2] == (0.000377, 65.0)
+    # the same failure rate in both sets: the shorter repair time (offshore joint: TSO 65 d, CIGRE 105 d)
+    assert ea.failure_data("sea_joint", "275", "lowest")[:2] == (0.000266, 65.0)
+    for key in ea.TSO_DATA:
+        fr = ea.failure_data(key, "275", "lowest")[0]
+        assert fr == min(ea.TSO_DATA[key][0], ea.cigre_value(key, "275")[0]), key
 
 
 def test_expected_energy_availability():
@@ -150,6 +169,17 @@ def test_offshore_fixture_device_list_and_result():
     assert s["export_cables"] == 1 and s["multi"] is False
     assert s["poc"].startswith("Bus - 400 kV")
     assert s["intact_status"] == "full" and abs(s["p_intact_mw"] - 450.0) < 1e-6
+    # the export system starts at the HV side of the offshore substation transformers, found automatically
+    assert s["export_kv"] == 275 and s["export_kv_source"] == "automatic", s
+    assert s["limits"]["loading_lines"] == 100.0 and s["limits"]["loading_trafos"] == 130.0
+    assert s["cdf_basis"] == "capability" and s["data_set"] == "tso"
+    # the TSO's substation at the connection point: no busbar, bay or circuit breaker of it is counted
+    poc_label = s["poc"]
+    assert all(poc_label not in r["comment"] for r in out["devices"]), [r["comment"] for r in out["devices"] if poc_label in r["comment"]]
+    assert [x["counted"] for x in out["substations"] if x["role"] == "poc"] == [False]
+    # a STATCOM counts with its coupling transformer, both with the STATCOM's CDF
+    st = [r for r in out["devices"] if r["key"] in ("statcom", "statcom_trafo")]
+    assert {r["key"] for r in st} == {"statcom", "statcom_trafo"} and len({r["cdf"] for r in st}) == 1, st
     assert s["intact_q_reached"] is True and abs(s["intact_q_export_mvar"]) <= 2.0
     assert abs(s["criterion1"]["limit"] - 96.80) < 1e-9 and abs(s["criterion2"]["limit"] - 98.0) < 1e-9
     # the TSO matrix: one export cable 90 km offshore and 10 km onshore
@@ -203,6 +233,60 @@ def test_cigre_data_set_and_reactive_power_target():
     assert s["intact_q_reached"] is True and abs(s["intact_q_export_mvar"] + 40.0) <= 2.0, s
     base = _base()[0]["summary"]
     assert abs(s["availability_percent"] - base["availability_percent"]) > 0.05
+
+
+def test_mv_breaker_of_a_three_winding_onshore_transformer():
+    # the onshore 400/275/15 kV transformer feeds the auxiliary supply (15/0.4 kV) from its 15 kV winding: that
+    # winding's circuit breaker sits in the transformer's protection zone and counts with the transformer's CDF
+    out, _ = _base()
+    mv = [r for r in out["devices"] if r["key"] == "sl_mv_cb"]
+    assert len(mv) == 1 and mv[0]["kv"] == 15 and mv[0]["count"] == 1, mv
+    trafo = next(r for r in out["devices"] if r["key"] == "sl_trafo")
+    assert mv[0]["cdf"] == trafo["cdf"] == 1.0 and mv[0]["outages"] == trafo["outages"], (mv, trafo)
+    assert (mv[0]["fr"], mv[0]["mttr"]) == ea.TSO_DATA["sl_lv_cb"][:2]
+    # without the auxiliary supply the winding has no breaker to count
+    data = _fixture()
+    for k in [k for k, v in data.items() if isinstance(v, dict) and v.get("hv_bus") == "mxCell_9690"
+              and str(v.get("typ", "")).startswith("Transformer")]:
+        del data[k]
+    out2, _ = _post(data, energy_estimate="false")
+    assert "error" not in out2, out2
+    assert not [r for r in out2["devices"] if r["key"] == "sl_mv_cb"]
+
+
+def test_loading_limits_of_lines_and_transformers():
+    out, _ = _post(max_loading_lines="80", max_loading_trafos="150", energy_estimate="false")
+    s = out["summary"]
+    assert s["limits"]["loading_lines"] == 80.0 and s["limits"]["loading_trafos"] == 150.0
+    assert s["intact_status"] == "curtailed" and s["p_intact_mw"] < 450.0, s
+    assert s["intact_max_loading_percent"] <= 80.0 + 1e-6 and "limit 80 %" in s["intact_detail"], s
+    # an older dialog sends one limit for both
+    old, _ = _post(max_loading_percent="80", energy_estimate="false")
+    assert old["summary"]["limits"]["loading_lines"] == 80.0 and old["summary"]["limits"]["loading_trafos"] == 80.0
+
+
+def test_cdf_against_the_connection_capacity():
+    cap, _ = _post(max_loading_lines="80", energy_estimate="false")
+    con, _ = _post(max_loading_lines="80", energy_estimate="false", cdf_basis="connection")
+    sc, sn = cap["summary"], con["summary"]
+    assert sn["cdf_basis"] == "connection" and sn["p_cdf_mw"] == sn["p_ref_mw"] == 450.0
+    assert abs(sc["p_intact_mw"] - sn["p_intact_mw"]) < 1e-6 and sc["p_intact_mw"] < 450.0
+    floor = 1.0 - sn["p_intact_mw"] / 450.0
+    # every outage counts at least the shortfall of the intact system against the connection capacity
+    assert all(c["cdf"] >= floor - 1e-6 for c in con["cases"]), [(c["label"], c["cdf"]) for c in con["cases"]]
+    assert all(r["cdf"] >= floor - 1e-6 for r in con["devices"] if r["count"] > 0)
+    assert sn["availability_percent"] < sc["availability_percent"] - 0.01, (sn["availability_percent"], sc["availability_percent"])
+    assert any("connection capacity" in w for w in con["warnings"]), con["warnings"]
+
+
+def test_lowest_data_set_and_entered_export_voltage():
+    out, _ = _post(data_set="lowest", export_kv="275", energy_estimate="false")
+    s = out["summary"]
+    assert s["data_set"] == "lowest" and s["export_kv"] == 275 and s["export_kv_source"] == "entered in the dialog"
+    land = next(r for r in out["devices"] if r["key"] == "land_cable")
+    assert (land["fr"], land["mttr"]) == (0.00067, 45.0), land
+    assert s["availability_percent"] > _base()[0]["summary"]["availability_percent"]
+    assert all("lowest" in d for d in out["data_sets"].values())
 
 
 def test_two_export_cables_share_the_export():
