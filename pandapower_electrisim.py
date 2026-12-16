@@ -36,6 +36,7 @@ from converter_sc_electrisim import (
 )
 import sc_zero_sequence_zbus
 import zero_sequence_dialog
+import protection_study
 import iec_breaking_electrisim
 from iec_breaking_electrisim import electrisim_iec_breaking
 try:
@@ -16689,6 +16690,10 @@ _IEC_K_ALPHA = {
 }
 
 
+# Pickup [kA] of a relay stage that is switched off: no fault current reaches it.
+_PROT_STAGE_OFF_KA = 1.0e9
+
+
 def _prot_iec_k_alpha(curve_type):
     return _IEC_K_ALPHA.get(str(curve_type or "").lower(), _IEC_K_ALPHA["standard_inverse"])
 
@@ -16752,7 +16757,7 @@ def _prot_spec_settings_for_ui(spec, subtype=None):
             subtype, _PROT_OC_SUBTYPE_SETTING_KEYS["DTOC"]))
         keys.append("pickup_mode")
         if spec.get("pickup_mode") != "manual":
-            keys += ["overload_factor", "ct_current_factor", "safety_factor"]
+            keys += ["overload_factor", "ct_current_factor", "safety_factor", "pickups_auto"]
     else:
         keys = list(_PROT_KIND_SETTING_KEYS.get(kind, ()))
     out = {}
@@ -16831,13 +16836,18 @@ def _prot_apply_ocrelay_overrides(device, spec, grading_mode):
     if device is None:
         return device
     subtype = str(getattr(device, "oc_relay_type", None) or spec.get("oc_relay_type") or "").upper()
-    if spec.get("pickup_mode") == "manual":
+
+    def pickup_ka(value):  # 0 = stage off
+        value = float(value)
+        return value / 1000.0 if value > 0 else _PROT_STAGE_OFF_KA
+
+    if spec.get("pickup_mode") == "manual" or spec.get("pickups_auto"):
         if subtype in ("DTOC", "IDTOC") and spec.get("I_g_a") is not None:
-            device.I_g = float(spec["I_g_a"]) / 1000.0
+            device.I_g = pickup_ka(spec["I_g_a"])
         if subtype in ("DTOC", "IDTOC") and spec.get("I_gg_a") is not None:
-            device.I_gg = float(spec["I_gg_a"]) / 1000.0
+            device.I_gg = pickup_ka(spec["I_gg_a"])
         if subtype in ("IDMT", "IDTOC") and spec.get("I_s_a") is not None:
-            device.I_s = float(spec["I_s_a"]) / 1000.0
+            device.I_s = pickup_ka(spec["I_s_a"])
     if grading_mode == "manual":
         if subtype in ("DTOC", "IDTOC"):
             if spec.get("t_g") is not None:
@@ -16867,8 +16877,10 @@ def _prot_eval_oc_trip(spec, subtype, current_a, evaluator="oc_electrisim"):
     t_gg = spec.get("t_gg", 0.07)
     curve = str(spec.get("curve_type") or "standard_inverse").lower()
     subtype = str(subtype or spec.get("oc_relay_type") or "DTOC").upper()
-    if current_a is None:
+    if current_a is None or not current_a > 0:
         return False, None, {}
+    # A pickup left at 0 (or empty) switches its stage off.
+    I_s, I_g, I_gg = (p if p is not None and p > 0 else None for p in (I_s, I_g, I_gg))
 
     def inverse_time(pickup):
         if pickup is None or pickup <= 0 or current_a <= pickup:
@@ -16899,6 +16911,11 @@ def _prot_eval_oc_trip(spec, subtype, current_a, evaluator="oc_electrisim"):
     return (t is not None), t, {"element": "IDMT"}
 
 
+# Extra sample points just above a pickup, where an inverse curve falls steeply: without them
+# the chart draws the knee of the curve as straight segments.
+_PROT_KNEE_MULTIPLES = (1.003, 1.01, 1.02, 1.035, 1.05, 1.075, 1.1, 1.15, 1.2, 1.3, 1.4, 1.6, 1.8, 2.0, 2.5, 3.0)
+
+
 def _prot_sample_spec_oc_characteristic(spec, subtype=None, curve_type=None, n_points=100):
     """Sample a complete OCR I–t curve from Switch-dialog settings (Amperes, seconds)."""
     subtype = str(subtype or spec.get("oc_relay_type") or "DTOC").upper()
@@ -16913,6 +16930,8 @@ def _prot_sample_spec_oc_characteristic(spec, subtype=None, curve_type=None, n_p
     x = list(np.logspace(math.log10(x_min), math.log10(x_max), int(n_points)))
     for p in pickups:
         x.extend([p * 0.999, p, p * 1.001])
+    if I_s is not None and I_s > 0:
+        x.extend(I_s * m for m in _PROT_KNEE_MULTIPLES)
     x = sorted(set(float(v) for v in x if v > 0))
     currents, times = [], []
     evaluator = "ieee_oc" if curve_type in _IEEE_OC_CURVES else "oc_electrisim"
@@ -17050,7 +17069,7 @@ def _prot_build_pickup_current_manual_df(spec):
 
     Switch-dialog pickups are in A; pandapower OCRelay stores and compares kA.
     """
-    if spec.get('pickup_mode') != 'manual':
+    if spec.get('pickup_mode') != 'manual' and not spec.get('pickups_auto'):
         return None
     subtype = spec.get('oc_relay_type', 'DTOC')
     cols = {}
@@ -17077,6 +17096,9 @@ def _prot_build_pickup_current_manual_df(spec):
         }
     if not cols:
         return None
+    for key in ('I_gg', 'I_g', 'I_s'):  # 0 = stage off: a pickup no fault current reaches
+        if key in cols and not cols[key][0] > 0:
+            cols[key] = [_PROT_STAGE_OFF_KA]
     return pd.DataFrame(cols)
 
 
@@ -17562,6 +17584,8 @@ def _prot_sample_oc_relay_characteristic(device, x_min=10.0, x_max=1.0e5, n_poin
         I_g = getattr(device, 'I_g', None)
         I_gg = getattr(device, 'I_gg', None)
         I_s = getattr(device, 'I_s', None)
+        I_g, I_gg, I_s = (None if v is not None and float(v) >= _PROT_STAGE_OFF_KA else v
+                          for v in (I_g, I_gg, I_s))
         for pickup_ka in (I_s, I_g, I_gg):
             if pickup_ka is None:
                 continue
@@ -17571,6 +17595,8 @@ def _prot_sample_oc_relay_characteristic(device, x_min=10.0, x_max=1.0e5, n_poin
                 continue
             if p_a > 0:
                 x.extend([p_a * 0.999, p_a, p_a * 1.001])
+                if pickup_ka is I_s:
+                    x.extend(p_a * m for m in _PROT_KNEE_MULTIPLES)
         x = sorted(set(float(v) for v in x if v > 0))
         t_g = getattr(device, 't_g', None)
         t_gg = getattr(device, 't_gg', None)
@@ -17785,6 +17811,8 @@ def _prot_device_settings_for_ui(device, attach_summary):
             continue
         if isinstance(v, (int, float, np.integer, np.floating)):
             fv = float(v)
+            if attr in ('I_s', 'I_g', 'I_gg') and fv >= _PROT_STAGE_OFF_KA:
+                continue  # stage switched off
             if not math.isnan(fv) and math.isfinite(fv):
                 out[attr] = fv
         elif isinstance(v, str):
@@ -18164,6 +18192,8 @@ def _prot_resolve_fault_bus_idx(in_data, net, fault_bus_cell_id):
     if fault_bus_cell_id in (None, ''):
         return None
     target = str(fault_bus_cell_id).strip()
+    if target.lower() == 'all':
+        return 'all'  # one fault at every busbar
     bus_name = None
     user_friendly = None
     for x in in_data:
@@ -18370,7 +18400,43 @@ def _prot_relay_currents(net_sc, fault_type, case, fault_bus):
     return warning
 
 
-def _prot_run_bus_scenario(base_net, fault_bus_idx, fault_type, case, attach_summaries):
+def _prot_annotate_and_assess(net_sc, fault_bus, trip, records, margins, label, fault_type='3ph'):
+    """Voltage level of every trip row and the coordination assessment of the fault.
+
+    A fuse above the last current point of its curve got 0 s from pandapower; it gets the
+    curve's shortest time instead, marked ``beyond_curve`` (current limiting, "< t" in the UI).
+    """
+    by_sw = {r['sw_idx']: r for r in (records or [])}
+    for row in trip:
+        try:
+            row['vn_kv'] = float(net_sc.bus.at[int(net_sc.switch.at[int(row['switch_idx']), 'bus']), 'vn_kv'])
+        except Exception:
+            pass
+        rec = by_sw.get(row.get('switch_idx'))
+        if rec is None or rec.get('kind') != protection_study.FUSE_KIND or rec.get('fuse_curve') is None:
+            continue
+        try:
+            current_a = float(row.get('ikss_ka')) * 1000.0
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(current_a) and current_a > rec['fuse_stop_a']:
+            t_min = protection_study.fuse_min_time(rec)
+            row['tripped'] = True
+            row['beyond_curve'] = True
+            for key in ('t_trip_s', 't_melt_s', 'trip_melt_time_s'):
+                row[key] = t_min
+    if records is None:
+        return None
+    try:
+        return protection_study.assess_scenario(net_sc, int(fault_bus), trip, records, margins, label,
+                                                fault_type=fault_type)
+    except Exception as e:
+        return {'fault': label, 'status': 'unknown', 'issues': [
+            {'severity': 'warning', 'message': f'{label}: the coordination check failed ({e}).'}]}
+
+
+def _prot_run_bus_scenario(base_net, fault_bus_idx, fault_type, case, attach_summaries, records=None,
+                           margins=(0.3, 0.2)):
     """Short-circuit and protection times for a fault placed directly on a bus."""
     summary_by_sw_idx = {int(s['sw_idx']): s for s in attach_summaries if s.get('sw_idx') is not None}
     net_sc = deepcopy(base_net)
@@ -18403,13 +18469,22 @@ def _prot_run_bus_scenario(base_net, fault_bus_idx, fault_type, case, attach_sum
         'short_circuit': sc_info,
         'trip': trip,
     }
+    try:
+        out['vn_kv'] = float(net_sc.bus.at[int(fault_bus_idx), 'vn_kv'])
+    except Exception:
+        pass
+    assessment = _prot_annotate_and_assess(net_sc, fault_bus_idx, trip, records, margins,
+                                           f"Busbar fault at {out['fault_bus']}", fault_type)
+    if assessment is not None:
+        out['assessment'] = assessment
     warnings_text = ' '.join(w for w in (current_warning, prot_warning) if w)
     if warnings_text:
         out['warning'] = warnings_text
     return out
 
 
-def _prot_run_scenario(base_net, sc_line_id, sc_fraction, fault_type, case, attach_summaries):
+def _prot_run_scenario(base_net, sc_line_id, sc_fraction, fault_type, case, attach_summaries, records=None,
+                      margins=(0.3, 0.2)):
     """
     Run a single fault scenario on a copy of the network and return:
     - per-device trip rows (switch_id, tripped, t_trip_s, ikss_ka)
@@ -18459,6 +18534,14 @@ def _prot_run_scenario(base_net, sc_line_id, sc_fraction, fault_type, case, atta
         'short_circuit': _prot_extract_short_circuit_at_bus(net_sc, fault_bus),
         'trip': trip,
     }
+    try:
+        out['vn_kv'] = float(net_sc.bus.at[int(fault_bus), 'vn_kv'])
+    except Exception:
+        pass
+    assessment = _prot_annotate_and_assess(net_sc, fault_bus, trip, records, margins,
+                                           f"Fault on {line_name} at {float(sc_fraction) * 100:g} %", fault_type)
+    if assessment is not None:
+        out['assessment'] = assessment
     warnings_text = ' '.join(w for w in (current_warning, prot_warning) if w)
     if warnings_text:
         out['warning'] = warnings_text
@@ -18500,55 +18583,55 @@ def _prot_scenario_fault_buses(net, scenario):
 
 
 def _prot_check_miscoordination(net, scenarios, t_diff):
-    """Check only primary/backup devices that lie on a source-to-fault path."""
+    """Pairs of devices on a fault's path that trip out of order or without the grading margin.
+
+    The order comes from the path from the source to the fault (see protection_study), so a
+    feeder relay and the incomer on the same busbar are compared too.
+    """
     miscoord = []
-    sources = list(getattr(net, 'ext_grid', pd.DataFrame()).get('bus', []))
-    source_distance = _prot_bus_distances(net, sources)
     for scenario in scenarios:
-        fault_buses = _prot_scenario_fault_buses(net, scenario)
-        fault_distance = _prot_bus_distances(net, fault_buses)
-        trips = [t for t in scenario.get('trip', []) if t.get('tripped') and t.get('t_trip_s') is not None]
-        on_path = []
-        source_to_fault = min((source_distance.get(b, float('inf')) for b in fault_buses), default=float('inf'))
-        for trip in trips:
-            try:
-                sw = net.switch.loc[int(trip['switch_idx'])]
-                bus = int(sw['bus'])
-                ds, df = source_distance.get(bus), fault_distance.get(bus)
-                # A protection point is on a shortest supplied path when its
-                # source/fault distances add up to the path length (allow one
-                # hop because a switch is attached to a line terminal).
-                if ds is not None and df is not None and ds + df <= source_to_fault + 1:
-                    trip['_fault_distance'] = df
-                    on_path.append(trip)
-            except Exception:
+        assessment = scenario.get('assessment') or {}
+        path = {p.get('name'): p for p in assessment.get('path', [])}
+        for pair in assessment.get('pairs', []):
+            if pair.get('ok'):
                 continue
-        # Closer-to-fault relay is primary; only its immediate upstream relay is
-        # a valid backup. Devices on other feeders are deliberately excluded.
-        trips = sorted(on_path, key=lambda r: (r['_fault_distance'], r['t_trip_s']))
-        for i in range(len(trips) - 1):
-            primary = trips[i]
-            backup = trips[i + 1]
-            if primary['_fault_distance'] == backup['_fault_distance']:
-                continue
-            delta_t = float(backup['t_trip_s']) - float(primary['t_trip_s'])
-            if delta_t < t_diff:
-                miscoord.append({
-                    'sc_line_id': scenario.get('sc_line_id'),
-                    'sc_line_name': scenario.get('sc_line_name'),
-                    'sc_fraction': scenario.get('sc_fraction'),
-                    'fault_bus': scenario.get('fault_bus'),
-                    'primary_switch_id': primary.get('switch_id'),
-                    'primary_user_friendly_name': primary.get('user_friendly_name'),
-                    'primary_t_s': primary.get('t_trip_s'),
-                    'backup_switch_id': backup.get('switch_id'),
-                    'backup_user_friendly_name': backup.get('user_friendly_name'),
-                    'backup_t_s': backup.get('t_trip_s'),
-                    'delta_t_s': delta_t,
-                    'required_t_diff_s': float(t_diff),
-                    'topology_path': True,
-                })
+            down, up = path.get(pair['downstream'], {}), path.get(pair['upstream'], {})
+            miscoord.append({
+                'sc_line_id': scenario.get('sc_line_id'),
+                'sc_line_name': scenario.get('sc_line_name'),
+                'sc_fraction': scenario.get('sc_fraction'),
+                'fault_bus': scenario.get('fault_bus'),
+                'primary_switch_id': down.get('switch_id'),
+                'primary_user_friendly_name': pair['downstream'],
+                'primary_t_s': pair['t_downstream_s'],
+                'backup_switch_id': up.get('switch_id'),
+                'backup_user_friendly_name': pair['upstream'],
+                'backup_t_s': pair['t_upstream_s'],
+                'delta_t_s': pair['margin_s'],
+                'required_t_diff_s': float(pair.get('required_margin_s', t_diff)),
+                'rule': pair.get('rule', 'margin'),
+                'topology_path': True,
+            })
     return miscoord
+
+
+# Most fault scenarios one study runs ("All lines" / "All busbars").
+_PROT_MAX_SCENARIOS = 150
+
+
+def _prot_sync_graded_settings(net, records):
+    """Copy the times set by automatic grading onto the pandapower relays and Electrisim devices."""
+    for rec in records:
+        if rec['kind'] != 'OCR':
+            continue
+        spec = rec['spec']
+        summary = rec.get('summary') or {}
+        if isinstance(summary.get('settings'), dict):
+            summary['settings'].update({k: spec.get(k) for k in ('t_g', 't_gg', 'tms', 't_grade', 'I_g_a', 'I_g')
+                                        if spec.get(k) is not None})
+        device = protection_study._oc_object(net, rec['sw_idx'])
+        if device is not None:
+            _prot_apply_ocrelay_overrides(device, spec, 'manual')
 
 
 def protection_coordination(net, prot_params, in_data):
@@ -18575,6 +18658,13 @@ def protection_coordination(net, prot_params, in_data):
         grading_mode = str(prot_params.get('grading_mode', 'auto') or 'auto').lower()
         if grading_mode not in ('auto', 'manual'):
             grading_mode = 'auto'
+        # Margin over a fuse: no breaker opening time below the upstream relay (IEEE 242 practice).
+        t_diff_fuse = _prot_safe_float(prot_params.get('t_diff_fuse'), min(0.2, t_diff))
+        if t_diff_fuse is None or t_diff_fuse < 0:
+            t_diff_fuse = min(0.2, t_diff)
+        inrush_multiple = _prot_safe_float(prot_params.get('inrush_multiple'), 12.0)
+        if not inrush_multiple or inrush_multiple <= 0:
+            inrush_multiple = 12.0
 
         # Validate connectivity early so we surface a clear message before sc.calc_sc.
         not_ready = network_not_ready_message(net, 'Protection coordination', needs='source')
@@ -18633,7 +18723,27 @@ def protection_coordination(net, prot_params, in_data):
                 'summary': {'converged': False},
             }, separators=(',', ':'))
 
-        attach_summaries = _attach_protection_devices(net, specs, grading_mode)
+        # Three-phase maximum faults at the buses of the protection devices: for automatic pickups,
+        # automatic time grading and the margin of each pair of devices over its current range.
+        grading_sw = [i for i in (_prot_resolve_sw_idx_for_id(net, sw_id) for sw_id in specs) if i is not None]
+        fault_currents = protection_study.FaultCurrents(net, protection_study.grading_buses(net, grading_sw))
+        setting_notes = []
+        if not fault_currents.ok:
+            setting_notes.append('The three-phase fault currents for the automatic settings and the pair checks '
+                                 f'could not be calculated ({fault_currents.error}).')
+        setting_notes += protection_study.auto_pickups(net, specs, _prot_resolve_sw_idx_for_id, fault_currents,
+                                                       inrush_multiple, _prot_split_line)
+
+        # pandapower always gets manual time tables: Electrisim grades the relays itself, because
+        # pandapower's automatic grading fails on any network with a transformer.
+        attach_summaries = _attach_protection_devices(net, specs, 'manual')
+        records = protection_study.build_records(net, attach_summaries, specs)
+        tree = protection_study.protection_tree(net, records)
+        margins = (t_diff, t_diff_fuse)
+        if grading_mode == 'auto':
+            setting_notes += protection_study.auto_grade(net, records, tree, fault_currents, margins,
+                                                         _prot_eval_oc_trip, _prot_iec_k_alpha, _IEEE_OC_CURVES)
+            _prot_sync_graded_settings(net, records)
         attached_count = sum(1 for s in attach_summaries if s.get('attached'))
         not_computed_count = sum(1 for s in attach_summaries if s.get('not_computed'))
 
@@ -18664,7 +18774,18 @@ def protection_coordination(net, prot_params, in_data):
                     'devices': [],
                     'summary': {'converged': False},
                 }, separators=(',', ':'))
-            scenarios.append(_prot_run_bus_scenario(net, fault_bus_idx, fault_type, case, attach_summaries))
+            if fault_bus_idx == 'all':
+                bus_ids = [int(b) for b in net.bus.index
+                           if bool(net.bus.at[b, 'in_service']) and int(b) not in isolated_buses]
+                for b in bus_ids[:_PROT_MAX_SCENARIOS]:
+                    scenarios.append(_prot_run_bus_scenario(net, b, fault_type, case, attach_summaries, records,
+                                                            margins))
+                if len(bus_ids) > _PROT_MAX_SCENARIOS:
+                    setting_notes.append(f'Only the first {_PROT_MAX_SCENARIOS} of {len(bus_ids)} busbars were '
+                                         f'faulted; pick one busbar to study the others.')
+            else:
+                scenarios.append(_prot_run_bus_scenario(net, fault_bus_idx, fault_type, case, attach_summaries,
+                                                        records, margins))
         else:
             if sc_line_id_raw is None or str(sc_line_id_raw).strip().lower() in ('', 'all'):
                 line_ids = [int(idx) for idx in net.line.index if net.line.at[idx, 'in_service']]
@@ -18680,8 +18801,12 @@ def protection_coordination(net, prot_params, in_data):
                         'summary': {'converged': False},
                     }, separators=(',', ':'))
                 line_ids = [line_idx]
-            for line_id in line_ids:
-                scenarios.append(_prot_run_scenario(net, line_id, sc_fraction, fault_type, case, attach_summaries))
+            for line_id in line_ids[:_PROT_MAX_SCENARIOS]:
+                scenarios.append(_prot_run_scenario(net, line_id, sc_fraction, fault_type, case, attach_summaries,
+                                                    records, margins))
+            if len(line_ids) > _PROT_MAX_SCENARIOS:
+                setting_notes.append(f'Only the first {_PROT_MAX_SCENARIOS} of {len(line_ids)} lines were '
+                                     f'faulted; pick one line to study the others.')
 
         scenario_warning = None
         if not scenarios:
@@ -18698,8 +18823,36 @@ def protection_coordination(net, prot_params, in_data):
         # Sample characteristics on the unmodified net so curves do not include the sc_bus.
         devices = _prot_extract_devices_for_ui(net, attach_summaries)
         _prot_append_custom_devices(devices, attach_summaries)
+        record_by_sw = {r['sw_idx']: r for r in records}
+        for device in devices:
+            rec = record_by_sw.get(device.get('switch_idx'))
+            if rec is None:
+                continue
+            device['vn_kv'] = rec.get('vn_kv')
+            device['rating_a'] = rec.get('rating_a')
+            device['bus_name'] = _prot_fault_bus_label(net, rec['bus'])
+            device['pickups_auto'] = bool(rec['spec'].get('pickups_auto'))
+            parent = tree.get(rec['sw_idx'], {}).get('parent')
+            device['upstream'] = record_by_sw[parent]['name'] if parent in record_by_sw else None
 
         miscoord = _prot_check_miscoordination(net, scenarios, t_diff)
+        pairs = protection_study.pair_checks(net, records, tree, fault_currents, margins, _prot_eval_oc_trip,
+                                             _prot_iec_k_alpha, _IEEE_OC_CURVES)
+        for pair in pairs:
+            pair['fault_bus'] = _prot_fault_bus_label(net, pair.get('fault_bus_idx'))
+        device_issues = protection_study.device_checks(net, records, inrush_multiple, _prot_eval_oc_trip,
+                                                       protection_study.load_currents(net))
+        assessments = [sc_res['assessment'] for sc_res in scenarios if sc_res.get('assessment')]
+        coordination = {
+            'verdict': protection_study.verdict(assessments, pairs, device_issues),
+            'pairs': pairs,
+            'device_checks': device_issues,
+            'setting_notes': setting_notes,
+            'margin_s': t_diff,
+            'margin_fuse_s': t_diff_fuse,
+            'inrush_multiple': inrush_multiple,
+        }
+        equipment = protection_study.equipment_curves(net, records, inrush_multiple)
 
         n_tripped = sum(1 for sc_res in scenarios for trip in sc_res.get('trip', []) if trip.get('tripped'))
         response = {
@@ -18724,6 +18877,8 @@ def protection_coordination(net, prot_params, in_data):
                 **({'scenario_warning': scenario_warning} if scenario_warning else {}),
             },
             'miscoordination': miscoord,
+            'coordination': coordination,
+            'equipment': equipment,
             'output': {
                 'show_curves': bool(prot_params.get('show_curves', True)),
                 'show_table': bool(prot_params.get('show_table', True)),

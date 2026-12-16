@@ -5,7 +5,8 @@ IDTOC, even when the times were entered by hand. That grading finds no paths on
 a network with a transformer and failed with
 "UnboundLocalError: ... 'sorted_line_path'", so every IDTOC relay fell back to
 the ElectriSim evaluator. Manual IDTOC relays are now built with pandapower from
-the manual time tables, and the automatic-grading failure says why it happened.
+the manual time tables, and automatic grading is done by Electrisim (protection_study),
+which works with transformers.
 
 Run with ``python samples/test_protection_idtoc_manual.py``.
 """
@@ -156,18 +157,17 @@ def main() -> None:
     assert abs(d["F12"]["settings"]["t_g"] - 0.9) < 1e-9 and abs(d["F133"]["settings"]["tms"] - 0.2) < 1e-9, d
     print("manual DTOC + IDMT: pandapower")
 
-    # 4. Automatic grading cannot handle the transformer: ElectriSim evaluates, and the reason says why.
-    data = solve(grading_mode="auto")
-    for name, s in summaries(data).items():
-        assert s["engine"] == "electrisim", (name, s)
-        assert "transformers" in s["reason"] and "Manual time grading" in s["reason"], s["reason"]
-    print("auto grading with a transformer: clear reason ->", summaries(data)["F12"]["reason"][-160:])
-
-    # 5. Automatic grading without a transformer still runs in pandapower.
-    data = solve(grading_mode="auto", transformer=False)
-    for name, s in summaries(data).items():
-        assert s["engine"] == "pandapower", (name, s.get("reason"))
-    print("auto grading without a transformer: pandapower")
+    # 4. Automatic grading works with a transformer too: Electrisim grades the times (pandapower's
+    #    topological grading failed there), the pandapower relays evaluate them, and every pair
+    #    keeps its margin.
+    for transformer in (True, False):
+        data = solve(grading_mode="auto", transformer=transformer)
+        for name, s in summaries(data).items():
+            assert s["engine"] == "pandapower", (name, s.get("reason"))
+        pairs = data["coordination"]["pairs"]
+        assert pairs and all(p["status"] == "ok" for p in pairs), pairs
+        assert any("graded over" in n for n in data["coordination"]["setting_notes"]), data["coordination"]
+    print("automatic grading with and without a transformer: pandapower relays, every pair graded")
     print("ok")
 
 

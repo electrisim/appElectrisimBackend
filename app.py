@@ -1509,6 +1509,8 @@ def simulation():
                     't_gg': in_data[x].get('t_gg', 0.07),
                     'tms': in_data[x].get('tms', 1.0),
                     't_grade': in_data[x].get('t_grade', 0.5),
+                    't_diff_fuse': in_data[x].get('t_diff_fuse'),
+                    'inrush_multiple': in_data[x].get('inrush_multiple', 12),
                     'export_results': in_data[x].get('export_results', False),
                 }
 
