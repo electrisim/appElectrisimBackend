@@ -1982,6 +1982,21 @@ def pandapower_net_to_json(net):
         df = net.trafo
         if df.empty:
             return []
+        def _electrisim_trafo_shift(r):
+            # pandapower's shift_degree already holds the vector-group shift (YNd5 -> 150 deg).
+            # Electrisim adds 30 deg x clock number of the vector group (sent in the sidecar) to
+            # shift_degree, so export only the part beyond the group's own shift.
+            sh = _scalar(r['shift_degree'])
+            vg = _scalar(r.get('vector_group')) if 'vector_group' in df.columns else None
+            m = re.match(r'^[A-Za-z]+(\d+)$', str(vg).strip()) if vg not in (None, '') else None
+            if sh is None or m is None:
+                return sh
+            try:
+                rest = (float(sh) - int(m.group(1)) * 30.0) % 360.0
+            except (TypeError, ValueError):
+                return sh
+            return rest - 360.0 if rest > 180.0 else rest
+
         rows = []
         for idx in df.index:
             r = df.loc[idx]
@@ -2003,7 +2018,7 @@ def pandapower_net_to_json(net):
                 _scalar(r['vkr_percent']),
                 _scalar(r['pfe_kw']),
                 _scalar(r['i0_percent']),
-                _scalar(r['shift_degree']),
+                _electrisim_trafo_shift(r),
                 _scalar(r['tap_side']),
                 _scalar(r['tap_neutral']),
                 _scalar(r['tap_min']),
