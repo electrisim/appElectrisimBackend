@@ -1847,6 +1847,19 @@ def pandapower_net_to_json(net):
             ])
         return rows
 
+    def _power_station_trafo_name(val):
+        val = _scalar(val)
+        if val is None:
+            return None
+        try:
+            idx = int(float(val))
+        except (TypeError, ValueError):
+            return None
+        if not hasattr(net, 'trafo') or idx not in net.trafo.index:
+            return None
+        nm = net.trafo.at[idx, 'name'] if 'name' in net.trafo.columns else None
+        return f'Trafo_{idx}' if _is_blank_name(nm) else str(nm)
+
     def build_electrisim_import_sidecar():
         """Extra SC / breaker fields keyed by element name for frontend import."""
         sidecar = {'switch': {}, 'gen': {}, 'sgen': {}, 'storage': {}, 'trafo': {}}
@@ -1886,7 +1899,9 @@ def pandapower_net_to_json(net):
                     'rdss_pu': rdss_pu,
                     'cos_phi': _scalar(r.get('cos_phi')),
                     'pg_percent': _scalar(r.get('pg_percent')),
-                    'power_station_trafo': _scalar(r.get('power_station_trafo')),
+                    # Sent as the unit transformer's name: the diagram's transformer order is not
+                    # pandapower's, so an index would point at the wrong transformer.
+                    'power_station_trafo': _power_station_trafo_name(r.get('power_station_trafo')),
                     'min_p_mw': _scalar(r.get('min_p_mw')),
                     'max_p_mw': _scalar(r.get('max_p_mw')),
                 }
@@ -1925,6 +1940,8 @@ def pandapower_net_to_json(net):
                     'vkr0_percent': _scalar(r.get('vkr0_percent')),
                     'rn_ohm': _scalar(r.get('rn_ohm')),
                     'xn_ohm': _scalar(r.get('xn_ohm')),
+                    'oltc': (bool(_scalar(r.get('oltc'))) if _scalar(r.get('oltc')) is not None else None),
+                    'pt_percent': _scalar(r.get('pt_percent')),
                 }
         return sidecar
 
@@ -1999,6 +2016,40 @@ def pandapower_net_to_json(net):
                 _scalar(r['df']),
                 bool(_scalar(r['in_service'])) if r.get('in_service') is not None else True,
             ])
+        return rows
+
+    # Column order the frontend reads a trafo3w row in (supportingFunctions.js destructures
+    # the row by position). pandapower 3.x added and reordered trafo3w columns
+    # (vk0_*, tap_changer_type, ...), so the raw DataFrame export shifted every field after
+    # vn_lv_kv: sizes and impedances arrived empty and the taps landed in the wrong fields.
+    trafo3w_cols = [
+        'name', 'std_type', 'hv_bus', 'mv_bus', 'lv_bus', 'sn_hv_mva', 'sn_mv_mva', 'sn_lv_mva',
+        'vn_hv_kv', 'vn_mv_kv', 'vn_lv_kv', 'vk_hv_percent', 'vk_mv_percent', 'vk_lv_percent',
+        'vkr_hv_percent', 'vkr_mv_percent', 'vkr_lv_percent', 'pfe_kw', 'i0_percent',
+        'shift_mv_degree', 'tap_side', 'tap_neutral', 'tap_min', 'tap_max', 'tap_step_percent',
+        'tap_step_degree', 'tap_pos', 'tap_at_star_point', 'in_service',
+    ]
+
+    def normalize_trafo3w_rows():
+        df = net.trafo3w if hasattr(net, 'trafo3w') else None
+        if df is None or df.empty:
+            return []
+        rows = []
+        for idx in df.index:
+            r = df.loc[idx]
+            row = []
+            for c in trafo3w_cols:
+                v = _scalar(r[c]) if c in df.columns else None
+                if c == 'name' and _is_blank_name(v):
+                    v = f'Trafo3w_{idx}'
+                elif c in ('hv_bus', 'mv_bus', 'lv_bus'):
+                    v = _pos_bus(v)
+                elif c == 'in_service':
+                    v = True if v is None else bool(v)
+                elif c == 'tap_at_star_point':
+                    v = False if v is None else bool(v)
+                row.append(v)
+            rows.append(row)
         return rows
 
     line_cols = [
@@ -2160,7 +2211,7 @@ def pandapower_net_to_json(net):
             },
             "trafo3w": {
                 "_object": json.dumps({
-                    "data": export_element_rows(net.trafo3w) if hasattr(net, 'trafo3w') and not net.trafo3w.empty else []
+                    "data": normalize_trafo3w_rows()
                 })
             },
             "shunt": {
