@@ -215,6 +215,15 @@ def test_route():
     check(abs(r.get('current_A', 0) - 803.1595966445) < 1e-6 and 'study' in r, 'route: builder')
     r = post({'mode': 'rate', 'study': json.dumps(tb.get_case_study('10'))})
     check(abs(r.get('current_A', 0) - 165.7415608133) < 1e-6, 'route: study sent as JSON text')
+    # construction editor: the model of a TB 880 example or of the datasheet form, unrated, rates as before
+    r = post({'mode': 'model', 'case_id': '8'})
+    check(r.get('study') == tb.get_case_study('8') and 'current_A' not in r, 'route: model of TB 880 case 8, not rated')
+    r = post({'mode': 'model', 'cable_inputs': CASE0_DIMENSIONS})
+    check(abs(ca.rate_cable(r['study'])['current_A'] - 803.1595966445) < 1e-6, 'route: model of the datasheet form rates 803.16 A')
+    edited = r['study']
+    edited['cable']['layers'][-1]['d_out'] += 2.0
+    check(ca.rate_cable(edited)['current_A'] < 803.1595966445, 'route: a thicker oversheath in the edited model rates lower')
+    check('error' in post({'mode': 'model', 'case_id': 'nope'}), 'route: model of an unknown case gives an error')
     r = post({'mode': 'tb880_verification'})
     check(r.get('n_pass') == 27, 'route: tb880_verification')
     r = post({'mode': 'rate', 'study': {'cable': {'conductor': {}}}})

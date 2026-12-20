@@ -1522,6 +1522,7 @@ def cable_ampacity_study(params):
     params['mode'] == 'tb880_verification': rate every CIGRE TB 880 worked example and compare.
     params['mode'] == 'tb880_case': params['case_id'] -> the study of one TB 880 example and its rating.
     params['mode'] == 'builder': params['cable_inputs'] -> single-core cable circuit from catalogue dimensions.
+    params['mode'] == 'model': the study of params['case_id'] (TB 880) or of params['cable_inputs'], not rated.
     """
     try:
         if isinstance(params, str):
@@ -1539,6 +1540,17 @@ def cable_ampacity_study(params):
                 raise AmpacityError(f"Unknown TB 880 case '{cid}'")
             study = tb.get_case_study(cid)
             out = {'study': study, 'result': rate_cable(study), 'verification': tb.run_case(cid)}
+        elif mode == 'model':
+            # the layered model of a TB 880 example or of the datasheet form, not rated (construction editor)
+            if params.get('case_id') is not None:
+                import cable_ampacity_tb880_cases as tb
+                cid = str(params.get('case_id'))
+                if cid not in tb.case_ids():
+                    raise AmpacityError(f"Unknown TB 880 case '{cid}'")
+                out = {'study': tb.get_case_study(cid), 'notes': []}
+            else:
+                study, notes = build_single_core_study(params.get('cable_inputs') or {})
+                out = {'study': study, 'notes': notes}
         elif mode == 'builder':
             study, notes = build_single_core_study(params.get('cable_inputs') or {})
             out = rate_cable(study)
