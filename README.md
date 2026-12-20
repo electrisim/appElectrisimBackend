@@ -42,6 +42,7 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | **Planning & Sizing** | BESS Preliminary Design (load-flow cases, rating checks, P/Q envelope, tap sweep) | pandapower | `bess_preliminary_electrisim.py` |
 | | BESS Sizing for busbar requirements | pandapower | `pandapower_electrisim.py` |
 | | BESS Dispatch Reversal (IEEE 1547 inverter) | OpenDSS + EPRI OpenDER | `opender_electrisim.py` |
+| | Cable Current Rating (ampacity of HV, MV and HVDC cables; buried, in ducts, in air or in troughs; verified against every CIGRE TB 880 worked example) | IEC 60287-1-1 / 60287-2-1, CIGRE TB 880 | `cable_ampacity_iec60287.py`, `cable_ampacity_tb880_cases.py` |
 | | Grid-Forming STATCOM Sizing (converter rating and supercapacitor bank) | pandapower | `grid_forming_statcom_electrisim.py` |
 | | Data Center Site Screening (MW sweep, headroom, N-1, N-1-1) | pandapower | `data_center_site_screening_electrisim.py` |
 | | Economic Analysis | pandapower | `pandapower_electrisim.py` |
@@ -151,6 +152,17 @@ Full payloads are in [samples/fixtures](samples/fixtures).
 - The request body may be gzip-compressed (`Content-Encoding: gzip`), and responses over 1 KB are gzip-compressed when the client accepts it.
 - Long studies (BESS preliminary design, reactive power capability, grid code P-Q / V-Q, data center site screening, harmonic assessment) can stream progress as NDJSON when the frontend asks for it (`"rpc_stream": true`): `progress` and `heartbeat` lines, then one `result`, `error` or `cancelled` line. Closing the stream stops the study.
 - Errors come back as JSON with an `error` field. Results are keyed by element so the frontend can place them on the diagram.
+
+### Cable current rating (IEC 60287)
+
+The study does not use the diagram. The body is `{"cable_ampacity_params": {"typ": "CableAmpacityIEC60287", "mode": ...}}`:
+
+- `builder` (the dialog): `cable_inputs` describes a circuit of single-core cables by their datasheet dimensions (conductor, screens, insulation, Al or lead sheath or copper wire screen with an optional Al foil, oversheath) and the installation (direct in the ground, in ducts or in air; trefoil, flat or one cable; bonding). The resistance defaults to the IEC 60228 class 2 maximum. The answer includes the layered model it built (`study`).
+- `rate`: `study` is the layered model of any construction (one or three cores, wire or tape armour, pipe-type, HVDC). It is an ordered list of thermal layers and metallic layers, plus the installation and options. The schema is described in `cable_ampacity_iec60287.py`, and the cables of `cable_ampacity_tb880_cases.py` are examples of it.
+- `tb880_case` (`case_id`, e.g. `"5a"`): the model of one CIGRE TB 880 worked example, its rating and the comparison with the brochure.
+- `tb880_verification`: rates every TB 880 worked example (cases 0 to 10, 27 variants) and compares the rating and the intermediate values (R, Wd, T1 to T4, λ1, λ2) printed in the brochure.
+
+The rating is the current at which the hottest conductor reaches its maximum temperature. For HVDC it is also limited by the temperature drop across the insulation, and the lower current is taken. `python cable_ampacity_tb880_cases.py` prints the comparison table.
 
 ### Harmonic assessment inputs
 

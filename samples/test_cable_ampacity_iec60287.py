@@ -1,0 +1,135 @@
+"""Cable current rating (IEC 60287-1-1 / 60287-2-1) verified against every CIGRE TB 880 worked example.
+
+Checks:
+  1. every TB 880 case (0-1 ... 10, 27 variants) gives the brochure rating within 1e-5 (relative) and the
+     printed intermediate values (R, Wd, T1..T4, lambda1, lambda2) within 1e-4,
+  2. physical sanity: higher soil resistivity / ambient -> lower rating, single-point bonding > both ends,
+  3. the single-core cable builder of the dialog rebuilds TB 880 case 0 from its dimensions,
+  4. the Flask route (typ 'CableAmpacityIEC60287') answers for 'rate', 'tb880_case' and 'tb880_verification',
+  5. invalid input gives a readable error instead of an exception.
+
+Run with ``python samples/test_cable_ampacity_iec60287.py``.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sys
+import warnings
+
+warnings.filterwarnings("ignore")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+import cable_ampacity_iec60287 as ca  # noqa: E402
+import cable_ampacity_tb880_cases as tb  # noqa: E402
+
+FAILS = []
+
+
+def check(cond, msg):
+    print(('PASS  ' if cond else 'FAIL  ') + msg)
+    if not cond:
+        FAILS.append(msg)
+
+
+def test_tb880():
+    out = tb.run_verification(tolerance=1e-5)
+    for r in out['cases']:
+        worst = max([abs(c['rel_deviation']) for c in r['checks']] or [0.0])
+        check(r['pass'], f"TB 880 {r['id']:5} brochure {r['current_brochure_A']:.4f} A  Electrisim "
+                         f"{r['current_electrisim_A']:.4f} A  (dev {r['deviation_A']:+.2e} A, "
+                         f"worst intermediate {worst:.1e})")
+    check(out['n_pass'] == out['n_cases'] == 27, f"all TB 880 cases pass ({out['n_pass']}/{out['n_cases']})")
+
+
+def test_sanity():
+    base = tb.get_case_study('0-1d')
+    I0 = ca.rate_cable(base)['current_A']
+    hot = copy.deepcopy(base)
+    hot['installation']['rho_soil'] = 1.5
+    check(ca.rate_cable(hot)['current_A'] < I0, 'higher soil thermal resistivity lowers the rating')
+    warm = copy.deepcopy(base)
+    warm['installation']['theta_ambient'] = 30
+    check(ca.rate_cable(warm)['current_A'] < I0, 'higher ambient temperature lowers the rating')
+    sp = copy.deepcopy(base)
+    sp['installation']['bonding'] = 'single_point'
+    check(ca.rate_cable(sp)['current_A'] > I0, 'single-point bonding rates higher than both-ends bonding')
+    r = ca.rate_cable(base)
+    check(abs(max(c['theta_conductor'] for c in r['cables']) - 90.0) < 1e-6, 'hottest conductor at 90 degC')
+    check(ca.round_rating(803.16) == 800 and ca.round_rating(437.2) == 435 and ca.round_rating(165.7) == 165,
+          'GP2 rounding (10 A / 5 A / 1 A steps)')
+    spaced = copy.deepcopy(tb.get_case_study('0-1d'))
+    spaced['installation'] = {'type': 'buried', 'formation': 'trefoil', 'spacing_mm': 150, 'depth_mm': 1000,
+                              'rho_soil': 1.0, 'theta_ambient': 20}
+    rs = ca.rate_cable(spaced)
+    check(rs['current_A'] > 0 and len(rs['cables']) == 3, 'spaced trefoil by superposition gives a rating')
+
+
+CASE0_DIMENSIONS = dict(voltage_kv=132, area_mm2=630, d_conductor_mm=30.3, t_conductor_screen_mm=1.5,
+                        t_insulation_mm=15.5, t_insulation_screen_mm=1.3, t_bedding_mm=0,
+                        screen_type='aluminium_sheath', t_sheath_mm=0.8, t_oversheath_mm=3.5,
+                        installation_type='buried', formation='trefoil', touching=True, depth_mm=1000, rho_soil=1.0,
+                        theta_ambient=20, bonding='both_ends')
+
+
+def test_builder():
+    def build(**kw):
+        return json.loads(ca.cable_ampacity_study({'mode': 'builder', 'cable_inputs': dict(CASE0_DIMENSIONS, **kw)}))
+
+    r = build()
+    check(abs(r['current_A'] - 803.1595966445) < 1e-6, f"builder: TB 880 case 0-1d from dimensions ({r['current_A']:.4f} A)")
+    r = build(installation_type='ducts', duct_material='pe', duct_inner_mm=119.4, duct_outer_mm=140)
+    check(abs(r['current_A'] - 679.8409804502) < 1e-6, f"builder: TB 880 case 0-2b from dimensions ({r['current_A']:.4f} A)")
+    r = build(bonding='single_point')
+    check(abs(r['current_A'] - 886.1752854720) < 1e-6, f"builder: TB 880 case 0-1c from dimensions ({r['current_A']:.4f} A)")
+    r = build(installation_type='air', solar=True, theta_ambient=25)
+    check(abs(r['current_A'] - 974.2802128208) < 1e-6, f"builder: TB 880 case 0-4d from dimensions ({r['current_A']:.4f} A)")
+    r = build(screen_type='copper_wires_al_foil', n_wires=57, d_wire_mm=1.77, wire_lay_length_mm=500)
+    check(r.get('current_A', 0) > 0 and r['wire_screen_cover'] is None, 'builder: wire screen with foil (no cover factor)')
+    r = build(screen_type='copper_wires', n_wires=40, d_wire_mm=1.0, wire_lay_length_mm=500)
+    check(r.get('current_A', 0) > 0 and r['wire_screen_cover'] < 0.5 and any('1.07' in a for a in r['auto_factors']),
+          'builder: open wire screen gets T1 x 1.07')
+    r = build(area_mm2=1000, d_conductor_mm='', conductor_construction='milliken')
+    check(r.get('current_A', 0) > 803 and any('estimated' in n for n in r['notes']),
+          'builder: estimated conductor diameter is reported')
+    r = build(installation_type='ducts', duct_inner_mm=50, duct_outer_mm=60)
+    check('error' in r, f"builder: duct smaller than the cable gives an error ({r.get('error')})")
+    r = build(formation='flat', touching=False, spacing_mm='')
+    check('error' in r, f"builder: flat spaced without spacing gives an error ({r.get('error')})")
+
+
+def test_route():
+    import app  # noqa: WPS433
+    client = app.app.test_client()
+
+    def post(params):
+        resp = client.post('/', data=json.dumps({'cable_ampacity_params': dict(params, typ='CableAmpacityIEC60287')}),
+                           content_type='application/json')
+        return json.loads(resp.data)
+
+    r = post({'mode': 'rate', 'study': tb.get_case_study('8')})
+    check('current_A' in r and abs(r['current_A'] - 1134.8196615454) < 1e-6, 'route: rate case 8')
+    r = post({'mode': 'tb880_case', 'case_id': '7'})
+    check(r.get('verification', {}).get('current_electrisim_A', 0) > 2000, 'route: tb880_case 7')
+    r = post({'mode': 'builder', 'cable_inputs': CASE0_DIMENSIONS})
+    check(abs(r.get('current_A', 0) - 803.1595966445) < 1e-6 and 'study' in r, 'route: builder')
+    r = post({'mode': 'rate', 'study': json.dumps(tb.get_case_study('10'))})
+    check(abs(r.get('current_A', 0) - 165.7415608133) < 1e-6, 'route: study sent as JSON text')
+    r = post({'mode': 'tb880_verification'})
+    check(r.get('n_pass') == 27, 'route: tb880_verification')
+    r = post({'mode': 'rate', 'study': {'cable': {'conductor': {}}}})
+    check('error' in r, f"route: invalid input gives an error ({r.get('error')})")
+
+
+if __name__ == '__main__':
+    test_tb880()
+    test_sanity()
+    test_builder()
+    test_route()
+    print()
+    if FAILS:
+        print(f'{len(FAILS)} check(s) failed')
+        sys.exit(1)
+    print('All cable ampacity checks passed')
