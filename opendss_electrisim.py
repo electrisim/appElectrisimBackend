@@ -246,6 +246,12 @@ def _opendss_warn(message):
 
 # Per-shunt metadata (step table, discrete voltage control) filled while creating reactors.
 _opendss_shunt_meta = {}
+# Split-phase (120/240 V) secondary of center-tapped Transformer 1ph units: bus names
+# (lowercase) whose nodes 1 and 2 are the two 120 V legs, and the Line 1ph elements
+# that become two-wire (legs 1 and 2) between such buses.
+_opendss_split_phase_buses = set()
+_opendss_split_phase_lines = set()
+_opendss_center_tap_trafos = set()
 
 
 def _opendss_is_true(val):
@@ -642,6 +648,13 @@ def _opendss_single_phase_bus_voltage(dss_mod, user_vn_kv):
     is 3.150 kV). OpenDSS puVmagAngle is not used: after calcv its base is
     vn_kv/sqrt(3), which is not this voltage.
     """
+    try:
+        if _opendss_is_split_phase_bus(dss_mod.Bus.Name()):
+            sp = _opendss_split_phase_bus_voltages(dss_mod, user_vn_kv)
+            if sp:
+                return sp['vm_pu'], sp['vm_kv'], sp['va_degree']
+    except Exception:
+        pass
     try:
         voltages = dss_mod.Bus.Voltages()
     except Exception:
@@ -1426,6 +1439,143 @@ def _resolve_1ph_kv(bus_voltage_ll, conn='wye', explicit_kv=None):
     return v if v > 0 else 0.0
 
 
+def _opendss_truthy(value):
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ('true', '1', 'yes', 'on')
+
+
+def _opendss_center_tap_impedances(vk_percent, vkr_percent, vk_half_percent=None, vkr_half_percent=None):
+    """Split the short-circuit impedance of a center-tapped transformer between its windings.
+
+    vk/vkr are measured across the full secondary (X1-X3, 240 V). The half-winding values
+    (X1-X2 or X2-X3, 120 V) are on the same kVA base; left blank they take the ANSI ratio
+    R_half = 1.5 R_full, X_half = 1.2 X_full (OpenDSS and Kersting center-tap example).
+    With a star model of the primary (zH) and each 120 V half (zL):
+        full winding:  Z_full = zH + zL/2      half winding:  Z_half = zH + zL
+    so zL = 2 (Z_half - Z_full) and zH = 2 Z_full - Z_half.
+    Returns (%R_H, %R_L, %X_H, %X_L, warnings).
+    """
+    warnings = []
+    r_full = max(float(vkr_percent), 0.0)
+    x_full = math.sqrt(vk_percent ** 2 - vkr_percent ** 2) if vk_percent > vkr_percent else float(vk_percent)
+    try:
+        vkh = float(vk_half_percent) if vk_half_percent not in (None, '') else 0.0
+    except (TypeError, ValueError):
+        vkh = 0.0
+    try:
+        vkrh = float(vkr_half_percent) if vkr_half_percent not in (None, '') else 0.0
+    except (TypeError, ValueError):
+        vkrh = 0.0
+    if vkh > 0:
+        r_half = vkrh if vkrh > 0 else 1.5 * r_full
+        x_half = math.sqrt(vkh ** 2 - r_half ** 2) if vkh > r_half else vkh
+    else:
+        r_half, x_half = 1.5 * r_full, 1.2 * x_full
+    # Physical range: the half winding is at least as impedant as the full one and at most twice.
+    r_half_c = min(max(r_half, r_full), 2.0 * r_full)
+    x_half_c = min(max(x_half, 1.001 * x_full), 2.0 * x_full)
+    if abs(r_half_c - r_half) > 1e-9 or abs(x_half_c - x_half) > 1e-6 * max(x_full, 1.0):
+        warnings.append(
+            'half-winding impedance outside [1, 2] x full-winding impedance; clamped to that range')
+    r_l = 2.0 * (r_half_c - r_full)
+    r_h = 2.0 * r_full - r_half_c
+    x_l = 2.0 * (x_half_c - x_full)
+    x_h = 2.0 * x_full - x_half_c
+    return r_h, r_l, x_h, x_l, warnings
+
+
+def _opendss_scan_split_phase(in_data, BusbarsDictVoltage, BusbarsDictConnectionToName):
+    """Find center-tapped Transformer 1ph secondaries and the Line 1ph network they feed."""
+    global _opendss_split_phase_buses, _opendss_split_phase_lines, _opendss_center_tap_trafos
+    _opendss_split_phase_buses = set()
+    _opendss_split_phase_lines = set()
+    _opendss_center_tap_trafos = set()
+
+    def bus_name(ref):
+        return BusbarsDictConnectionToName.get(ref) or _sanitize_opendss_name(ref)
+
+    lines = []
+    for el in (in_data or {}).values():
+        if not isinstance(el, dict):
+            continue
+        typ = el.get('typ', '') or ''
+        if typ.startswith('Transformer 1ph') and _opendss_truthy(el.get('center_tap', False)):
+            a = el.get('busFrom') or el.get('hv_bus')
+            b = el.get('busTo') or el.get('lv_bus')
+            if not a or not b:
+                continue
+            na, nb = bus_name(a), bus_name(b)
+            va = float(BusbarsDictVoltage.get(na) or 0)
+            vb = float(BusbarsDictVoltage.get(nb) or 0)
+            lv = nb if va >= vb else na
+            _opendss_split_phase_buses.add(lv.lower())
+            _opendss_center_tap_trafos.add(_sanitize_opendss_name(el.get('name', '')))
+        elif typ.startswith('Line 1ph'):
+            a, b = el.get('busFrom'), el.get('busTo')
+            if a and b:
+                lines.append((_sanitize_opendss_name(el.get('name', '')), bus_name(a), bus_name(b)))
+    changed = True
+    while changed:
+        changed = False
+        for name, a, b in lines:
+            if name in _opendss_split_phase_lines:
+                continue
+            if a.lower() in _opendss_split_phase_buses or b.lower() in _opendss_split_phase_buses:
+                _opendss_split_phase_lines.add(name)
+                _opendss_split_phase_buses.update((a.lower(), b.lower()))
+                changed = True
+
+
+def _opendss_is_split_phase_bus(bus_name):
+    return bool(bus_name) and str(bus_name).split('.')[0].lower() in _opendss_split_phase_buses
+
+
+def _opendss_split_phase_terminal(bus_name, bus_voltage, phase, conn, explicit_kv=None):
+    """Terminal and rated kV of a 1ph load or generator on a 120/240 V split-phase bus.
+
+    The bus vn_kv is the full 240 V (leg to leg). Wye on phase 1 or 2 connects one leg to
+    the neutral at vn/2; delta connects leg 1 to leg 2 at vn.
+    """
+    if conn == 'delta':
+        kv = _resolve_1ph_kv(bus_voltage, 'delta', explicit_kv)
+        return f"{bus_name}.1.2", kv, 'delta'
+    leg = 2 if int(phase) == 2 else 1
+    kv = _resolve_1ph_kv(float(bus_voltage or 0) / 2.0, 'wye', explicit_kv)
+    return f"{bus_name}.{leg}", kv, 'wye'
+
+
+def _opendss_split_phase_bus_voltages(dss_mod, user_vn_kv):
+    """Leg voltages of a split-phase bus: V1N, V2N and V12 (kV, degrees), or None."""
+    try:
+        nodes = list(dss_mod.Bus.Nodes())
+        volts = dss_mod.Bus.Voltages()
+    except Exception:
+        return None
+    if 1 not in nodes or 2 not in nodes:
+        return None
+    ph = {}
+    for k, n in enumerate(nodes):
+        if 2 * k + 1 < len(volts):
+            ph[n] = complex(volts[2 * k], volts[2 * k + 1]) / 1000.0
+    v1, v2 = ph[1], ph[2]
+    v12 = v1 - v2
+
+    def mag_ang(v):
+        return round(abs(v), 6), round(math.degrees(math.atan2(v.imag, v.real)), 4)
+    (m1, a1), (m2, a2), (m12, a12) = mag_ang(v1), mag_ang(v2), mag_ang(v12)
+    try:
+        vn = float(user_vn_kv)
+    except (TypeError, ValueError):
+        vn = 0.0
+    return {
+        'vm_pu': (m12 / vn) if vn > 0 else 1.0, 'vm_kv': m12, 'va_degree': a12,
+        'split_phase': True,
+        'v_ph_kv': [m1, m2], 'va_ph_degree': [a1, a2],
+        'v_ll_kv': [m12], 'va_ll_degree': [a12],
+    }
+
+
 def _element_phase_conn(element_data):
     try:
         phase = int(element_data.get('phase', 1) or 1)
@@ -1867,6 +2017,8 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
             break
 
     # Second pass: create Lines and Impedances (establish bus connectivity at same voltage level)
+    _opendss_scan_split_phase(in_data, BusbarsDictVoltage, BusbarsDictConnectionToName)
+
     for x in in_data:
         try:
             element_data = in_data[x]
@@ -2039,14 +2191,19 @@ def create_load_1ph_element(dss, element_data, element_name, element_id, Busbars
     if bus_voltage is None:
         return
     phase, conn = _element_phase_conn(element_data)
-    # Delta 1ph loads need two energized nodes; radial Line 1ph (wye) only energizes one.
-    if conn == 'delta':
-        _opendss_warn(
-            f"Load '{element_name}' conn=delta on single-phase radial feeder; using wye (L-N) on phase {phase}"
-        )
-        conn = 'wye'
-    bus_terminal = _format_opendss_bus_terminal(bus_name, phase, conn)
-    kv = _resolve_load_1ph_kv(bus_voltage, conn, element_data.get('kv'))
+    if _opendss_is_split_phase_bus(bus_name):
+        # 120/240 V service: wye = one leg to neutral (120 V), delta = leg to leg (240 V).
+        bus_terminal, kv, conn = _opendss_split_phase_terminal(
+            bus_name, bus_voltage, phase, conn, element_data.get('kv'))
+    else:
+        # Delta 1ph loads need two energized nodes; radial Line 1ph (wye) only energizes one.
+        if conn == 'delta':
+            _opendss_warn(
+                f"Load '{element_name}' conn=delta on single-phase radial feeder; using wye (L-N) on phase {phase}"
+            )
+            conn = 'wye'
+        bus_terminal = _format_opendss_bus_terminal(bus_name, phase, conn)
+        kv = _resolve_load_1ph_kv(bus_voltage, conn, element_data.get('kv'))
     if element_data.get('p_kw') not in (None, ''):
         p_kw = float(element_data.get('p_kw') or 0)
     else:
@@ -2087,13 +2244,17 @@ def create_generator_1ph_element(dss, element_data, element_name, element_id, Bu
     if bus_voltage is None:
         return
     phase, conn = _element_phase_conn(element_data)
-    if conn == 'delta':
-        _opendss_warn(
-            f"Generator '{element_name}' conn=delta on single-phase radial feeder; using wye (L-N) on phase {phase}"
-        )
-        conn = 'wye'
-    bus_terminal = _format_opendss_bus_terminal(bus_name, phase, conn)
-    kv = _resolve_load_1ph_kv(bus_voltage, conn, element_data.get('kv'))
+    if _opendss_is_split_phase_bus(bus_name):
+        bus_terminal, kv, conn = _opendss_split_phase_terminal(
+            bus_name, bus_voltage, phase, conn, element_data.get('kv'))
+    else:
+        if conn == 'delta':
+            _opendss_warn(
+                f"Generator '{element_name}' conn=delta on single-phase radial feeder; using wye (L-N) on phase {phase}"
+            )
+            conn = 'wye'
+        bus_terminal = _format_opendss_bus_terminal(bus_name, phase, conn)
+        kv = _resolve_load_1ph_kv(bus_voltage, conn, element_data.get('kv'))
     if element_data.get('p_kw') not in (None, ''):
         p_kw = float(element_data.get('p_kw') or 0)
     else:
@@ -2147,9 +2308,26 @@ def create_line_1ph_element(dss, element_data, element_name, element_id, Busbars
     length_km = float(element_data.get('length_km', 1) or 1)
     c_nf_per_km = element_data.get('c_nf_per_km')
     try:
-        line_cmd = f'New Line.{element_name} phases=1 Bus1={t1} Bus2={t2} R1={r_ohm_per_km} X1={x_ohm_per_km} Length={length_km} units=km'
-        if c_nf_per_km not in (None, '', '0', 0):
-            line_cmd += f' C1={float(c_nf_per_km)}'
+        if element_name in _opendss_split_phase_lines:
+            # Triplex service drop / secondary: legs 1 and 2, self (r, x) and mutual (rm, xm)
+            # impedance per conductor; the neutral is Kron-reduced (ideal return).
+            rm = _opendss_float(element_data.get('rm_ohm_per_km'), 0.0)
+            xm = _opendss_float(element_data.get('xm_ohm_per_km'), 0.0)
+            line_cmd = (
+                f'New Line.{element_name} phases=2 Bus1={bus_from_name}.1.2 Bus2={bus_to_name}.1.2 '
+                f'rmatrix=[{r_ohm_per_km} | {rm} {r_ohm_per_km}] '
+                f'xmatrix=[{x_ohm_per_km} | {xm} {x_ohm_per_km}] '
+                f'Length={length_km} units=km'
+            )
+            if c_nf_per_km not in (None, '', '0', 0):
+                c = float(c_nf_per_km)
+                line_cmd += f' cmatrix=[{c} | 0 {c}]'
+            else:
+                line_cmd += ' cmatrix=[0 | 0 0]'
+        else:
+            line_cmd = f'New Line.{element_name} phases=1 Bus1={t1} Bus2={t2} R1={r_ohm_per_km} X1={x_ohm_per_km} Length={length_km} units=km'
+            if c_nf_per_km not in (None, '', '0', 0):
+                line_cmd += f' C1={float(c_nf_per_km)}'
         execute_dss_command(line_cmd)
         in_service = element_data.get('in_service', True)
         is_in_service = in_service if isinstance(in_service, bool) else str(in_service).lower() not in ['false', 'no', '0']
@@ -2235,6 +2413,33 @@ def create_transformer_1ph_element(dss, element_data, element_name, element_id, 
     xhl = math.sqrt(vk_percent ** 2 - vkr_percent ** 2) if vk_percent > vkr_percent else vk_percent
     rs_hv = vkr_percent / 2.0
     rs_lv = vkr_percent / 2.0
+    if _opendss_truthy(element_data.get('center_tap', False)):
+        # Center-tapped secondary (120/240 V split phase): OpenDSS 3-winding model, one
+        # 120 V half winding per leg, X2 terminal (center tap) grounded as neutral.
+        r_h, r_l, x_h, x_l, ct_warn = _opendss_center_tap_impedances(
+            vk_percent, vkr_percent, element_data.get('vk_half_percent'),
+            element_data.get('vkr_half_percent'))
+        for w in ct_warn:
+            _opendss_warn(f"Transformer 1ph '{element_data.get('userFriendlyName') or element_name}': {w}")
+        tap = 1 + tap_pos * 0.00625
+        try:
+            execute_dss_command(
+                f"New Transformer.{element_name} phases=1 Windings=3 "
+                f"Buses=[{hv_term} {lv_name}.1.0 {lv_name}.0.2] Conns=[{pri_conn} wye wye] "
+                f"kVs=[{kv_hv} {kv_lv / 2.0} {kv_lv / 2.0}] kVAs=[{sn_kva} {sn_kva} {sn_kva}] "
+                f"%Rs=[{r_h} {r_l} {r_l}] XHL={x_h + x_l} XHT={x_h + x_l} XLT={2.0 * x_l} "
+                f"Taps=[{tap} 1 1]"
+            )
+            in_service = element_data.get('in_service', True)
+            is_in_service = in_service if isinstance(in_service, bool) else str(in_service).lower() not in ['false', 'no', '0']
+            if not is_in_service:
+                execute_dss_command(f'Transformer.{element_name}.enabled=no')
+            TransformersDict[element_name] = element_name
+            TransformersDictId[element_name] = element_id
+            created_elements.add(element_name)
+        except Exception:
+            pass
+        return
     try:
         cmd = (
             f"New Transformer.{element_name} phases=1 Windings=2 "
@@ -5641,6 +5846,11 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                     if not solved:
                         raise ValueError(f"No solved voltage for single-phase bus {actual_bus_name}")
                     vm_pu, V1_mag_ll_kv, va_degree = solved
+                    if _opendss_is_split_phase_bus(actual_bus_name):
+                        sp = _opendss_split_phase_bus_voltages(dss, user_vn)
+                        if sp:
+                            phase_voltages = {k: v for k, v in sp.items()
+                                              if k not in ('vm_pu', 'vm_kv', 'va_degree')}
                 else:
                     # Positive sequence voltage. Matches the notebook approach.
                     Va = complex(voltages[0]/1000, voltages[1]/1000)
@@ -5773,6 +5983,12 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                     n_phases = dss.CktElement.NumPhases()
                     i_from_ka = _opendss_terminal_i_ka(currents, 0, n_conductors, n_phases, mag_ang=True)
                     i_to_ka = _opendss_terminal_i_ka(currents, 1, n_conductors, n_phases, mag_ang=True)
+                    if line_name in _opendss_split_phase_lines:
+                        # Split-phase legs carry different currents: report the larger leg.
+                        legs = [abs(float(currents[2 * c])) for c in range(len(currents) // 2)]
+                        if len(legs) >= 4:
+                            i_from_ka = max(legs[0:2]) / 1000.0
+                            i_to_ka = max(legs[2:4]) / 1000.0
                 else:
                     i_from_ka = i_to_ka = 0.0
             else:
@@ -6040,6 +6256,11 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                     n_phases = dss.CktElement.NumPhases()
                     p_hv_kw, q_hv_kvar = _opendss_terminal_pq_kw(powers, 0, n_conductors, n_phases)
                     p_lv_kw, q_lv_kvar = _opendss_terminal_pq_kw(powers, 1, n_conductors, n_phases)
+                    if trafo_name in _opendss_center_tap_trafos:
+                        # Secondary = both 120 V half windings (terminals 2 and 3).
+                        p3, q3 = _opendss_terminal_pq_kw(powers, 2, n_conductors, n_phases)
+                        p_lv_kw += p3
+                        q_lv_kvar += q3
                     
                     # Convert to MW/MVAr
                     p_hv_mw = p_hv_kw / 1000.0 if not math.isnan(p_hv_kw) else 0.0
@@ -6077,6 +6298,10 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                     n_phases = dss.CktElement.NumPhases()
                     i_hv_ka = _opendss_terminal_i_ka(currents, 0, n_conductors, n_phases)
                     i_lv_ka = _opendss_terminal_i_ka(currents, 1, n_conductors, n_phases)
+                    if trafo_name in _opendss_center_tap_trafos:
+                        # Larger leg current. Both legs carry the full-winding rated current
+                        # Sn / 240 V, so with vn_lv_kv = 240 V the loading uses the worse leg.
+                        i_lv_ka = max(i_lv_ka, _opendss_terminal_i_ka(currents, 2, n_conductors, n_phases))
                 else:
                     i_hv_ka = i_lv_ka = 0.0
 
