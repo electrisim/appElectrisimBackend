@@ -293,6 +293,25 @@ def _vector_group_has_odd_shift(vector_group):
     return hv != lv and {hv, lv} != {'D', 'Z'}
 
 
+def _vector_group_clock(vector_group):
+    """Clock number at the end of a vector group (Dyn11 -> 11), or None."""
+    m = re.search(r'(\d+)\s*$', str(vector_group or ''))
+    return int(m.group(1)) % 12 if m else None
+
+
+def _opendss_leadlag_suffix(vector_group, conns):
+    """OpenDSS LeadLag for a delta-wye transformer.
+
+    OpenDSS builds every delta-wye pair with the ANSI shift: the LV side lags the HV side by 30
+    degrees, which is clock 1 (Dyn1, YNd1). Clock 11 (Dyn11, YNd11) has the LV side leading by
+    30 degrees and needs LeadLag=Euro; without it the LV angles came out 60 degrees off.
+    """
+    parts = str(conns or '').split()
+    if len(parts) < 2 or {parts[0], parts[1]} != {'wye', 'delta'}:
+        return ''
+    return ' LeadLag=Euro' if _vector_group_clock(vector_group) == 11 else ''
+
+
 def _opendss_in_service(element_data):
     val = element_data.get('in_service', True)
     if isinstance(val, str):
@@ -367,7 +386,7 @@ def _opendss_vector_groups_break_loops(in_data):
             has_vg = isinstance(vg, str) and vg.strip() and vg.strip().lower() not in ('null', 'none', 'undefined')
             shift_pp = _opendss_float(elem.get('shift_degree'), 0.0)
             if has_vg:
-                s_dss = 30.0 if _vector_group_has_odd_shift(vg) else 0.0
+                s_dss = (330.0 if _vector_group_clock(vg) == 11 else 30.0) if _vector_group_has_odd_shift(vg) else 0.0
             else:
                 s_dss = 0.0 if abs(shift_pp % 360.0) < 1e-6 else 30.0
             edges.append((a, c, s_dss - shift_pp))
@@ -597,6 +616,22 @@ def _opendss_pu_base_kv_ll(dss_mod, user_vn_kv):
     if calc > 0:
         return calc
     return None
+
+
+def _opendss_phase_voltages(Va, Vb, Vc):
+    """Per-phase results of a three-phase bus (phasors in kV): line-to-neutral and line-to-line.
+
+    The bus result itself is the positive-sequence voltage; on an unbalanced network (single-phase
+    loads and laterals) the phases differ, and benchmarks such as CIGRE TB 575 publish them per phase.
+    """
+    def mag_ang(v):
+        return round(abs(v), 6), round(math.degrees(math.atan2(v.imag, v.real)), 4)
+    ln = [mag_ang(v) for v in (Va, Vb, Vc)]
+    ll = [mag_ang(v) for v in (Va - Vb, Vb - Vc, Vc - Va)]
+    return {
+        'v_ph_kv': [m for m, _ in ln], 'va_ph_degree': [a for _, a in ln],
+        'v_ll_kv': [m for m, _ in ll], 'va_ll_degree': [a for _, a in ll],
+    }
 
 
 def _opendss_single_phase_bus_voltage(dss_mod, user_vn_kv):
@@ -2196,7 +2231,8 @@ def create_transformer_1ph_element(dss, element_data, element_name, element_id, 
     hv_term = _format_opendss_bus_terminal(hv_name, phase, conn)
     lv_term = _format_opendss_bus_terminal(lv_name, phase, 'wye')
     pri_conn = 'delta' if conn == 'delta' else 'wye'
-    xhl = vk_percent
+    # vk_percent is |Z|; OpenDSS XHL is the reactance only (as for 3-phase transformers).
+    xhl = math.sqrt(vk_percent ** 2 - vkr_percent ** 2) if vk_percent > vkr_percent else vk_percent
     rs_hv = vkr_percent / 2.0
     rs_lv = vkr_percent / 2.0
     try:
@@ -3467,7 +3503,7 @@ def create_transformer_element(dss, element_data, element_name, element_id, Busb
             
             # Create complete OpenDSS transformer command with calculated taps and losses
             # XHL = reactive component, %Rs = resistive components per winding
-            transformer_cmd = f"New Transformer.{element_name} Phases=3 Windings=2 Buses=({bus_hv_name} {bus_lv_name}) Conns=({conns}) kVs=({kv_hv} {kv_lv}) kVAs=({sn_kva} {sn_kva}) XHL={xhl_percent} %Rs=[{rs_hv} {rs_lv}] Taps=[{tap_hv} {tap_lv}]"
+            transformer_cmd = f"New Transformer.{element_name} Phases=3 Windings=2 Buses=({bus_hv_name} {bus_lv_name}) Conns=({conns}) kVs=({kv_hv} {kv_lv}) kVAs=({sn_kva} {sn_kva}) XHL={xhl_percent} %Rs=[{rs_hv} {rs_lv}] Taps=[{tap_hv} {tap_lv}]{_opendss_leadlag_suffix(vector_group, conns)}"
             
             # Add loss parameters if they are non-zero
             # %noloadloss and %imag are scalar properties in OpenDSS (not per-winding arrays)
@@ -5599,6 +5635,7 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                 # indexes Vb/Vc and then the result box falls back to the rated voltage.
                 voltages = dss.Bus.Voltages()
                 user_vn = BusbarsDictVoltage.get(matched_bus_id)
+                phase_voltages = None
                 if voltages is None or len(voltages) < 6:
                     solved = _opendss_single_phase_bus_voltage(dss, user_vn)
                     if not solved:
@@ -5616,6 +5653,7 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                     V1_mag_ll_kv = V1_mag_ln_kv * math.sqrt(3)
                     vm_pu = _bus_vm_pu_from_opendss(V1_mag_ll_kv, BusbarsDictVoltage, matched_bus_id)
                     va_degree = dss.Bus.puVmagAngle()[1] if len(dss.Bus.puVmagAngle()) > 1 else 0.0
+                    phase_voltages = _opendss_phase_voltages(Va, Vb, Vc)
                 
                 # P, Q, PF, Q/P for bus result box (from aggregated bus power)
                 p_mw = None
@@ -5645,6 +5683,8 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                     q_p=q_p,
                     vm_kv=V1_mag_ll_kv if V1_mag_ll_kv == V1_mag_ll_kv else None,
                 )
+                if phase_voltages:
+                    busbar.__dict__.update(phase_voltages)
                 busbarList.append(busbar)
                 # print(f"    ? Added to results: {frontend_bus_name} (vm_pu={vm_pu:.6f}, va_degree={va_degree:.6f})")  # Reduced logging
                 
