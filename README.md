@@ -42,7 +42,7 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | **Planning & Sizing** | BESS Preliminary Design (load-flow cases, rating checks, P/Q envelope, tap sweep) | pandapower | `bess_preliminary_electrisim.py` |
 | | BESS Sizing for busbar requirements | pandapower | `pandapower_electrisim.py` |
 | | BESS Dispatch Reversal (IEEE 1547 inverter) | OpenDSS + EPRI OpenDER | `opender_electrisim.py` |
-| | Cable Current Rating (ampacity of HV, MV and HVDC cables; buried, in ducts, in air or in troughs; verified against every CIGRE TB 880 worked example) | IEC 60287-1-1 / 60287-2-1, CIGRE TB 880 | `cable_ampacity_iec60287.py`, `cable_ampacity_tb880_cases.py` |
+| | Cable Current Rating (ampacity of HV, MV and HVDC cables, single or parallel circuits; buried, in ducts, in air or in troughs; verified against every CIGRE TB 880 worked example) | IEC 60287-1-1 / 60287-2-1, CIGRE TB 880 | `cable_ampacity_iec60287.py`, `cable_ampacity_tb880_cases.py` |
 | | Grid-Forming STATCOM Sizing (converter rating and supercapacitor bank) | pandapower | `grid_forming_statcom_electrisim.py` |
 | | Data Center Site Screening (MW sweep, headroom, N-1, N-1-1) | pandapower | `data_center_site_screening_electrisim.py` |
 | | Economic Analysis | pandapower | `pandapower_electrisim.py` |
@@ -161,6 +161,8 @@ The study does not use the diagram. The body is `{"cable_ampacity_params": {"typ
 - `rate`: `study` is the layered model of any construction (one or three cores, wire or tape armour, pipe-type, HVDC). It is an ordered list of thermal layers and metallic layers, plus the installation and options. The schema is described in `cable_ampacity_iec60287.py`, and the cables of `cable_ampacity_tb880_cases.py` are examples of it.
 - `tb880_case` (`case_id`, e.g. `"5a"`): the model of one CIGRE TB 880 worked example, its rating and the comparison with the brochure.
 - `tb880_verification`: rates every TB 880 worked example (cases 0 to 10, 27 variants) and compares the rating and the intermediate values (R, Wd, T1 to T4, λ1, λ2) printed in the brochure.
+
+Parallel circuits: `installation.circuits` (up to 12) and `circuit_spacing_mm` (axis to axis) repeat the circuit side by side, buried or in ducts. Sheath losses are those of each circuit alone (IEC 60287-1-1), mutual heating through the soil covers all cables, and the answer adds `current_per_phase_total_A` and `capacity_MVA`. The builder takes the same two inputs.
 
 The rating is the current at which the hottest conductor reaches its maximum temperature. For HVDC it is also limited by the temperature drop across the insulation, and the lower current is taken. `python cable_ampacity_tb880_cases.py` prints the comparison table.
 

@@ -5,8 +5,9 @@ Checks:
      printed intermediate values (R, Wd, T1..T4, lambda1, lambda2) within 1e-4,
   2. physical sanity: higher soil resistivity / ambient -> lower rating, single-point bonding > both ends,
   3. the single-core cable builder of the dialog rebuilds TB 880 case 0 from its dimensions,
-  4. the Flask route (typ 'CableAmpacityIEC60287') answers for 'rate', 'tb880_case' and 'tb880_verification',
-  5. invalid input gives a readable error instead of an exception.
+  4. parallel circuits: far apart they rate as one circuit, closer they rate lower, the middle one is hottest,
+  5. the Flask route (typ 'CableAmpacityIEC60287') answers for 'rate', 'tb880_case' and 'tb880_verification',
+  6. invalid input gives a readable error instead of an exception.
 
 Run with ``python samples/test_cable_ampacity_iec60287.py``.
 """
@@ -100,6 +101,51 @@ def test_builder():
     check('error' in r, f"builder: flat spaced without spacing gives an error ({r.get('error')})")
 
 
+def test_parallel_circuits():
+    def rate(cid, **ins):
+        st = tb.get_case_study(cid)
+        st['installation'].update(ins)
+        return ca.rate_cable(st)
+
+    one = rate('0-1d')['current_A']
+    far = rate('0-1d', circuits=2, circuit_spacing_mm=200000)
+    check(abs(far['current_A'] - one) / one < 1e-4, f"parallel: circuits 200 m apart rate as one ({far['current_A']:.2f} A)")
+    prev = one
+    ok = True
+    for cs in (3000, 1000, 500, 300):
+        I = rate('0-1d', circuits=2, circuit_spacing_mm=cs)['current_A']
+        ok = ok and I < prev
+        prev = I
+    check(ok, 'parallel: the rating falls as the circuits come closer')
+    r3 = rate('0-1d', circuits=3, circuit_spacing_mm=500)
+    hot = [c for c in r3['cables'] if c['label'] == r3['hottest_cable']][0]
+    th = {c['label']: c['theta_conductor'] for c in r3['cables']}
+    check(hot['circuit'] == 2 and len(r3['cables']) == 9, f"parallel: the middle of three circuits is the hottest ({r3['hottest_cable']})")
+    check(abs(th['circuit 1 top'] - th['circuit 3 top']) < 1e-9 and
+          abs(th['circuit 1 bottom right'] - th['circuit 3 bottom left']) < 1e-9, 'parallel: outer circuits are mirror images')
+    check(abs(r3['current_per_phase_total_A'] - 3 * r3['current_A']) < 1e-9 and
+          abs(r3['capacity_MVA'] - 3 ** 0.5 * 132 * 3 * r3['current_A'] / 1000) < 1e-6, 'parallel: current per phase and MVA')
+    # spaced flat circuits: the whole group by superposition (the method of TB 880 cases 1b and 5b)
+    r = rate('1b', circuits=2, circuit_spacing_mm=2000)
+    check(r['current_A'] < 1460.4545 and r['hottest_cable'].startswith('circuit'), f"parallel: flat cross-bonded, 2 circuits ({r['current_A']:.1f} A)")
+    for kw, msg in ((dict(circuits=2, circuit_spacing_mm=100), 'circuits closer than their width'),
+                    (dict(circuits=2), 'missing circuit spacing')):
+        try:
+            rate('0-1d', **kw)
+            check(False, f'parallel: {msg} gives an error')
+        except ca.AmpacityError as e:
+            check(True, f'parallel: {msg} gives an error ({e})')
+    try:
+        rate('0-4a', circuits=2, circuit_spacing_mm=1000)
+        check(False, 'parallel: free air is refused')
+    except ca.AmpacityError:
+        check(True, 'parallel: free air is refused (IEC 60287-2-2 group factors not implemented)')
+    r = json.loads(ca.cable_ampacity_study({'mode': 'builder', 'cable_inputs': dict(CASE0_DIMENSIONS, circuits=2,
+                                                                                    circuit_spacing_mm=1000)}))
+    check(abs(r['current_A'] - rate('0-1d', circuits=2, circuit_spacing_mm=1000)['current_A']) < 1e-6,
+          f"parallel: builder with 2 circuits ({r['current_A']:.2f} A)")
+
+
 def test_route():
     import app  # noqa: WPS433
     client = app.app.test_client()
@@ -127,6 +173,7 @@ if __name__ == '__main__':
     test_tb880()
     test_sanity()
     test_builder()
+    test_parallel_circuits()
     test_route()
     print()
     if FAILS:

@@ -553,6 +553,37 @@ class _Model:
                 cb['label'] = ['top', 'bottom right', 'bottom left'][k]
         if self.formation == 'bipole':
             cables[0]['label'], cables[1]['label'] = 'pole +', 'pole -'
+        # parallel circuits (IEC 60287-2-1 4.2.3: groups): the circuit above is repeated side by side
+        self.n_circuits = int(_num(ins, 'circuits', 1.0))
+        if self.n_circuits < 1 or self.n_circuits > 12:
+            raise AmpacityError('circuits must be between 1 and 12')
+        self.circuit_spacing_mm = None
+        if self.n_circuits > 1:
+            if pos:
+                raise AmpacityError('Give either positions_mm of every cable or circuits, not both')
+            if self.inst_type in ('air', 'trough'):
+                raise AmpacityError('Parallel circuits in free air or in a trough need the group derating factors of '
+                                    'IEC 60287-2-2, which are not implemented: rate them buried or in ducts, or as one '
+                                    'circuit with its own clearance')
+            cs = _num(ins, 'circuit_spacing_mm', None, required=True, positive=True)
+            xs = [c['x'] * 1000.0 for c in cables]
+            d_outer = _num(ins, 'duct_outer_mm', De) if self.inst_type == 'ducts' else De
+            width = max(xs) - min(xs) + d_outer
+            if cs < width - 1e-6:
+                raise AmpacityError(f'The axial distance between the circuits ({cs:g} mm) must be at least the width '
+                                    f'of one circuit ({width:.1f} mm)')
+            self.circuit_spacing_mm = cs
+            base = cables
+            cables = []
+            for j in range(self.n_circuits):
+                dx = (j - (self.n_circuits - 1) / 2.0) * cs / 1000.0
+                for cb in base:
+                    c2 = dict(cb, x=cb['x'] + dx, circuit=j + 1)
+                    c2['label'] = f"circuit {j + 1} {cb['label']}"
+                    cables.append(c2)
+        else:
+            for cb in cables:
+                cb['circuit'] = 1
         self.cables = cables
         self.rho_soil = _num(ins, 'rho_soil', 1.0)
         self.t4_self = ins.get('t4_self')
@@ -893,6 +924,20 @@ def _internal(m, I, loss, theta_surf):
             'W_joule': W_joule, 'W_diel': W_diel, 'W_tot': W_joule + W_diel, 'dtheta_ins': ins_drop}
 
 
+def _mutual_rise(m, W, p, rho, other_circuits_only=False):
+    """Temperature rise at cable p from the losses W[k] of the other cables (images in the ground surface)."""
+    cp = m.cables[p]
+    mut = 0.0
+    for k, ck in enumerate(m.cables):
+        if k == p or (other_circuits_only and ck.get('circuit') == cp.get('circuit')):
+            continue
+        dx = cp['x'] - ck['x']
+        d = math.hypot(dx, cp['y'] - ck['y'])
+        dp = math.hypot(dx, cp['y'] + ck['y'])
+        mut += W[k] * rho / (2 * PI) * math.log(dp / d)
+    return mut
+
+
 def _external(m, Wj, Wdd, state):
     """Surface temperature of every cable for total joule losses Wj[p] and dielectric losses Wdd[p]."""
     ins = m.inst
@@ -973,19 +1018,20 @@ def _external(m, Wj, Wdd, state):
             info[0].update(Db=Db, Gb=Gb, T4c=T4c, T4c_d=T4cd)
         rise[0] = Wj[0] * (T4 + T4c) + Wdd[0] * (T4d + T4cd)
         info[0].update(T4_ac=T4, T4_d=T4d, mu=mu, Dx=Dx)
-    elif m.t4_method == 'iec_trefoil_touching':
+    elif m.t4_method in ('iec_trefoil_touching', 'iec_trefoil_touching_ducts'):
         u = 2 * m.L_mm / Dref
-        lnu = math.log(u + math.sqrt(u * u - 1.0)) if m.t4_self == 'exact' else math.log(2 * u)
-        T4 = 1.5 / PI * rho_med * (lnu - 0.630)
+        if m.t4_method == 'iec_trefoil_touching':
+            lnu = math.log(u + math.sqrt(u * u - 1.0)) if m.t4_self == 'exact' else math.log(2 * u)
+            T4 = 1.5 / PI * rho_med * (lnu - 0.630)
+        else:
+            T4 = rho_med / (2 * PI) * (math.log(2 * u) + 2 * math.log(u))
         for p in range(ncab):
-            rise[p] = W[p] * T4
+            # the formula holds the three cables of the circuit; cables of the other circuits add by superposition
+            mut = _mutual_rise(m, W, p, rho_med, other_circuits_only=True)
+            rise[p] = W[p] * T4 + mut
             info[p]['T4_ext'] = T4
-    elif m.t4_method == 'iec_trefoil_touching_ducts':
-        u = 2 * m.L_mm / Dref
-        T4 = rho_med / (2 * PI) * (math.log(2 * u) + 2 * math.log(u))
-        for p in range(ncab):
-            rise[p] = W[p] * T4
-            info[p]['T4_ext'] = T4
+            if m.n_circuits > 1:
+                info[p]['mutual_rise_other_circuits'] = mut
     else:
         for p in range(ncab):
             cp = m.cables[p]
@@ -994,15 +1040,7 @@ def _external(m, Wj, Wdd, state):
             self_t = math.log(2 * u) if m.t4_self in ('approx', '2u') else math.log(u + math.sqrt(u * u - 1.0))
             T4self = rho_med / (2 * PI) * self_t
             r = W[p] * T4self
-            mut = 0.0
-            for k in range(ncab):
-                if k == p:
-                    continue
-                ck = m.cables[k]
-                dx = cp['x'] - ck['x']
-                d = math.hypot(dx, cp['y'] - ck['y'])
-                dp = math.hypot(dx, cp['y'] + ck['y'])
-                mut += W[k] * rho_med / (2 * PI) * math.log(dp / d)
+            mut = _mutual_rise(m, W, p, rho_med)
             rise[p] = r + mut
             info[p].update(T4_self=T4self, mutual_rise=mut)
     bank = ins.get('duct_bank') if typ == 'ducts' else ins.get('backfill') if lf is None else None
@@ -1175,7 +1213,7 @@ def _report(m, I, r, limit_name, limits):
         dth = net['theta_c'] - m.theta_amb
         T1, T2, T3 = Ts[1], Ts[2], Ts[3]
         cables.append({
-            'label': cb['label'], 'role': cb['role'], 'x_m': cb['x'], 'y_m': cb['y'],
+            'label': cb['label'], 'role': cb['role'], 'circuit': cb.get('circuit', 1), 'x_m': cb['x'], 'y_m': cb['y'],
             'theta_conductor': net['theta_c'], 'theta_surface': r['surf'][p],
             'R_ac': R, 'R_dc': lo['Rdc'], 'ys': lo['ys'], 'yp': lo['yp'], 'C': lo.get('C'),
             'Wc': net['Wc'], 'Wd': net['Wd'], 'lambda1': lam_sheath, 'lambda2': lam_arm,
@@ -1198,7 +1236,17 @@ def _report(m, I, r, limit_name, limits):
         'iterations_last_evaluation': r['iterations'],
         'cables': cables,
         'De_mm': m.De_mm,
+        'circuits': m.n_circuits,
+        'circuit_spacing_mm': m.circuit_spacing_mm,
+        # parallel circuits share the load equally (same cables, lengths and bonding): current per phase
+        'current_per_phase_total_A': I * m.n_circuits,
     }
+    if m.U0:
+        if m.dc:
+            if m.formation == 'bipole':
+                res['capacity_MW'] = 2.0 * m.U0 * I * m.n_circuits / 1e6
+        else:
+            res['capacity_MVA'] = 3.0 * m.U0 * I * m.n_circuits / 1e6
     return res
 
 
@@ -1378,6 +1426,13 @@ def build_single_core_study(p):
             if spacing is None or spacing < De:
                 raise AmpacityError(f'Give the axial spacing of the cables (at least their diameter, {De:.1f} mm)')
             inst['spacing_mm'] = spacing
+    n_circ = int(val('circuits', 1.0) or 1)
+    if n_circ > 1:
+        inst['circuits'] = n_circ
+        inst['circuit_spacing_mm'] = val('circuit_spacing_mm', required=True, positive=True)
+        notes.append(f'{n_circ} parallel circuits, {inst["circuit_spacing_mm"]:g} mm between their axes. The sheath '
+                     'losses of each circuit are those of the circuit alone (IEC 60287-1-1); the circuits heat each '
+                     'other through the soil. The load is assumed to share equally between the circuits.')
     if itype == 'air':
         if formation != 'single' and not touching:
             notes.append('Free air: the IEC 60287-2-1 constants Z, E, g of touching cables are used; cables spaced '
