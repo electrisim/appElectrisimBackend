@@ -6,8 +6,10 @@ Checks:
   2. physical sanity: higher soil resistivity / ambient -> lower rating, single-point bonding > both ends,
   3. the single-core cable builder of the dialog rebuilds TB 880 case 0 from its dimensions,
   4. parallel circuits: far apart they rate as one circuit, closer they rate lower, the middle one is hottest,
-  5. the Flask route (typ 'CableAmpacityIEC60287') answers for 'rate', 'tb880_case' and 'tb880_verification',
-  6. invalid input gives a readable error instead of an exception.
+  5. landfall: filled ducts (equal to direct burial when the filling has the resistivity of the soil), HDD bores,
+     parallel HDD circuits; parallel circuits in air with the group factor entered,
+  6. the Flask route (typ 'CableAmpacityIEC60287') answers for 'rate', 'tb880_case' and 'tb880_verification',
+  7. invalid input gives a readable error instead of an exception.
 
 Run with ``python samples/test_cable_ampacity_iec60287.py``.
 """
@@ -135,15 +137,65 @@ def test_parallel_circuits():
             check(False, f'parallel: {msg} gives an error')
         except ca.AmpacityError as e:
             check(True, f'parallel: {msg} gives an error ({e})')
-    try:
-        rate('0-4a', circuits=2, circuit_spacing_mm=1000)
-        check(False, 'parallel: free air is refused')
-    except ca.AmpacityError:
-        check(True, 'parallel: free air is refused (IEC 60287-2-2 group factors not implemented)')
+    one_air = rate('0-4a')['current_A']
+    r = rate('0-4a', circuits=2, group_factor=0.85)
+    check(abs(r['current_A'] - 0.85 * one_air) < 1e-9 and abs(r['current_single_circuit_A'] - one_air) < 1e-9 and
+          abs(r['current_per_phase_total_A'] - 2 * 0.85 * one_air) < 1e-9,
+          f"parallel in air: group factor entered x one circuit ({r['current_A']:.1f} A)")
+    for kw, msg in ((dict(circuits=2), 'without a group factor'), (dict(circuits=2, group_factor=1.2), 'with a factor above 1')):
+        try:
+            rate('0-4a', **kw)
+            check(False, f'parallel in air {msg} gives an error')
+        except ca.AmpacityError as e:
+            check(True, f'parallel in air {msg} gives an error ({e})')
     r = json.loads(ca.cable_ampacity_study({'mode': 'builder', 'cable_inputs': dict(CASE0_DIMENSIONS, circuits=2,
                                                                                     circuit_spacing_mm=1000)}))
     check(abs(r['current_A'] - rate('0-1d', circuits=2, circuit_spacing_mm=1000)['current_A']) < 1e-6,
           f"parallel: builder with 2 circuits ({r['current_A']:.2f} A)")
+
+
+HDD = dict(installation_type='hdd', formation='flat', touching=False, spacing_mm=5000, depth_mm=10000, duct_material='pe',
+           duct_inner_mm=160, duct_outer_mm=200, duct_filling='filled', rho_fill=1.6, bonding='single_point',
+           rho_soil=1.0, theta_ambient=15)
+
+
+def test_landfall():
+    def rate(**ins):
+        st = tb.get_case_study('0-1d')
+        st['installation'] = dict({'formation': 'single', 'depth_mm': 1000, 'rho_soil': 1.0, 'theta_ambient': 20,
+                                   't4_self': '2u'}, **ins)
+        return ca.rate_cable(st)
+
+    # a filled duct whose filling and wall have the resistivity of the soil is the same as direct burial
+    for L in (1000, 10000):
+        b = rate(type='buried', depth_mm=L)['current_A']
+        d = rate(type='ducts', depth_mm=L, duct_filling='filled', rho_fill=1.0, rho_duct=1.0, duct_inner_mm=150,
+                 duct_outer_mm=180)
+        check(abs(d['current_A'] - b) / b < 1e-12, f'filled duct with soil resistivity = direct burial at {L} mm ({b:.2f} A)')
+        T4p = d['cables'][0]['external']['T4_prime']
+        check(abs(T4p - 1.0 / (2 * 3.141592653589793) * __import__('math').log(150 / 75.5)) < 1e-12,
+              "filled duct: T4' = rho_fill / 2 pi ln(Dd / De)")
+    try:
+        rate(type='ducts', duct_filling='filled', duct_inner_mm=150, duct_outer_mm=180)
+        check(False, 'filled duct without its resistivity gives an error')
+    except ca.AmpacityError as e:
+        check(True, f'filled duct without its resistivity gives an error ({e})')
+
+    def build(**kw):
+        return json.loads(ca.cable_ampacity_study({'mode': 'builder', 'cable_inputs': dict(CASE0_DIMENSIONS, **dict(HDD, **kw))}))
+
+    one = build()
+    check(one.get('current_A', 0) > 0 and one['hottest_cable'] == 'middle', f"landfall HDD, one circuit ({one.get('current_A', 0):.1f} A)")
+    deep = build(depth_mm=15000)['current_A']
+    shallow = build(depth_mm=5000)['current_A']
+    check(shallow > one['current_A'] > deep, 'landfall: deeper bores rate lower')
+    I20 = build(circuits=2, circuit_spacing_mm=20000)
+    I50 = build(circuits=2, circuit_spacing_mm=50000)['current_A']
+    check(I20['current_A'] < I50 < one['current_A'] and len(I20['cables']) == 6,
+          f"landfall: two parallel HDD circuits rate lower, closer lower ({I20['current_A']:.1f} / {I50:.1f} A)")
+    check(build(duct_filling='air')['current_A'] < one['current_A'], 'landfall: bentonite-filled bores rate higher than air-filled')
+    check('error' in build(formation='trefoil'), 'landfall: trefoil in separate bores is refused')
+    check('error' in build(spacing_mm=150), 'landfall: bores closer than their diameter are refused')
 
 
 def test_route():
@@ -174,6 +226,7 @@ if __name__ == '__main__':
     test_sanity()
     test_builder()
     test_parallel_circuits()
+    test_landfall()
     test_route()
     print()
     if FAILS:

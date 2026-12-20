@@ -558,13 +558,25 @@ class _Model:
         if self.n_circuits < 1 or self.n_circuits > 12:
             raise AmpacityError('circuits must be between 1 and 12')
         self.circuit_spacing_mm = None
-        if self.n_circuits > 1:
+        self.group_factor = None
+        if self.n_circuits > 1 and self.inst_type in ('air', 'trough'):
+            # IEC 60287-2-2 (groups in free air) is empirical; the reduction factor of the arrangement is entered
+            # by the user (IEC 60287-2-2 or IEC 60364-5-52 tables) and applied to the rating of one circuit
             if pos:
                 raise AmpacityError('Give either positions_mm of every cable or circuits, not both')
-            if self.inst_type in ('air', 'trough'):
-                raise AmpacityError('Parallel circuits in free air or in a trough need the group derating factors of '
-                                    'IEC 60287-2-2, which are not implemented: rate them buried or in ducts, or as one '
-                                    'circuit with its own clearance')
+            gf = _num(ins, 'group_factor', None)
+            if gf is None:
+                raise AmpacityError('Parallel circuits in free air or in a trough: give the group reduction factor of '
+                                    'the arrangement (group_factor, from IEC 60287-2-2 or IEC 60364-5-52)')
+            if not 0 < gf <= 1:
+                raise AmpacityError(f'The group reduction factor must be above 0 and at most 1 (got {gf:g})')
+            self.group_factor = gf
+            self.circuit_spacing_mm = _num(ins, 'circuit_spacing_mm', None)
+            for cb in cables:
+                cb['circuit'] = 1
+        elif self.n_circuits > 1:
+            if pos:
+                raise AmpacityError('Give either positions_mm of every cable or circuits, not both')
             cs = _num(ins, 'circuit_spacing_mm', None, required=True, positive=True)
             xs = [c['x'] * 1000.0 for c in cables]
             d_outer = _num(ins, 'duct_outer_mm', De) if self.inst_type == 'ducts' else De
@@ -978,10 +990,16 @@ def _external(m, Wj, Wdd, state):
         return out, info
     rho = m.rho_soil
     if typ == 'ducts':
-        U = _num(ins, 'U', None, required=True)
+        filling = str(ins.get('duct_filling', 'air')).lower()
+        if filling not in ('air', 'filled'):
+            raise AmpacityError("duct_filling must be 'air' or 'filled'")
+        rho_fill = _num(ins, 'rho_fill', None, required=filling == 'filled', positive=True)
+        U = _num(ins, 'U', None, required=filling == 'air')
         V = _num(ins, 'V', 0.0)
         Y = _num(ins, 'Y', 0.0)
         Dd = _num(ins, 'duct_inner_mm', None, required=True)
+        if Dd <= De:
+            raise AmpacityError(f'The duct inner diameter ({Dd:g} mm) must be larger than the cable ({De:.1f} mm)')
         Do = _num(ins, 'duct_outer_mm', None, required=True)
         rho_d = _num(ins, 'rho_duct', 6.0)
         De_T4p = _num(ins, 'De_mm', De)
@@ -1056,7 +1074,14 @@ def _external(m, Wj, Wdd, state):
             info[p].update(rb=rb, bank_correction=corr)
     for p in range(ncab):
         th_o = th_a + rise[p]
-        if typ == 'ducts':
+        if typ == 'ducts' and filling == 'filled':
+            # duct filled with bentonite, grout or water: the filling is a thermal layer around the cable,
+            # taken concentric (conservative for a cable lying on the bottom of the duct; water by conduction only)
+            T4p = rho_fill / (2 * PI) * math.log(Dd / De)
+            th_di = th_o + W[p] * T4pp
+            out[p] = th_di + W[p] * T4p
+            info[p].update(T4_prime=T4p, T4_dduct=T4pp, theta_duct_outer=th_o, duct_filling='filled')
+        elif typ == 'ducts':
             th_di = th_o + W[p] * T4pp
             tm_prev = state.get(('T4p', p))
             T4p = tm_prev if tm_prev else _uvy_T(U, V, Y, De_T4p, th_di)
@@ -1183,6 +1208,19 @@ def rate_cable(study):
         I_f, r_f = _solve(m, lambda r: max(n['dtheta_ins'] for n in r['nets']), m.dtheta_ins_max)
         limits.append(('temperature drop across the insulation', I_f, r_f))
     name, I, r = min(limits, key=lambda t: t[1])
+    if m.group_factor:
+        # one circuit is solved on its own; the group reduction factor entered for the arrangement in air gives
+        # the rating of each circuit of the group. Temperatures and losses reported are those of the circuit alone.
+        I_alone = I
+        limits = [(n_, i_ * m.group_factor, r_) for n_, i_, r_ in limits]
+        I = I_alone * m.group_factor
+        res = _report(m, I, r, name, limits)
+        res['current_single_circuit_A'] = I_alone
+        res['group_factor'] = m.group_factor
+        res['notes'] = [f'{m.n_circuits} parallel circuits in air: rating of one circuit alone '
+                               f'{I_alone:.1f} A x group reduction factor {m.group_factor:g} (entered) = {I:.1f} A. '
+                               'The temperatures and losses shown are those of one circuit alone at its own rating.']
+        return res
     return _report(m, I, r, name, limits)
 
 
@@ -1389,9 +1427,21 @@ def build_single_core_study(p):
     }
     De = cur
 
-    itype = choice('installation_type', 'buried', {'buried', 'ducts', 'air'})
+    itype = choice('installation_type', 'buried', {'buried', 'ducts', 'hdd', 'air'})
     formation = choice('formation', 'trefoil', {'trefoil', 'flat', 'single'})
     touching = _bool(p.get('touching'), True)
+    hdd = itype == 'hdd'
+    if hdd:
+        # landfall: each cable pulled through its own horizontal directional drilling (HDD) duct, deep, the bores
+        # metres apart; rated at the deepest point of the bores, where the cables are hottest
+        if formation == 'trefoil':
+            raise AmpacityError('Landfall (HDD): each cable has its own bore, so choose flat (bores side by side) '
+                                'or one cable')
+        itype = 'ducts'
+        touching = False
+        notes.append('Landfall (HDD): rated at the depth given, which should be the deepest point of the bores. '
+                     'The ducts are taken parallel at that depth over a length long enough for the heat flow to be '
+                     'two-dimensional.')
     inst = {'type': itype, 'formation': formation, 'theta_ambient': val('theta_ambient', 20.0)}
     bonding = choice('bonding', 'both_ends', {'both_ends', 'single_point', 'cross_bonded'})
     inst['bonding'] = bonding
@@ -1411,13 +1461,19 @@ def build_single_core_study(p):
         if d_out <= d_in:
             raise AmpacityError('The duct outer diameter must be larger than its inner diameter')
         inst.update(U=U, V=V, Y=Y, duct_inner_mm=d_in, duct_outer_mm=d_out, rho_duct=val('rho_duct', rho_d))
+        filling = choice('duct_filling', 'filled' if hdd else 'air', {'air', 'filled'})
+        if filling == 'filled':
+            inst.update(duct_filling='filled', rho_fill=val('rho_fill', required=True, positive=True))
+            notes.append(f"Ducts filled (bentonite, grout or water) with a thermal resistivity of {inst['rho_fill']:g} K.m/W, "
+                         'taken as a layer concentric with the cable (conservative); water counts by conduction only.')
         if formation != 'single':
             if touching:
                 spacing = d_out
                 if formation == 'trefoil':
                     inst['t4_method'] = 'iec_trefoil_touching_ducts'
             elif spacing is None or spacing < d_out:
-                raise AmpacityError('Give the axial spacing of the ducts (at least their outer diameter)')
+                raise AmpacityError('Give the axial spacing of the ducts (at least their outer diameter)'
+                                    + (': for HDD bores typically several metres' if hdd else ''))
             inst['spacing_mm'] = spacing
     elif formation != 'single':
         if touching:
@@ -1427,7 +1483,14 @@ def build_single_core_study(p):
                 raise AmpacityError(f'Give the axial spacing of the cables (at least their diameter, {De:.1f} mm)')
             inst['spacing_mm'] = spacing
     n_circ = int(val('circuits', 1.0) or 1)
-    if n_circ > 1:
+    if n_circ > 1 and itype == 'air':
+        inst['circuits'] = n_circ
+        gf = val('group_factor', None)
+        if gf is None:
+            raise AmpacityError('Parallel circuits in free air: give the group reduction factor of the arrangement '
+                                '(IEC 60287-2-2 or IEC 60364-5-52)')
+        inst['group_factor'] = gf
+    elif n_circ > 1:
         inst['circuits'] = n_circ
         inst['circuit_spacing_mm'] = val('circuit_spacing_mm', required=True, positive=True)
         notes.append(f'{n_circ} parallel circuits, {inst["circuit_spacing_mm"]:g} mm between their axes. The sheath '
@@ -1480,7 +1543,7 @@ def cable_ampacity_study(params):
             study, notes = build_single_core_study(params.get('cable_inputs') or {})
             out = rate_cable(study)
             out['study'] = study
-            out['notes'] = notes
+            out['notes'] = notes + out.get('notes', [])
         else:
             study = params.get('study')
             if isinstance(study, str):
