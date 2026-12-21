@@ -446,6 +446,55 @@ def test_two_unit_plant_doubles_reactive_export():
     assert r['q_poc_mvar'] > 4.0, r
 
 
+def _mixed_rating_bess_net():
+    """Asymmetric plant: a 10 MVA and a 20 MVA PCS (different OEM products)."""
+    net = _minimal_bess_net()
+    net.storage.at[0, 'sn_mva'] = 10
+    net.storage.at[0, 'min_p_mw'] = -8
+    net.storage.at[0, 'max_p_mw'] = 8
+    b_mv = pp.get_element_index(net, 'bus', 'MV_Collection')
+    b_lv2 = pp.create_bus(net, vn_kv=0.69, name='LV_Bus_2')
+    pp.create_transformer_from_parameters(
+        net, hv_bus=b_mv, lv_bus=b_lv2, sn_mva=25, vn_hv_kv=33, vn_lv_kv=0.69,
+        vk_percent=8, vkr_percent=0.5, pfe_kw=0, i0_percent=0, name='MV_LV_Trafo_2')
+    pp.create_storage(net, bus=b_lv2, p_mw=0, q_mvar=0, sn_mva=20, max_e_mwh=40,
+                      min_p_mw=-16, max_p_mw=16, name='BESS_2')
+    return net
+
+
+def test_sld_ratings_share_dispatch_by_unit_mva():
+    """Run Study on the SLD as drawn: ratings come from each PCS, not the table."""
+    net = _mixed_rating_bess_net()
+    # Table values are deliberately wrong; the diagram must win.
+    params = _base_params(
+        storageNames=['BESS_1', 'BESS_2'], storageSnMva=5, pMaxDischarge_MW=3,
+        pMaxCharge_MW=3, pocP_MW=20, useSldRatings=True)
+    res = json.loads(bess_prelim.bess_preliminary_study(net, params))
+    assert 'error' not in res, res
+    out = res['bess_preliminary_results']
+    assert out['params']['useSldRatings'] is True
+    assert out['params']['storageSnMva'] == pytest.approx(15.0)
+    assert out['params']['pMaxDischarge_MW'] == pytest.approx(12.0)
+    assert [u['sn_mva'] for u in out['params']['sld_units']] == [10.0, 20.0]
+
+    case = next(c for c in out['named_cases'] if c['name'] == 'Unom_Rated_Discharge')
+    assert case['converged'] and case['p_poc_mw'] > 18.0, case
+    units = {e['name']: e for e in out['rating_table'] if e.get('type') == 'storage'}
+    b1, b2 = units['BESS_1'], units['BESS_2']
+    assert b2['p_mw'] == pytest.approx(2 * b1['p_mw'], rel=1e-6)
+    assert b1['loading_percent'] == pytest.approx(b2['loading_percent'], rel=1e-6)
+    assert b1['max_p_mw'] == 8.0 and b2['min_p_mw'] == -16.0
+    assert out['pq_envelope']['plant_p_discharge_mw'] == pytest.approx(24.0)
+
+
+def test_sld_ratings_reject_pcs_without_rating():
+    net = _mixed_rating_bess_net()
+    net.storage.at[1, 'sn_mva'] = 0
+    params = _base_params(storageNames=['BESS_1', 'BESS_2'], useSldRatings=True)
+    res = json.loads(bess_prelim.bess_preliminary_study(net, params))
+    assert 'BESS_2' in res.get('error', ''), res
+
+
 def test_out_of_service_transformer_does_not_break_loadings():
     net = _two_unit_bess_net()
     t2 = pp.get_element_index(net, 'trafo', 'MV_LV_Trafo_2')
