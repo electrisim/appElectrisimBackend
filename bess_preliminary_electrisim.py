@@ -99,11 +99,28 @@ def _storage_indices(net, storage_names):
     return [idx for idx in net.storage.index if str(net.storage.at[idx, 'name']) in want]
 
 
+WEIGHT_COL = 'bess_dispatch_weight'
+
+
+def _unit_weight(net, idx):
+    """Share of the average-unit dispatch this PCS takes (1.0 for a uniform fleet)."""
+    if WEIGHT_COL not in net.storage.columns:
+        return 1.0
+    w = _f(net.storage.at[idx, WEIGHT_COL], 1.0)
+    return w if w > 0 else 1.0
+
+
 def _set_storage_dispatch(net, storage_names, p_each, q_each):
-    """Electrisim storage sign: p_mw > 0 charge, p_mw < 0 discharge."""
+    """Electrisim storage sign: p_mw > 0 charge, p_mw < 0 discharge.
+
+    p_each/q_each are the average-unit setpoint. With SLD-as-drawn ratings each
+    PCS takes it scaled by its own MVA share, so the fleet total stays
+    n * p_each and every unit sits at the same fraction of its rating.
+    """
     for idx in _storage_indices(net, storage_names):
-        net.storage.at[idx, 'p_mw'] = float(p_each)
-        net.storage.at[idx, 'q_mvar'] = float(q_each)
+        w = _unit_weight(net, idx)
+        net.storage.at[idx, 'p_mw'] = float(p_each) * w
+        net.storage.at[idx, 'q_mvar'] = float(q_each) * w
 
 
 def _has_controllers(net):
@@ -415,8 +432,68 @@ def _strip_dc_for_ac_lf(net):
             pass
 
 
+def _sld_unit_ratings(net, idx):
+    """(Sn, P discharge limit, P charge limit) of one PCS as drawn on the SLD."""
+    sn = abs(_f(net.storage.at[idx, 'sn_mva'], 0.0))
+    p_dis = p_chg = 0.0
+    if 'min_p_mw' in net.storage.columns:
+        p_dis = abs(_f(net.storage.at[idx, 'min_p_mw'], 0.0))
+    if 'max_p_mw' in net.storage.columns:
+        p_chg = abs(_f(net.storage.at[idx, 'max_p_mw'], 0.0))
+    # A blank P limit means the converter MVA is the only cap.
+    p_dis = min(p_dis, sn) if p_dis > 0 else sn
+    p_chg = min(p_chg, sn) if p_chg > 0 else sn
+    return sn, p_dis, p_chg
+
+
+def _use_sld_ratings(net, params):
+    """Take every PCS rating from the diagram instead of the wizard table.
+
+    Units may differ (mixed OEM products). Dispatch is shared in proportion to
+    each unit's MVA; the solver works on the average unit, whose limits are the
+    tightest unit's limit scaled back to the average (so no PCS is pushed past
+    its own Pmax or MVA). Writes the effective average-unit ratings into params.
+    """
+    idxs = _storage_indices(net, params.get('storageNames') or [])
+    if not idxs:
+        raise ValueError('No Storage/PCS units from the SLD were found in the network.')
+    rows = [(idx, *_sld_unit_ratings(net, idx)) for idx in idxs]
+    missing = [_display_name(net, net.storage.at[idx, 'name']) for idx, sn, _d, _c in rows if sn <= 0]
+    if missing:
+        raise ValueError('Set a rated power (sn_mva) on these PCS / Storage elements: ' + ', '.join(missing))
+    sn_avg = sum(r[1] for r in rows) / len(rows)
+    if WEIGHT_COL not in net.storage.columns:
+        net.storage[WEIGHT_COL] = 1.0
+    p_dis_avg = p_chg_avg = None
+    units = []
+    for idx, sn, p_dis, p_chg in rows:
+        w = sn / sn_avg
+        net.storage.at[idx, WEIGHT_COL] = w
+        net.storage.at[idx, 'min_p_mw'] = -p_dis
+        net.storage.at[idx, 'max_p_mw'] = p_chg
+        p_dis_avg = p_dis / w if p_dis_avg is None else min(p_dis_avg, p_dis / w)
+        p_chg_avg = p_chg / w if p_chg_avg is None else min(p_chg_avg, p_chg / w)
+        units.append({
+            'name': _display_name(net, net.storage.at[idx, 'name']),
+            'sn_mva': _json_num(sn),
+            'p_discharge_mw': _json_num(p_dis),
+            'p_charge_mw': _json_num(p_chg),
+            'share': _json_num(w / len(rows)),
+        })
+    params['storageSnMva'] = sn_avg
+    params['pMaxDischarge_MW'] = p_dis_avg
+    params['pMaxCharge_MW'] = p_chg_avg
+    # Battery DC caps are already folded into each PCS P limit on the diagram.
+    params['batteryPmax_MW'] = 0.0
+    params['_sld_units'] = units
+    return units
+
+
 def _apply_storage_p_limits(net, params):
     """Write wizard Pmax (including Battery DC Pmax) onto storage min/max P."""
+    if params.get('useSldRatings'):
+        # Each PCS keeps its own limits from the diagram (_use_sld_ratings).
+        return
     p_dis, p_chg = _unit_p_limits(params)
     idxs = _storage_indices(net, params.get('storageNames') or [])
     if not idxs and hasattr(net, 'storage') and net.storage is not None:
@@ -1329,6 +1406,12 @@ def _plant_p_capability(net, params, storage_names):
     if not idxs:
         return 0.0, 0.0
     cap_dis = cap_chg = 0.0
+    if params.get('useSldRatings'):
+        for idx in idxs:
+            _sn, p_dis, p_chg = _sld_unit_ratings(net, idx)
+            cap_dis += p_dis
+            cap_chg += p_chg
+        return cap_dis, cap_chg
     for idx in idxs:
         try:
             sn = abs(_f(net.storage.at[idx, 'sn_mva'], 0.0))
@@ -1440,6 +1523,10 @@ def bess_preliminary_study(net, params, in_data=None):
         params = dict(params or {})
         params['_dc_snapshot'] = _dc_rack_snapshot(net)
         _strip_dc_for_ac_lf(net)
+        if params.get('useSldRatings'):
+            if progress_cb:
+                progress_cb('Using PCS ratings as drawn on the SLD…')
+            _use_sld_ratings(net, params)
         _apply_storage_p_limits(net, params)
 
         case_defs = _build_named_cases(params)
@@ -1500,6 +1587,12 @@ def bess_preliminary_study(net, params, in_data=None):
                     'vmax_pu': _f(params.get('vmax_pu'), 1.10),
                     'umin_pu': _f(params.get('umin_pu'), 0.95),
                     'umax_pu': _f(params.get('umax_pu'), 1.05),
+                    'useSldRatings': bool(params.get('useSldRatings')),
+                    'storageSnMva': _json_num(params.get('storageSnMva')),
+                    'pMaxDischarge_MW': _json_num(params.get('pMaxDischarge_MW')),
+                    'pMaxCharge_MW': _json_num(params.get('pMaxCharge_MW')),
+                    'batteryPmax_MW': _json_num(params.get('batteryPmax_MW')),
+                    'sld_units': params.get('_sld_units') or [],
                 },
             }
         }
