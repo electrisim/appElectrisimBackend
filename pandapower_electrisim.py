@@ -4562,6 +4562,52 @@ def _electrisim_find_line_index_by_cell_id(net, cell_id):
         return None
 
 
+def _electrisim_resolve_power_station_trafos(net, trafo_dict):
+    """
+    IEC 60909 power station units: a generator can name its unit transformer ("T1") instead of
+    giving a pandapower index. The name is matched against the transformer's diagram name and
+    its user-friendly name after all elements are created, so the order of elements in the
+    payload does not matter. An unknown name leaves the generator as a stand-alone machine.
+    """
+    pending = getattr(net, '_electrisim_pending_power_station_trafo', None) or []
+    if hasattr(net, '_electrisim_pending_power_station_trafo'):
+        del net._electrisim_pending_power_station_trafo
+    if pending:
+        _electrisim_link_power_station_trafos_by_name(net, trafo_dict, pending)
+    # The unit transformer of a power station unit takes K_S / K_SO with its generator and must not
+    # also get the network-transformer factor K_T (IEC 60909-0, 6.3.3 and 6.7.1). pandapower skips
+    # K_T only for transformers flagged power_station_unit, so flag every transformer a generator
+    # names; without it the unit transformer was corrected twice.
+    if 'power_station_trafo' in net.gen.columns and len(net.trafo):
+        linked = set()
+        for v in net.gen['power_station_trafo'].tolist():
+            try:
+                if v is not None and v == v:
+                    linked.add(int(v))
+            except (TypeError, ValueError):
+                pass
+        linked &= set(int(i) for i in net.trafo.index)
+        if linked:
+            if 'power_station_unit' not in net.trafo.columns:
+                net.trafo['power_station_unit'] = False
+            for t_idx in linked:
+                net.trafo.at[t_idx, 'power_station_unit'] = True
+
+
+def _electrisim_link_power_station_trafos_by_name(net, trafo_dict, pending):
+    lookup = {str(k).strip().lower(): v for k, v in (trafo_dict or {}).items()}
+    for gen_idx, trafo_name in pending:
+        trafo_idx = lookup.get(str(trafo_name).strip().lower())
+        if trafo_idx is None or trafo_idx not in net.trafo.index:
+            print(f"Power station unit: generator {gen_idx} names transformer '{trafo_name}', "
+                  f"which is not a two-winding transformer in the diagram; it is treated as a "
+                  f"stand-alone generator.")
+            continue
+        if 'power_station_trafo' not in net.gen.columns:
+            net.gen['power_station_trafo'] = float('nan')
+        net.gen.at[gen_idx, 'power_station_trafo'] = int(trafo_idx)
+
+
 def _electrisim_finalize_pending_line_flow_shunts(net):
     """
     Line P→shunt step must be registered after all ``pp.create_line_*`` calls: ``in_data`` key order
@@ -5284,11 +5330,15 @@ def create_other_elements(in_data,net,x, Busbars):
             if _pg > 0:
                 gen_kw['pg_percent'] = _pg
             pst_raw = in_data[x].get('power_station_trafo')
+            pst_name = None
             if pst_raw is not None and str(pst_raw).strip() not in ('', 'None', 'null', 'none'):
                 try:
-                    pst_f = float(safe_float(pst_raw, 0.0))
+                    pst_f = float(str(pst_raw).strip())
                 except (TypeError, ValueError):
+                    # Not a number: the name of the unit transformer (e.g. "T1"). It is looked up
+                    # once every transformer exists (_electrisim_resolve_power_station_trafos).
                     pst_f = 0.0
+                    pst_name = str(pst_raw).strip()
                 if pst_f > 0:
                     gen_kw['power_station_trafo'] = int(pst_f)
 
@@ -5305,7 +5355,11 @@ def create_other_elements(in_data,net,x, Busbars):
             q_limits = _gen_q_limits_from_dialog(in_data[x])
             if q_limits is not None:
                 gen_kw['min_q_mvar'], gen_kw['max_q_mvar'] = q_limits
-            pp.create_gen(net, **gen_kw)
+            _gen_idx = pp.create_gen(net, **gen_kw)
+            if pst_name:
+                if not hasattr(net, '_electrisim_pending_power_station_trafo'):
+                    net._electrisim_pending_power_station_trafo = []
+                net._electrisim_pending_power_station_trafo.append((int(_gen_idx), pst_name))
             gen_idx = net.gen.index[-1]
             ansi_mt = in_data[x].get('ansi_machine_type')
             if ansi_mt and str(ansi_mt).strip().lower() not in ('', 'none', 'null'):
@@ -5513,6 +5567,20 @@ def create_other_elements(in_data,net,x, Busbars):
                 _ngr_val = safe_float(in_data[x].get(_ngr_col))
                 if _ngr_val is not None and _ngr_val != 0.0:
                     net.trafo.at[trafo_idx, _ngr_col] = _ngr_val
+            # IEC 60909 power station unit: K_S (on-load tap changer) or K_SO with the
+            # tap range p_T. Only set when the diagram gives them, so other transformers are unchanged.
+            _oltc_raw = in_data[x].get('oltc')
+            if _oltc_raw not in (None, '', 'null', 'None'):
+                if 'oltc' not in net.trafo.columns:
+                    net.trafo['oltc'] = False
+                net.trafo.at[trafo_idx, 'oltc'] = _electrisim_boolish(_oltc_raw, False)
+            _pt_raw = in_data[x].get('pt_percent')
+            if _pt_raw not in (None, '', 'null', 'None'):
+                _pt_val = safe_float(_pt_raw, None)
+                if _pt_val is not None and _pt_val > 0:
+                    if 'pt_percent' not in net.trafo.columns:
+                        net.trafo['pt_percent'] = float('nan')
+                    net.trafo.at[trafo_idx, 'pt_percent'] = _pt_val
             TrafoDict[in_data[x]['name']] = trafo_idx
             _ufn_tr = in_data[x].get('userFriendlyName')
             if _ufn_tr not in (None, '') and str(_ufn_tr) != str(in_data[x]['name']):
@@ -6442,6 +6510,7 @@ def create_other_elements(in_data,net,x, Busbars):
 
     _flush_pending_lines()
 
+    _electrisim_resolve_power_station_trafos(net, TrafoDict)
     _electrisim_finalize_pending_line_flow_shunts(net)
     _drop_dc_islands_without_converter(net)
     apply_sgen_q_capability_curves(net, in_data)
