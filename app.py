@@ -254,7 +254,24 @@ def simulation():
             _console('payload (unprintable)')
        
         Busbars = {}
-        
+
+        # Cable current rating (ampacity) per IEC 60287 / CIGRE TB 880 - no network needed
+        cable_amp_params = in_data.get('cable_ampacity_params')
+        if isinstance(cable_amp_params, dict) and cable_amp_params.get('typ') == 'CableAmpacityIEC60287':
+            import cable_ampacity_iec60287
+            user_email = cable_amp_params.get('user_email', 'unknown@user.com')
+            _console(f"=== CABLE AMPACITY (IEC 60287) REQUESTED BY USER: {user_email} ===")
+            response_data = cable_ampacity_iec60287.cable_ampacity_study(cable_amp_params)
+            accept_encoding = request.headers.get('Accept-Encoding', '')
+            if 'gzip' in accept_encoding and len(response_data) > 1024:
+                compressed = gzip.compress(response_data.encode('utf-8'))
+                response = make_response(compressed)
+                response.headers['Content-Encoding'] = 'gzip'
+                response.headers['Content-Type'] = 'application/json'
+                response.headers['Content-Length'] = len(compressed)
+                return response
+            return response_data
+
         # BESS dispatch reversal / P-step voltage screening (OpenDER + OpenDSS)
         bess_rev_params = in_data.get('bess_dispatch_reversal_params')
         if isinstance(bess_rev_params, dict) and bess_rev_params.get('typ') == 'BessDispatchReversalOpenDss':
