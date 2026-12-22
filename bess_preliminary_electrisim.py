@@ -101,18 +101,44 @@ def _storage_indices(net, storage_names):
 
 CAP_DIS_COL = 'bess_p_dis_cap'
 CAP_CHG_COL = 'bess_p_chg_cap'
+Q_HOLD_COL = 'bess_q_hold'
 
 
 def _fleet(net, storage_names):
-    """[(idx, Sn, P discharge cap, P charge cap)] when the study uses each PCS's
-    own SLD rating (_use_sld_ratings), else None (uniform wizard fleet)."""
+    """[(idx, Sn, P discharge cap, P charge cap, |Q| hold)] when the study uses
+    each PCS's own SLD rating (_use_sld_ratings), else None (uniform wizard
+    fleet). The Q hold is infinite unless _relieve_branches set one."""
     st = getattr(net, 'storage', None)
     if st is None or CAP_DIS_COL not in st.columns:
         return None
     rows = [(idx, abs(_f(st.at[idx, 'sn_mva'], 0.0)),
-             _f(st.at[idx, CAP_DIS_COL], 0.0), _f(st.at[idx, CAP_CHG_COL], 0.0))
+             _f(st.at[idx, CAP_DIS_COL], 0.0), _f(st.at[idx, CAP_CHG_COL], 0.0),
+             _f(st.at[idx, Q_HOLD_COL], math.inf) if Q_HOLD_COL in st.columns else math.inf)
             for idx in _storage_indices(net, storage_names)]
     return rows or None
+
+
+def _share_q(total, rooms, holds):
+    """Split |Q| in proportion to each unit's room, keeping units at their hold
+    while the others still have room."""
+    room_sum = sum(rooms)
+    if room_sum <= 0:
+        return [0.0] * len(rooms)
+    if all(h >= room for h, room in zip(holds, rooms)):
+        return [total / room_sum * room for room in rooms]
+    out = [0.0] * len(rooms)
+    left = total
+    # First up to the holds, then (only if the target needs it) past them.
+    for caps in ([min(h, room) for h, room in zip(holds, rooms)], rooms):
+        active = [i for i in range(len(rooms)) if caps[i] - out[i] > 1e-12]
+        while active and left > 1e-12:
+            base = sum(rooms[i] for i in active)
+            step = min([left / base] + [(caps[i] - out[i]) / rooms[i] for i in active])
+            for i in active:
+                out[i] += step * rooms[i]
+            left -= step * base
+            active = [i for i in active if caps[i] - out[i] > 1e-12]
+    return out
 
 
 def _fleet_split(rows, p_each, q_each):
@@ -121,17 +147,17 @@ def _fleet_split(rows, p_each, q_each):
     P is shared in proportion to each unit's own P limit in that direction, so
     all units reach their limit together. Q is the same fraction of every
     unit's remaining apparent power at its P, so an oversized PCS (more MVA
-    than its P limit) supplies more of the reactive power. Fleet totals stay
-    n * p_each and n * q_each.
+    than its P limit) supplies more of the reactive power. Units held back by
+    _relieve_branches stay at their hold and the others take the rest. Fleet
+    totals stay n * p_each and n * q_each.
     """
     n = len(rows)
     caps = [(r[2] if p_each < 0 else r[3]) for r in rows]
     mean_cap = sum(caps) / n
     ps = [p_each * c / mean_cap for c in caps] if mean_cap > 0 else [p_each] * n
     rooms = [math.sqrt(max(r[1] ** 2 - p ** 2, 0.0)) for r, p in zip(rows, ps)]
-    total_room = sum(rooms)
-    frac = (q_each * n / total_room) if total_room > 0 else 0.0
-    return [(r[0], p, frac * room) for r, p, room in zip(rows, ps, rooms)]
+    qs = _share_q(abs(q_each) * n, rooms, [r[4] for r in rows])
+    return [(r[0], p, math.copysign(q, q_each)) for r, p, q in zip(rows, ps, qs)]
 
 
 def _fleet_p_limits(rows):
@@ -415,6 +441,111 @@ def _solve_poc_target(net, params, target_p_mw, target_q_mvar, max_iter=25, tol=
         'rating_clamped': clamped,
         'clamp_reason': clamp_reason,
         'iterations': i + 1,
+    }
+
+
+def _branch_units(net, params):
+    """PCS behind each cable and transformer that carries only part of the fleet."""
+    names = _technical_names(net, net.storage, params.get('storageNames') or [])
+    ext_idx = _find_ext_grid_idx(net, params['extGridName'])
+    if ext_idx is None or len(names) < 2:
+        return {}
+    unit_bus = {str(net.storage.at[i, 'name']): int(net.storage.at[i, 'bus'])
+                for i in _storage_indices(net, names)}
+    found = gc_pq.branch_units(net, unit_bus, net.ext_grid.at[ext_idx, 'bus'])
+    return {b: units for b, units in found.items() if len(units) < len(unit_bus)}
+
+
+def _relieve_branches(net, params, case_def, solve, vmin_pu, vmax_pu):
+    """Move reactive power off overloaded string transformers and cables onto
+    PCS whose own branch still has room (Run Study on SLD as drawn).
+
+    The POC target and the P split stay as they are. A shift is kept only if it
+    lowers the overload, overloads nothing else and makes no bus voltage
+    violation worse; only the Q needed to reach the limit is moved. Returns (net, solve, info); info is None when nothing was
+    overloaded or there is nowhere to move Q.
+    """
+    from copy import deepcopy
+    names = params.get('storageNames') or []
+    limit = _f(params.get('max_loading_percent'), 100)
+    poc_idx = _find_bus_idx(net, params['pocBusName'])
+    ext_idx = _find_ext_grid_idx(net, params['extGridName'])
+    target_p, target_q = _f(case_def.get('target_p_mw')), _f(case_def.get('target_q_mvar'))
+
+    def _state(n):
+        over = {}
+        for table in ('line', 'trafo', 'trafo3w'):
+            res = getattr(n, f'res_{table}', None)
+            if res is not None and not res.empty:
+                over.update({(table, i): lp - limit for i, lp in res['loading_percent'].items() if lp > limit})
+        volt = sum(max(vmin_pu - v['vm_pu'], v['vm_pu'] - vmax_pu)
+                   for v in _voltage_violations(n, vmin_pu, vmax_pu))
+        p, q = _poc_exchange(n, poc_idx, ext_idx)
+        return over, volt, abs(p - target_p) + abs(q - target_q)
+
+    over0, volt0, err0 = _state(net)
+    branches = _branch_units(net, params) if over0 else {}
+    if not branches:
+        return net, solve, None
+    idx_of = {str(net.storage.at[i, 'name']): i for i in _storage_indices(net, names)}
+    best, best_solve, best_over = net, solve, over0
+    voltage_hit = False
+    trial = deepcopy(net)
+    last = {}  # held branch -> (|Q|, loading) of the previous pass
+    for _ in range(10):
+        holds = {}
+        settled = True
+        st = trial.storage
+        for branch, units in branches.items():
+            table, idx = branch
+            loading = float(getattr(trial, f'res_{table}').at[idx, 'loading_percent'])
+            if branch not in last and not loading > limit:
+                continue
+            p = sum(float(st.at[idx_of[n], 'p_mw']) for n in units)
+            q = abs(sum(float(st.at[idx_of[n], 'q_mvar']) for n in units))
+            # Loading per Mvar: measured on the last step, since it also depends
+            # on the voltage; from the apparent power on the first one.
+            slope = loading * q / max(p ** 2 + q ** 2, 1e-9)
+            if branch in last and abs(q - last[branch][0]) > 1e-6:
+                measured = (loading - last[branch][1]) / (q - last[branch][0])
+                slope = measured if measured > 1e-6 else slope
+            last[branch] = (q, loading)
+            goal = limit - 0.01
+            allowed = max(0.0, q + (goal - loading) / slope) if slope > 1e-6 else 0.0
+            settled = settled and (abs(loading - goal) < 0.01 or abs(allowed - q) < 1e-4)
+            rooms = {n: math.sqrt(max(float(st.at[idx_of[n], 'sn_mva']) ** 2
+                                      - float(st.at[idx_of[n], 'p_mw']) ** 2, 0.0)) for n in units}
+            total = sum(rooms.values()) or 1.0
+            for n, room in rooms.items():
+                holds[n] = min(allowed * room / total, holds.get(n, math.inf))
+        if settled:
+            break
+        st[Q_HOLD_COL] = math.inf
+        for n, hold in holds.items():
+            st.at[idx_of[n], Q_HOLD_COL] = hold
+        trial_solve = _solve_poc_target(trial, params, target_p, target_q)
+        if not trial_solve.get('converged'):
+            break
+        over, volt, err = _state(trial)
+        # Once cleared, a later pass sits closer to the limit and moves less Q.
+        better = set(over) <= set(over0) and (
+            not over or sum(over.values()) < sum(best_over.values()) - 1e-6)
+        if better and err <= err0 + 2e-3:
+            if volt > volt0 + 1e-6:
+                voltage_hit = True
+            else:
+                best, best_solve, best_over = deepcopy(trial), trial_solve, over
+    blocked = 'voltage' if voltage_hit and best_over else None
+    if best is net:
+        return net, solve, ({'applied': False, 'blocked_by': blocked} if blocked else None)
+    moved = {n: abs(float(best.storage.at[i, 'q_mvar'])) - abs(float(net.storage.at[i, 'q_mvar']))
+             for n, i in idx_of.items()}
+    return best, best_solve, {
+        'applied': True,
+        'moved_mvar': sum(d for d in moved.values() if d > 0),
+        'to_units': [_display_name(net, n) for n, d in moved.items() if d > 1e-3],
+        'overload_cleared': not best_over,
+        'blocked_by': blocked,
     }
 
 
@@ -1031,6 +1162,7 @@ def _run_named_case(base_net, params, case_def):
     _ensure_oltc(net, params)
     is_target = 'target_p_mw' in case_def
     solve = None
+    q_shift = None
 
     if is_target:
         solve = _solve_poc_target(
@@ -1039,6 +1171,11 @@ def _run_named_case(base_net, params, case_def):
             _f(case_def.get('target_q_mvar')),
         )
         converged = bool(solve.get('converged'))
+        if converged and _fleet(net, params.get('storageNames') or []):
+            net, solve, q_shift = _relieve_branches(
+                net, params, case_def, solve,
+                _f(case_def.get('vmin_pu', params.get('vmin_pu')), 0.90),
+                _f(case_def.get('vmax_pu', params.get('vmax_pu')), 1.10))
     else:
         _set_storage_dispatch(
             net,
@@ -1109,6 +1246,8 @@ def _run_named_case(base_net, params, case_def):
             'pcs_p_each_mw': solve.get('p_each'),
             'pcs_q_each_mvar': solve.get('q_each'),
         })
+        if q_shift:
+            result['q_redispatch'] = q_shift
         result['pass'] = result['pass'] and target_met
         if not target_met and solve.get('rating_clamped'):
             lim = result.get('limiting_element') or {}
@@ -1642,6 +1781,9 @@ def _run_pq_envelope(net, params, in_data, progress_cb=None):
         'p_discharge_max_mw': cap_dis,
         'p_charge_max_mw': cap_chg,
         'storage_p_caps_mw': _unit_p_caps(net, params, storage_names),
+        # As drawn, strings differ: one full transformer must not stop the rest.
+        'branch_units': _branch_units(net, params) if _fleet(net, storage_names) else None,
+        'branch_vband': (_f(params.get('vmin_pu'), 0.90), _f(params.get('vmax_pu'), 1.10)),
         '_progress_callback': progress_cb,
         '_cancel_event': params.get('_cancel_event'),
     }
