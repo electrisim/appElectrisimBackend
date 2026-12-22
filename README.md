@@ -44,6 +44,7 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | BESS Dispatch Reversal (IEEE 1547 inverter) | OpenDSS + EPRI OpenDER | `opender_electrisim.py` |
 | | Cable Current Rating (ampacity of HV, MV and HVDC cables, single or parallel circuits; buried, in ducts, in air, in troughs or in landfall HDD bores; verified against every CIGRE TB 880 worked example) | IEC 60287-1-1 / 60287-2-1, CIGRE TB 880 | `cable_ampacity_iec60287.py`, `cable_ampacity_tb880_cases.py` |
 | | Grid-Forming STATCOM Sizing (converter rating and supercapacitor bank) | pandapower | `grid_forming_statcom_electrisim.py` |
+| | Array Cable Layout of an offshore wind farm (Map Editor: radial strings, branches or rings; exclusion zones, several substations, cable types, losses; needs Python 3.11 or a separate environment, see the head of `array_cables_electrisim.py`) | [OptiWindNet](https://github.com/DTUWindEnergy/OptiWindNet) (DTU Wind) | `array_cables_electrisim.py`, `array_cables_worker.py` |
 | | Data Center Site Screening (MW sweep, headroom, N-1, N-1-1) | pandapower | `data_center_site_screening_electrisim.py` |
 | | Economic Analysis | pandapower | `pandapower_electrisim.py` |
 
@@ -61,6 +62,7 @@ Also supported:
 | Power flow / short circuit | [pandapower](https://pandapower.readthedocs.io/) 3.3.2, [lightsim2grid](https://github.com/Grid2Op/lightsim2grid) 1.0.0, numba |
 | Distribution / harmonics | [OpenDSSDirect.py](https://github.com/dss-extensions/OpenDSSDirect.py) |
 | Dynamics | [ANDES](https://github.com/CURENT/andes) |
+| Wind farm cable layout | [OptiWindNet](https://optiwindnet.readthedocs.io) 0.3.2 |
 | Inverter models | [EPRI OpenDER](https://github.com/epri-dev/OpenDER) |
 | Arc flash | arcflash-calc, pint |
 | Numerics | NumPy, pandas, matplotlib |
