@@ -495,6 +495,78 @@ def test_sld_ratings_reject_pcs_without_rating():
     assert 'BESS_2' in res.get('error', ''), res
 
 
+def _oversized_pcs_net():
+    """Two 3.3 MVA PCS and PCS_13 at twice the MVA but the same 3.125 MW P limit
+    (one battery container split over two PCS). PCS_13 has only Max Active
+    Power entered, as in the PCS dialog, and Min Active Power left at 0."""
+    net = pp.create_empty_network(f_hz=50)
+    b_hv = pp.create_bus(net, vn_kv=132, name='POC_HV')
+    b_mv = pp.create_bus(net, vn_kv=33, name='MV_Collection')
+    pp.create_ext_grid(net, bus=b_hv, vm_pu=1.0, name='Grid')
+    pp.create_transformer_from_parameters(
+        net, hv_bus=b_hv, lv_bus=b_mv, sn_mva=30, vn_hv_kv=132, vn_lv_kv=33,
+        vk_percent=10, vkr_percent=0.4, pfe_kw=0, i0_percent=0, name='POC_Transformer')
+    for name, sn, pmax, pmin in (('PCS_1', 3.3, 3.125, -3.125), ('PCS_2', 3.3, 3.125, -3.125),
+                                 ('PCS_13', 6.6, 3.125, 0.0)):
+        b_lv = pp.create_bus(net, vn_kv=0.69, name=f'LV_{name}')
+        pp.create_transformer_from_parameters(
+            net, hv_bus=b_mv, lv_bus=b_lv, sn_mva=8, vn_hv_kv=33, vn_lv_kv=0.69,
+            vk_percent=6, vkr_percent=0.5, pfe_kw=0, i0_percent=0, name=f'Trafo_{name}')
+        pp.create_storage(net, bus=b_lv, p_mw=0, q_mvar=0, sn_mva=sn, max_e_mwh=12,
+                          max_p_mw=pmax, min_p_mw=pmin, name=name)
+    return net
+
+
+def _oversized_pcs_racks():
+    return {
+        n: {'battery_id': f'cell-batt-{k}', 'battery_name': f'Battery_{k}',
+            'dc_bus_id': f'cell-dc-{k}', 'dc_bus_name': f'DC_Bus_{k}', 'pmax_mw': 3.125}
+        for n, k in (('PCS_1', 1), ('PCS_2', 2), ('PCS_13', 13))
+    }
+
+
+def test_sld_ratings_oversized_pcs_keeps_its_p_limit():
+    """A PCS with more MVA than its P limit must not take a bigger P share:
+    P is shared by P limit, the extra MVA goes to reactive power."""
+    net = _oversized_pcs_net()
+    params = _base_params(
+        storageNames=['PCS_1', 'PCS_2', 'PCS_13'], storageSnMva=99, pMaxDischarge_MW=99,
+        pMaxCharge_MW=99, pocP_MW=9, useSldRatings=True, sldDcRacks=_oversized_pcs_racks())
+    res = json.loads(bess_prelim.bess_preliminary_study(net, params))
+    assert 'error' not in res, res
+    out = res['bess_preliminary_results']
+    units = {u['name']: u for u in out['params']['sld_units']}
+    # Only Max Active Power entered: it applies to discharge too (as the PCS curve shows).
+    assert units['PCS_13']['p_discharge_mw'] == pytest.approx(3.125)
+    assert units['PCS_13']['battery_dc_pmax_mw'] == pytest.approx(3.125)
+    assert out['params']['pMaxDischarge_MW'] == pytest.approx(3.125)
+
+    cases = {c['name']: c for c in out['named_cases']}
+    for name in ('Unom_Rated_Discharge', 'Unom_Export_Capacitive', 'Umin_Export_Capacitive'):
+        stor = {e['name']: e for e in cases[name]['elements'] if e.get('type') == 'storage'}
+        for e in stor.values():
+            assert abs(e['p_mw']) <= 3.125 + 1e-6, (name, e)
+            assert e['loading_percent'] <= 100.0 + 1e-6, (name, e)
+        assert stor['PCS_13']['p_mw'] == pytest.approx(stor['PCS_1']['p_mw'], rel=1e-6), name
+
+    # The extra MVA of PCS_13 supplies most of the reactive power.
+    stor = {e['name']: e for e in cases['Unom_Export_Capacitive']['elements']
+            if e.get('type') == 'storage'}
+    assert abs(stor['PCS_13']['q_mvar']) > 2 * abs(stor['PCS_1']['q_mvar']), stor
+
+    # Each battery row is paired with the PCS it is wired to, by cell id.
+    batt = {e['paired_storage']: e for e in cases['Unom_Rated_Discharge']['elements']
+            if e.get('type') == 'battery_dc'}
+    assert set(batt) == {'PCS_1', 'PCS_2', 'PCS_13'}
+    b13 = batt['PCS_13']
+    assert b13['id'] == 'cell-batt-13' and b13['dc_bus_id'] == 'cell-dc-13'
+    assert b13['name'] == 'Battery_13' and b13['pmax_mw'] == 3.125
+    p13 = next(e for e in cases['Unom_Rated_Discharge']['elements'] if e.get('name') == 'PCS_13')
+    assert b13['p_dc_mw'] == pytest.approx(abs(p13['p_mw']))
+    assert b13['loading_percent'] <= 100.0 + 1e-6
+    assert out['pq_envelope']['plant_p_discharge_mw'] == pytest.approx(9.375)
+
+
 def test_out_of_service_transformer_does_not_break_loadings():
     net = _two_unit_bess_net()
     t2 = pp.get_element_index(net, 'trafo', 'MV_LV_Trafo_2')
