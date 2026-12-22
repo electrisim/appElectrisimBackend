@@ -1426,7 +1426,8 @@ def _q_at_rated_p(curve, pn=None):
 
 def _assess_uq_at_rated_p(envelope, params=None):
     """Whether plant Q at full active power — rated discharge and rated charge —
-    covers the required |Q|/Pn over Umin–Umax."""
+    covers the required |Q|/Pn over Umin–Umax. A direction in which the PCS
+    fleet cannot deliver Pn does not cover it, whatever Q is left at lower P."""
     if not isinstance(envelope, dict) or envelope.get('error'):
         return None
     params = params or {}
@@ -1435,6 +1436,7 @@ def _assess_uq_at_rated_p(envelope, params=None):
     pn, q_req, q_over = _requirement_pn_q(envelope, params)
     if pn <= 0 or q_over <= 0:
         return None
+    reach_dis, reach_chg = _fleet_reaches_pn(envelope, pn)
     # 0.5 % of Pn on the Q/Pn axis (~0.25 Mvar at 50 MW); also 2 % of required Q.
     tol_pu = 0.005
     points = []
@@ -1468,9 +1470,9 @@ def _assess_uq_at_rated_p(envelope, params=None):
         qmin_pu = (qmin / pn) if qmin is not None else None
         qmax_chg_pu = (qmax_chg / pn) if qmax_chg is not None else None
         qmin_chg_pu = (qmin_chg / pn) if qmin_chg is not None else None
-        covers = _covers(qmax_pu, qmin_pu)
-        has_charge = qmax_chg_pu is not None and qmin_chg_pu is not None
-        covers_charge = _covers(qmax_chg_pu, qmin_chg_pu) if has_charge else None
+        covers = reach_dis and _covers(qmax_pu, qmin_pu)
+        has_charge = not reach_chg or (qmax_chg_pu is not None and qmin_chg_pu is not None)
+        covers_charge = (reach_chg and _covers(qmax_chg_pu, qmin_chg_pu)) if has_charge else None
         if in_band:
             any_in_band = True
             if not covers:
@@ -1502,6 +1504,8 @@ def _assess_uq_at_rated_p(envelope, params=None):
         'compliant_discharge': bool(overall),
         'compliant_charge': bool(overall_charge) if any_charge else None,
         'has_charge': any_charge,
+        'p_discharge_reached': reach_dis,
+        'p_charge_reached': reach_chg,
         'q_req_mvar': q_req,
         'q_over_pn': q_over,
         'pn_mw': pn,
@@ -1527,30 +1531,45 @@ def _relabel_envelope_limiters(net, results):
                     lim['name'] = _display_name(net, lim['name'])
 
 
-def _plant_p_capability(net, params, storage_names):
-    """Plant dispatch P the PCS fleet can hold, per direction (MW, magnitudes).
+def _unit_p_caps(net, params, storage_names):
+    """{technical name: (P discharge, P charge)} each PCS can hold (MW, magnitudes).
 
     Each unit is limited by the tighter of its MVA rating and its P limit
     (PCS Pmax, or Battery DC Pmax when that is smaller).
     """
-    p_dis_unit, p_chg_unit = _unit_p_limits(params)
-    idxs = _storage_indices(net, storage_names)
-    if not idxs:
-        return 0.0, 0.0
-    cap_dis = cap_chg = 0.0
     rows = _fleet(net, storage_names)
     if rows:
-        return sum(r[2] for r in rows), sum(r[3] for r in rows)
-    for idx in idxs:
+        return {str(net.storage.at[r[0], 'name']): (r[2], r[3]) for r in rows}
+    p_dis_unit, p_chg_unit = _unit_p_limits(params)
+    caps = {}
+    for idx in _storage_indices(net, storage_names):
         try:
             sn = abs(_f(net.storage.at[idx, 'sn_mva'], 0.0))
         except Exception:
             sn = 0.0
         if sn <= 0:
             sn = max(p_dis_unit, p_chg_unit)
-        cap_dis += min(sn, p_dis_unit)
-        cap_chg += min(sn, p_chg_unit)
-    return cap_dis, cap_chg
+        caps[str(net.storage.at[idx, 'name'])] = (min(sn, p_dis_unit), min(sn, p_chg_unit))
+    return caps
+
+
+def _plant_p_capability(net, params, storage_names):
+    """Plant dispatch P the PCS fleet can hold, per direction (MW, magnitudes)."""
+    caps = _unit_p_caps(net, params, storage_names).values()
+    return sum(c[0] for c in caps), sum(c[1] for c in caps)
+
+
+def _fleet_reaches_pn(envelope, pn):
+    """(discharge, charge): can the PCS fleet dispatch the contracted Pn at all?
+
+    Judged on dispatch P, so losses up to the POC do not count as a shortfall.
+    True when the envelope does not state the fleet's P limit.
+    """
+    out = []
+    for key in ('plant_p_discharge_mw', 'plant_p_charge_mw'):
+        cap = envelope.get(key)
+        out.append(cap is None or abs(_f(cap, 0.0)) >= abs(pn) * 0.995)
+    return tuple(out)
 
 
 def _envelope_closing_points(pn, cap_discharge, cap_charge, n_points=3):
@@ -1581,6 +1600,7 @@ def _run_pq_envelope(net, params, in_data, progress_cb=None):
         return {'error': 'No Storage/PCS units from the wizard were found in the network.'}
     n_units = len(storage_names)
     pn = _poc_pn({**params, 'storageNames': requested or storage_names})
+    cap_dis, cap_chg = _plant_p_capability(net, params, storage_names)
     req = _storage_pq_requirement(pn, _f(params.get('powerFactor'), 0.95))
     v_keys = [
         f"{_f(params.get('umin_pu'), 0.95):.4f}",
@@ -1616,7 +1636,12 @@ def _run_pq_envelope(net, params, in_data, progress_cb=None):
         'scale_requirement_to_pcc': False,
         # Carry the sweep past Pn up to the PCS P limit so the Qmax and Qmin
         # branches meet instead of leaving the envelope open at ±Pn.
-        'extra_p_mw': _envelope_closing_points(pn, *_plant_p_capability(net, params, storage_names)),
+        'extra_p_mw': _envelope_closing_points(pn, cap_dis, cap_chg),
+        # When the fleet cannot deliver Pn the sweep ends at its own P limit,
+        # and every PCS stays within its limit at every point.
+        'p_discharge_max_mw': cap_dis,
+        'p_charge_max_mw': cap_chg,
+        'storage_p_caps_mw': _unit_p_caps(net, params, storage_names),
         '_progress_callback': progress_cb,
         '_cancel_event': params.get('_cancel_event'),
     }
@@ -1627,7 +1652,6 @@ def _run_pq_envelope(net, params, in_data, progress_cb=None):
             return {'error': parsed.get('error')}
         results = parsed.get('grid_code_pq_results') or parsed
         _relabel_envelope_limiters(net, results)
-        cap_dis, cap_chg = _plant_p_capability(net, params, storage_names)
         results['plant_p_discharge_mw'] = round(cap_dis, 4)
         results['plant_p_charge_mw'] = round(cap_chg, 4)
         uq = _assess_uq_at_rated_p(results, params)

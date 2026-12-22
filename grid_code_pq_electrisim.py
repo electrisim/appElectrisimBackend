@@ -806,11 +806,18 @@ def _pq_set_gen_pq(net, g, p_gen, q_mvar):
         net.sgen.at[g['idx'], 'q_mvar'] = float(q_mvar)
 
 
+def _pq_unit_p_weight(g, p_val):
+    """Weight of one unit in the plant P split: its own P limit in the
+    direction of p_val when the caller supplied one, else its rated P."""
+    cap = g.get('p_discharge_cap_mw') if float(p_val) >= 0 else g.get('p_charge_cap_mw')
+    return float(g['p_rated_mw'] if cap is None else cap)
+
+
 def _pq_dispatch_p(net, gen_info, p_val, exclude_names):
     """Scale P across selected sgens or storage; excluded units keep diagram P."""
     exclude = set(exclude_names or [])
     scale = [g for g in gen_info if g.get('name') not in exclude]
-    total = sum(float(g['p_rated_mw']) for g in scale) or 0.0
+    total = sum(_pq_unit_p_weight(g, p_val) for g in scale) or 0.0
     for g in gen_info:
         idx = g['idx']
         if g.get('name') in exclude:
@@ -818,7 +825,7 @@ def _pq_dispatch_p(net, gen_info, p_val, exclude_names):
         if total <= 0:
             p_set = 0.0
         else:
-            share = float(g['p_rated_mw']) / total
+            share = _pq_unit_p_weight(g, p_val) / total
             p_set = float(p_val) * share
         if g.get('type') == 'storage':
             # POC export (+) → storage discharge (p_mw < 0)
@@ -831,7 +838,7 @@ def _pq_plant_q_caps(net, gen_info, p_val, q_mode, exclude_names, in_data=None):
     """Plant Qmax / Qmin magnitudes at this P (positive numbers)."""
     exclude = set(exclude_names or [])
     scale = [g for g in gen_info if g.get('name') not in exclude]
-    total = sum(float(g['p_rated_mw']) for g in scale) or 0.0
+    total = sum(_pq_unit_p_weight(g, p_val) for g in scale) or 0.0
     q_pos = 0.0
     q_neg = 0.0
     for g in gen_info:
@@ -840,7 +847,7 @@ def _pq_plant_q_caps(net, gen_info, p_val, q_mode, exclude_names, in_data=None):
         elif total <= 0:
             p_gen = 0.0
         else:
-            p_gen = float(p_val) * (float(g['p_rated_mw']) / total)
+            p_gen = float(p_val) * (_pq_unit_p_weight(g, p_val) / total)
         if g.get('type') == 'storage':
             el = _pq_storage_element_data(in_data, g.get('name'))
             qp, qn = _pq_storage_q_caps(net, g['idx'], abs(p_gen), g['sn_mva'], q_mode, el)
@@ -1314,7 +1321,7 @@ def _pq_settle_and_freeze_taps(base_net, ctx, p_val, tap_bound):
 def _pq_apply_local_q(net, gen_info, p_val, q_mode, direction, frac, exclude_names, in_data=None):
     exclude = set(exclude_names or [])
     scale = [g for g in gen_info if g.get('name') not in exclude]
-    total = sum(float(g['p_rated_mw']) for g in scale) or 0.0
+    total = sum(_pq_unit_p_weight(g, p_val) for g in scale) or 0.0
     sign = 1.0 if direction == 'max' else -1.0
     for g in gen_info:
         if g.get('name') in exclude:
@@ -1322,7 +1329,7 @@ def _pq_apply_local_q(net, gen_info, p_val, q_mode, direction, frac, exclude_nam
         elif total <= 0:
             p_gen = 0.0
         else:
-            p_gen = float(p_val) * (float(g['p_rated_mw']) / total)
+            p_gen = float(p_val) * (_pq_unit_p_weight(g, p_val) / total)
         if g.get('type') == 'storage':
             el = _pq_storage_element_data(in_data, g.get('name'))
             q_pos, q_neg = _pq_storage_q_caps(net, g['idx'], abs(p_gen), g['sn_mva'], q_mode, el)
@@ -2096,6 +2103,24 @@ def _pq_merge_extra_p(p_points, extra_p_mw):
         seen.add(key)
         out.append(float(p))
     return out
+
+
+def _pq_limit_p(p_points, p_discharge_max=None, p_charge_max=None):
+    """Stop the sweep at the P the units can deliver together (MW magnitudes).
+
+    Points past a limit are dropped and the limit itself becomes the end point
+    on that side. None leaves that side as it is.
+    """
+    out = [float(p) for p in p_points or []]
+    for cap, sign in ((p_discharge_max, 1.0), (p_charge_max, -1.0)):
+        if cap is None:
+            continue
+        cap = abs(float(cap))
+        kept = [p for p in out if p * sign <= cap + 1e-6]
+        if len(kept) < len(out) and not any(abs(p - sign * cap) <= 1e-6 for p in kept):
+            kept.append(sign * cap)
+        out = kept
+    return sorted(out)
 
 
 def _pq_check_compliance(p_max_result, q_max_result, p_min_result, q_min_result, v_req):
@@ -3060,6 +3085,11 @@ def grid_code_pq_capability(net, pq_params, in_data=None):
                 'p_rated_mw': p_rated,
                 'sn_mva': sn_f if sn_f > 0 else p_rated,
             })
+        # Per-unit P limits by direction {technical name: (discharge, charge)}.
+        p_caps = pq_params.get('storage_p_caps_mw') or {}
+        for g in gen_info:
+            if g['type'] == 'storage' and str(g['name']) in p_caps:
+                g['p_discharge_cap_mw'], g['p_charge_cap_mw'] = p_caps[str(g['name'])]
         total_installed_mw = sum(g['p_rated_mw'] for g in gen_info)
         if total_installed_mw <= 0:
             return json.dumps(
@@ -3088,6 +3118,8 @@ def grid_code_pq_capability(net, pq_params, in_data=None):
             int(pq_params.get('i_op_range') or 0),
         )
         p_points = _pq_merge_extra_p(p_points, pq_params.get('extra_p_mw'))
+        p_points = _pq_limit_p(
+            p_points, pq_params.get('p_discharge_max_mw'), pq_params.get('p_charge_max_mw'))
         q_step_pct = abs(_pq_float(pq_params.get('q_step_pct'), 0.5))
         q_step_mw = (q_step_pct / 100.0) * pn
 

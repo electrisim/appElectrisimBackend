@@ -629,6 +629,56 @@ def test_battery_dc_pmax_caps_envelope_plant_p():
     assert extra and max(extra) == pytest.approx(1.5), extra
 
 
+def _envelope_unit_p(env, name):
+    """Every stored P of one PCS over the P/Q chart points (storage sign)."""
+    return [st['p_mw'] for sides in env['point_loadflows'].values() for side in sides.values()
+            for lf in side.values() for st in lf['storages'] if st['name'] == name]
+
+
+def test_envelope_stops_at_fleet_p_limit_below_pn():
+    """2 x 8 MW cannot deliver a 24 MW POC target: the P/Q chart ends at 16 MW
+    and U-Q at full P is not compliant, however much Q is left there."""
+    net = _two_unit_bess_net()
+    res = json.loads(bess_prelim.bess_preliminary_study(net, _base_params(
+        storageNames=['BESS_1', 'BESS_2'], pocP_MW=24)))['bess_preliminary_results']
+    env = res['pq_envelope']
+    for key, c in env['curves'].items():
+        assert 15.0 < max(c['p_mw']) <= 16.0 + 1e-3, (key, c['p_mw'])
+        assert -17.0 < min(c['p_mw']) <= -16.0 + 1e-3, (key, c['p_mw'])
+    for name in ('BESS_1', 'BESS_2'):
+        ps = _envelope_unit_p(env, name)
+        assert ps and max(abs(p) for p in ps) == pytest.approx(8.0), ps
+    uq = env['uq_at_rated_p']
+    assert uq['p_discharge_reached'] is False and uq['p_charge_reached'] is False, uq
+    assert uq['compliant'] is False and uq['compliant_charge'] is False, uq
+    assert not any(env['compliance'].values()), env['compliance']
+
+
+def test_envelope_respects_each_pcs_limit_per_direction():
+    """As-drawn PCS with different discharge and charge limits stay within
+    their own limit at every P/Q chart point."""
+    net = _oversized_pcs_net()
+    idx = pp.get_element_index(net, 'storage', 'PCS_13')
+    net.storage.at[idx, 'min_p_mw'] = -3.0  # discharge
+    net.storage.at[idx, 'max_p_mw'] = 1.0   # charge
+    names = ['PCS_1', 'PCS_2', 'PCS_13']
+    env = json.loads(bess_prelim.bess_preliminary_study(net, _base_params(
+        storageNames=names, pocP_MW=12, useSldRatings=True)))['bess_preliminary_results']['pq_envelope']
+    assert env['plant_p_discharge_mw'] == pytest.approx(9.25)
+    assert env['plant_p_charge_mw'] == pytest.approx(7.25)
+    for name, dis, chg in (('PCS_1', 3.125, 3.125), ('PCS_2', 3.125, 3.125), ('PCS_13', 3.0, 1.0)):
+        ps = _envelope_unit_p(env, name)
+        assert min(ps) == pytest.approx(-dis) and max(ps) == pytest.approx(chg), (name, ps)
+
+
+def test_limit_p_keeps_a_reachable_sweep_unchanged():
+    pts = [-10.0, -5.0, 0.0, 5.0, 10.0]
+    assert gc_pq._pq_limit_p(pts, 10.0, 12.0) == pts
+    assert gc_pq._pq_limit_p(pts) == pts
+    assert gc_pq._pq_limit_p(pts, 7.0, 5.0) == [-5.0, 0.0, 5.0, 7.0]
+    assert gc_pq._pq_limit_p(pts, 10.0, 0.0) == [0.0, 5.0, 10.0]
+
+
 def test_uq_at_full_p_pass_and_fail():
     """U–Q covers the required |Q|/Pn at every inner-band voltage, at full
     discharge and at full charge."""
