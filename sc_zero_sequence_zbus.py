@@ -76,12 +76,24 @@ def electrisim_calc_zbus(net, ppci):
     ppci["internal"]["Zbus"] = zbus
 
 
+# A study that needs the impedance matrices themselves (Data Center Load Loss) puts a list under
+# this key of its net; calc_sc clears its own copies when it ends.
+KEEP_ZBUS_KEY = "_electrisim_keep_zbus"
+
+
+def _calc_zbus_and_keep(net, ppci):
+    electrisim_calc_zbus(net, ppci)
+    kept = net[KEEP_ZBUS_KEY] if KEEP_ZBUS_KEY in net else None
+    if isinstance(kept, list):
+        kept.append(ppci["internal"]["Zbus"])
+
+
 def install():
     """Use electrisim_calc_zbus in pandapower's calc_sc for this process."""
     import importlib
 
     calc_sc_module = importlib.import_module("pandapower.shortcircuit.calc_sc")
-    calc_sc_module._calc_zbus = electrisim_calc_zbus
+    calc_sc_module._calc_zbus = _calc_zbus_and_keep
 
 
 def export_lines():
