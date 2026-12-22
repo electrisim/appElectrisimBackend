@@ -671,6 +671,78 @@ def test_envelope_respects_each_pcs_limit_per_direction():
         assert min(ps) == pytest.approx(-dis) and max(ps) == pytest.approx(chg), (name, ps)
 
 
+def _uneven_strings_study(vmin_pu, **over):
+    """Two strings with two PCS on a 6.9 MVA transformer, and PCS_5 (twice the
+    MVA, same P limit) alone on a third one, at a low grid voltage."""
+    net = pp.create_empty_network(f_hz=50)
+    hv = pp.create_bus(net, vn_kv=20, name='POC_HV')
+    pp.create_ext_grid(net, bus=hv, vm_pu=1.0, name='Grid')
+    units = {1: ('PCS_1', 'PCS_2'), 2: ('PCS_3', 'PCS_4'), 3: ('PCS_5',)}
+    for k, names in units.items():
+        lv = pp.create_bus(net, vn_kv=0.69, name=f'LV_{k}')
+        pp.create_transformer_from_parameters(
+            net, hv_bus=hv, lv_bus=lv, sn_mva=6.9, vn_hv_kv=20, vn_lv_kv=0.69,
+            vk_percent=9, vkr_percent=0.6, pfe_kw=5, i0_percent=0.1, name=f'Trafo_{k}')
+        for name in names:
+            pp.create_storage(net, bus=lv, p_mw=0, q_mvar=0, max_e_mwh=10, name=name,
+                              sn_mva=6.4 if name == 'PCS_5' else 3.2, max_p_mw=3.125, min_p_mw=-3.125)
+    out = json.loads(bess_prelim.bess_preliminary_study(net, _base_params(**{**dict(
+        storageNames=[n for v in units.values() for n in v], pocP_MW=15.3, powerFactor=0.95,
+        umin_pu=0.9, umax_pu=1.1, vmin_pu=vmin_pu, vmax_pu=1.15, useSldRatings=True), **over})))
+    return out['bess_preliminary_results']
+
+
+def _case_state(res, name):
+    c = next(c for c in res['named_cases'] if c['name'] == name)
+    return c, {e['name']: e for e in c['elements']}, {b['name']: b['vm_pu'] for b in c['voltage_profile']}
+
+
+def test_q_moves_from_full_string_transformers_to_one_with_room():
+    res = _uneven_strings_study(vmin_pu=0.80)
+    c, el, _v = _case_state(res, 'Umin_Export_Inductive')
+    assert c['q_redispatch']['applied'] and c['q_redispatch']['overload_cleared'], c['q_redispatch']
+    assert c['q_redispatch']['to_units'] == ['PCS_5'], c['q_redispatch']
+    assert c['target_met'] and c['pass'], c
+    # Only as much as needed: the strings end at their limit, not below it.
+    for k in (1, 2):
+        assert 99.9 < el[f'Trafo_{k}']['loading_percent'] <= 100.0, el[f'Trafo_{k}']
+    assert el['Trafo_3']['loading_percent'] < 100.0, el['Trafo_3']
+    ps = [el[f'PCS_{i}']['p_mw'] for i in range(1, 6)]
+    assert max(ps) - min(ps) < 1e-6, ps
+    # Nothing overloaded: the plain split stays.
+    assert 'q_redispatch' not in _case_state(res, 'Unom_Export_Inductive')[0]
+
+
+def test_q_shift_is_refused_when_it_breaks_the_voltage_band():
+    res = _uneven_strings_study(vmin_pu=0.865)
+    c, el, volts = _case_state(res, 'Umin_Export_Inductive')
+    assert c['q_redispatch'] == {'applied': False, 'blocked_by': 'voltage'}, c['q_redispatch']
+    assert el['Trafo_1']['loading_percent'] > 100.0 and min(volts.values()) >= 0.865, volts
+
+
+def test_envelope_goes_on_with_strings_that_have_room(monkeypatch):
+    """One full string transformer no longer stops Q of the whole plant, unless
+    the voltage band does."""
+    def _qmin(vmin):
+        curve = _uneven_strings_study(vmin_pu=vmin)['pq_envelope']['curves']['0.9000']
+        i = min(range(len(curve['p_mw'])), key=lambda k: abs(curve["p_mw"][k] - 15.3))
+        return curve['q_min_mvar'][i]
+    wide, tight = _qmin(0.80), _qmin(0.88)
+    monkeypatch.setattr(bess_prelim, '_branch_units', lambda net, params: {})
+    common = _qmin(0.80)
+    assert wide < common - 0.5, (wide, common)
+    assert wide < tight <= common + 1e-6, (wide, tight, common)
+
+
+def test_branch_units_finds_units_behind_each_branch():
+    net = _oversized_pcs_net()
+    buses = {str(net.storage.at[i, 'name']): int(net.storage.at[i, 'bus']) for i in net.storage.index}
+    by_name = {net.trafo.at[i, 'name']: units for (_t, i), units in
+               gc_pq.branch_units(net, buses, net.ext_grid.bus.iloc[0]).items()}
+    assert by_name['Trafo_PCS_13'] == {'PCS_13'}
+    assert by_name['POC_Transformer'] == set(buses)
+
+
 def test_limit_p_keeps_a_reachable_sweep_unchanged():
     pts = [-10.0, -5.0, 0.0, 5.0, 10.0]
     assert gc_pq._pq_limit_p(pts, 10.0, 12.0) == pts

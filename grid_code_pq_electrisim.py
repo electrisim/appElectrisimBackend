@@ -1318,7 +1318,9 @@ def _pq_settle_and_freeze_taps(base_net, ctx, p_val, tap_bound):
     return net_try
 
 
-def _pq_apply_local_q(net, gen_info, p_val, q_mode, direction, frac, exclude_names, in_data=None):
+def _pq_apply_local_q(net, gen_info, p_val, q_mode, direction, frac, exclude_names, in_data=None,
+                      held_frac=None):
+    """held_frac: {unit name: fraction} for units kept at their own Q (_pq_relieve_branches)."""
     exclude = set(exclude_names or [])
     scale = [g for g in gen_info if g.get('name') not in exclude]
     total = sum(_pq_unit_p_weight(g, p_val) for g in scale) or 0.0
@@ -1336,7 +1338,8 @@ def _pq_apply_local_q(net, gen_info, p_val, q_mode, direction, frac, exclude_nam
         else:
             q_pos, q_neg = pp_el._rpc_sgen_q_caps(net, g['idx'], p_gen, g['sn_mva'], q_mode)
         q_full = q_pos if direction == 'max' else q_neg
-        _pq_set_gen_pq(net, g, p_gen, sign * q_full * float(frac))
+        unit_frac = (held_frac or {}).get(str(g.get('name')), frac)
+        _pq_set_gen_pq(net, g, p_gen, sign * q_full * float(unit_frac))
 
 
 def _pq_eval_trial(base_net, ctx, p_val, direction, frac_or_q, tap_bound=None, use_park=False,
@@ -1403,7 +1406,7 @@ def _pq_eval_trial(base_net, ctx, p_val, direction, frac_or_q, tap_bound=None, u
     else:
         _pq_apply_local_q(
             net_try, ctx['gen_info'], p_val, ctx['q_mode'], direction, float(frac_or_q),
-            ctx['exclude_names'], ctx.get('in_data'))
+            ctx['exclude_names'], ctx.get('in_data'), ctx.get('_held_frac'))
 
     local_statcom_q = None
     if ctx.get('local_statcoms') and not ctx.get('park_configured'):
@@ -1655,6 +1658,78 @@ def _pq_bisect_q(work, ctx, p_val, direction, use_park, tap_bound, x_fail, q_cap
             x_hi = x_mid
             reason = r.get('limit_reason') or reason
     return best_r, best_x, reason
+
+
+def branch_units(net, unit_bus, source_bus):
+    """{(table, index): frozenset(unit names)} for each branch that is the only
+    path from those units to the grid. Branches in a closed ring, or with no
+    unit behind them, are left out.
+    """
+    import networkx as nx
+    import pandapower.topology as top
+    graph = top.create_nxgraph(net, respect_switches=True, multi=True)
+    edges = {}
+    for u, v, key in graph.edges(keys=True):
+        if key[0] in ('line', 'trafo', 'trafo3w'):
+            edges.setdefault((key[0], int(key[1])), []).append((u, v, key))
+    source_bus = int(source_bus)
+    if source_bus not in graph:
+        return {}
+    supplied = nx.node_connected_component(graph, source_bus)
+    out = {}
+    for branch, items in edges.items():
+        graph.remove_edges_from(items)
+        reach = nx.node_connected_component(graph, source_bus)
+        behind = frozenset(n for n, b in unit_bus.items() if b in supplied and b not in reach)
+        for u, v, key in items:
+            graph.add_edge(u, v, key=key)
+        if behind:
+            out[branch] = behind
+    return out
+
+
+def _pq_relieve_branches(work, ctx, p_val, direction, tap_bound, x, r, q_cap):
+    """The common Q fraction stopped at x because a branch reached its loading
+    limit. Keep the units behind the loaded branches there and let the units on
+    branches with room go on, until those are limited as well.
+    """
+    names = {str(g['name']) for g in ctx['gen_info']}
+    limit = float(ctx['max_loading'])
+    if ctx.get('branch_vband'):
+        # The extra Q must not push a unit bus out of the plant voltage band, or
+        # further out than it already is.
+        vm = r['_hold']['res']['res_bus']['vm_pu']
+        volts = [float(vm.at[_pq_gen_bus(work, g)]) for g in ctx['gen_info']]
+        ctx['lim_q_uprot'] = True
+        ctx['u_min_prot'] = min([ctx['branch_vband'][0]] + volts)
+        ctx['u_max_prot'] = max([ctx['branch_vband'][1]] + volts)
+    held = {}
+    for _ in range(4):
+        res = (r.get('_hold') or {}).get('res') or {}
+        new = set()
+        for (table, idx), units in ctx['branch_units'].items():
+            tbl = res.get(f'res_{table}')
+            # The search stops up to one Q step below the limit.
+            if tbl is not None and idx in tbl.index \
+                    and float(tbl.at[idx, 'loading_percent']) >= 0.97 * limit:
+                new |= units
+        new -= set(held)
+        if not new or not names - set(held) - new:
+            break
+        held.update({n: float(x) for n in new})
+        ctx['_held_frac'] = held
+        base_hold = r.get('_hold')
+        r_full = _pq_eval_trial(work, ctx, p_val, direction, 1.0, tap_bound=tap_bound, q_cap=q_cap)
+        if _pq_feasible(r_full):
+            r_full['_hold'] = _pq_hold_solved(work)
+            return r_full
+        _pq_apply_hold(work, base_hold)
+        r_next, x_next, _reason = _pq_bisect_q(
+            work, ctx, p_val, direction, False, tap_bound, 1.0, q_cap, 'overload', x_lo=x, r_lo=r)
+        if x_next <= x + 1e-9:
+            break
+        r, x = r_next, x_next
+    return r
 
 
 def _pq_taps_of_result(r, work):
@@ -1915,8 +1990,15 @@ def _pq_search_one_side_inner(base_net, ctx, p_val, direction, use_park, tap_bou
                 r, x, reason = r2, x2, reason2
         if _pq_feasible(r):
             _pq_remember_q_hint(ctx, direction, tap_bound, x)
+            if reason == 'overload' and not use_park and ctx.get('branch_units'):
+                band = {k: ctx[k] for k in ('lim_q_uprot', 'u_min_prot', 'u_max_prot')}
+                try:
+                    r = _pq_relieve_branches(work, ctx, p_val, direction, tap_bound, x, r, q_cap)
+                finally:
+                    ctx.update(band)
             return _pq_finalize_kept(r, work, ctx), x, reason, q_cap
     finally:
+        ctx['_held_frac'] = None
         if ctx.get('_inplace_net') is work:
             ctx['_inplace_net'] = None
         ctx['rcs'] = rcs_saved
@@ -3250,6 +3332,8 @@ def grid_code_pq_capability(net, pq_params, in_data=None):
             'u_min_prot': u_min_prot,
             'shnt_ctrl': shnt_ctrl,
             'q_step_mw': q_step_mw,
+            'branch_units': pq_params.get('branch_units') or None,
+            'branch_vband': pq_params.get('branch_vband'),
             'pn_mw': pn,
             'iLDF': iLDF,
             'v_applied': 1.0,
