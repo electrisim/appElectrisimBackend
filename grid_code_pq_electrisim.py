@@ -2223,11 +2223,21 @@ def _pq_statcom_q_on_bus(net, bus_idx):
     return total
 
 
+def _pq_shunt_q_on_bus(net, bus_idx):
+    """Q (Mvar, + = absorbed) of the shunts in service directly on ``bus_idx``. Shunts that are not ticked in the
+    study are out of service, so what is left belongs to the plant."""
+    df, res = getattr(net, 'shunt', None), getattr(net, 'res_shunt', None)
+    if df is None or df.empty or res is None or res.empty:
+        return 0.0
+    on = df.index[(df['bus'] == int(bus_idx)) & df['in_service'].astype(bool)].intersection(res.index)
+    return float(res.loc[on, 'q_mvar'].fillna(0.0).sum())
+
+
 def _pq_pcc_q(net, ctx_or_pcc, ext_grid_idx=None):
     """
     Plant Q at the PCC for the chart. When the PCC is the external grid's bus, the base
-    measurement only sees branch flows from the plant, so STATCOMs sitting on that bus are
-    added (they belong to the plant side of the connection point).
+    measurement only sees branch flows from the plant, so STATCOMs and shunts sitting on that
+    bus are added (they belong to the plant side of the connection point).
     """
     if isinstance(ctx_or_pcc, dict):
         pcc_bus_idx = ctx_or_pcc['pcc_bus_idx']
@@ -2240,7 +2250,7 @@ def _pq_pcc_q(net, ctx_or_pcc, ext_grid_idx=None):
     except Exception:
         eg_bus = None
     if eg_bus is not None and int(pcc_bus_idx) == eg_bus:
-        q += _pq_statcom_q_on_bus(net, pcc_bus_idx)
+        q += _pq_statcom_q_on_bus(net, pcc_bus_idx) - _pq_shunt_q_on_bus(net, pcc_bus_idx)
     return q
 
 
