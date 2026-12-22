@@ -272,6 +272,57 @@ def simulation():
                 return response
             return response_data
 
+        # Array cable layout of an offshore wind farm (Map Editor, OptiWindNet) - no network needed
+        array_cable_params = in_data.get('array_cables_params')
+        if isinstance(array_cable_params, dict) and array_cable_params.get('typ') == 'ArrayCablesOptiWindNet':
+            import array_cables_electrisim
+            user_email = array_cable_params.get('user_email', 'unknown@user.com')
+            _console(f"=== ARRAY CABLE LAYOUT (OPTIWINDNET) REQUESTED BY USER: {user_email} ===")
+
+            def _array_cables_ndjson_stream():
+                q = queue.Queue()
+                cancel_event = threading.Event()
+
+                def _worker():
+                    try:
+                        out = array_cables_electrisim.array_cables_study(
+                            array_cable_params, lambda kind, payload: q.put((kind, payload)), cancel_event)
+                    except Exception as ex:
+                        out = {'error': str(ex)}
+                    q.put(('end', out))
+
+                threading.Thread(target=_worker, daemon=True).start()
+                try:
+                    while True:
+                        try:
+                            kind, payload = q.get(timeout=5)
+                        except queue.Empty:
+                            yield json.dumps({'type': 'heartbeat'}) + '\n'
+                            continue
+                        if kind == 'progress':
+                            yield json.dumps({'type': 'progress', 'message': payload}, ensure_ascii=False) + '\n'
+                        elif kind == 'incumbent':
+                            yield json.dumps({'type': 'incumbent', 'data': payload}, ensure_ascii=False,
+                                             separators=(',', ':')) + '\n'
+                        else:
+                            if payload is None:
+                                yield json.dumps({'type': 'cancelled', 'message': 'Stopped by user'}) + '\n'
+                            elif payload.get('error'):
+                                yield json.dumps({'type': 'error', 'message': payload['error']},
+                                                 ensure_ascii=False) + '\n'
+                            else:
+                                yield json.dumps({'type': 'result', 'data': payload}, ensure_ascii=False,
+                                                 separators=(',', ':')) + '\n'
+                            break
+                finally:
+                    # the browser closed the connection (Stop) or the study is over: end the solver process
+                    cancel_event.set()
+
+            resp = Response(stream_with_context(_array_cables_ndjson_stream()), mimetype='application/x-ndjson')
+            resp.headers['Cache-Control'] = 'no-cache'
+            resp.headers['X-Accel-Buffering'] = 'no'
+            return resp
+
         # BESS dispatch reversal / P-step voltage screening (OpenDER + OpenDSS)
         bess_rev_params = in_data.get('bess_dispatch_reversal_params')
         if isinstance(bess_rev_params, dict) and bess_rev_params.get('typ') == 'BessDispatchReversalOpenDss':
