@@ -313,6 +313,25 @@ def _model_kwargs(
     }
 
 
+# Dip response of a renewable plant (REECA1, REGCA1). Read only when the element has them, so a plant without them keeps
+# ANDES's own defaults. Voltages in pu; the gain and the current limits on the rating of the plant.
+_REE_DIP_KEYS = (("Vdip", False), ("Vup", False), ("Kqv", True), ("Iqh1", True), ("Iql1", True))
+# Low-voltage limit of the active current (REGCA1): Lvpl1 at Brkpt and above, falling to zero at Zerox.
+_REG_DIP_KEYS = (("Lvpl1", True), ("Brkpt", False), ("Zerox", False))
+
+
+def _dip_kwargs(el: Dict[str, Any], prefix: str, keys: Tuple, sn_ratio: float) -> Dict[str, float]:
+    out: Dict[str, float] = {}
+    for key, on_rating in keys:
+        raw = el.get(f"{prefix}{key}")
+        if raw in (None, ""):
+            continue
+        value = _sf(raw, float("nan"))
+        if math.isfinite(value):
+            out[key] = value * sn_ratio if on_rating else value
+    return out
+
+
 def _clean_num(v: Any) -> Any:
     if v is None:
         return None
@@ -1132,6 +1151,7 @@ def build_system(
                 ss, "REGCA1", defaults_applied, f"Static Generator '{ufname}'",
                 idx=f"REGCA1_{static_count}", name=f"REGCA1_{ufname}", bus=bus, gen=static_idx, Sn=sn_mva,
                 **_model_kwargs(el, "dyn_reg_", _RENEWABLE_DEFAULTS["REGCA1"]),
+                **_dip_kwargs(el, "dyn_reg_", _REG_DIP_KEYS, sn_mva / sn_base),
             )
             model_ids["reg_idx"] = reg_idx
             if reg_idx:
@@ -1139,6 +1159,7 @@ def build_system(
                     ss, "REECA1", defaults_applied, f"Static Generator '{ufname}'",
                     idx=f"REECA1_{static_count}", name=f"REECA1_{ufname}", reg=reg_idx,
                     **_model_kwargs(el, "dyn_ree_", _RENEWABLE_DEFAULTS["REECA1"]),
+                    **_dip_kwargs(el, "dyn_ree_", _REE_DIP_KEYS, sn_mva / sn_base),
                 )
                 model_ids["ree_idx"] = ree_idx
                 if ree_idx:

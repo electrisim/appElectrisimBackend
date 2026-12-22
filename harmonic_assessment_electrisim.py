@@ -969,7 +969,7 @@ class _Solution:
 
     # ----- impedance with grid and filters ------------------------------------------------------
     def update_nodes(self, filt_nodes):
-        return [self.p] + [n for n in filt_nodes if n != self.p]
+        return [self.p, *filt_nodes]            # a filter at the PoC is a second admittance at the same node
 
     def Z_full(self, yg, yf=None, filt_nodes=()):
         """Z (H, n, C) with the grid admittance yg (H,) at the PoC and filter admittances yf (H, k)."""
@@ -1731,6 +1731,8 @@ def _study(in_data, x, progress=None, cancel=None):
     plant = _plant_info(net, m0)
     grid_info = _grid_info(net, s, plant, warnings)
     topo = _topology(m0, net)
+    if params.get('filter_at_poc'):         # export at grid voltage: no onshore transformer, the filter stands at the PoC
+        topo['onshore_hv'] = None
     poc_kv = topo['poc_kv']
     grid = _Grid(s, poc_kv, grid_info['sc_max'], grid_info['sc_min'], grid_info['rx_max'], grid_info['rx_min'],
                  warnings)
