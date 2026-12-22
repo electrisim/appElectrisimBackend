@@ -99,28 +99,71 @@ def _storage_indices(net, storage_names):
     return [idx for idx in net.storage.index if str(net.storage.at[idx, 'name']) in want]
 
 
-WEIGHT_COL = 'bess_dispatch_weight'
+CAP_DIS_COL = 'bess_p_dis_cap'
+CAP_CHG_COL = 'bess_p_chg_cap'
 
 
-def _unit_weight(net, idx):
-    """Share of the average-unit dispatch this PCS takes (1.0 for a uniform fleet)."""
-    if WEIGHT_COL not in net.storage.columns:
-        return 1.0
-    w = _f(net.storage.at[idx, WEIGHT_COL], 1.0)
-    return w if w > 0 else 1.0
+def _fleet(net, storage_names):
+    """[(idx, Sn, P discharge cap, P charge cap)] when the study uses each PCS's
+    own SLD rating (_use_sld_ratings), else None (uniform wizard fleet)."""
+    st = getattr(net, 'storage', None)
+    if st is None or CAP_DIS_COL not in st.columns:
+        return None
+    rows = [(idx, abs(_f(st.at[idx, 'sn_mva'], 0.0)),
+             _f(st.at[idx, CAP_DIS_COL], 0.0), _f(st.at[idx, CAP_CHG_COL], 0.0))
+            for idx in _storage_indices(net, storage_names)]
+    return rows or None
+
+
+def _fleet_split(rows, p_each, q_each):
+    """Average-unit setpoint -> [(idx, p, q)] per PCS.
+
+    P is shared in proportion to each unit's own P limit in that direction, so
+    all units reach their limit together. Q is the same fraction of every
+    unit's remaining apparent power at its P, so an oversized PCS (more MVA
+    than its P limit) supplies more of the reactive power. Fleet totals stay
+    n * p_each and n * q_each.
+    """
+    n = len(rows)
+    caps = [(r[2] if p_each < 0 else r[3]) for r in rows]
+    mean_cap = sum(caps) / n
+    ps = [p_each * c / mean_cap for c in caps] if mean_cap > 0 else [p_each] * n
+    rooms = [math.sqrt(max(r[1] ** 2 - p ** 2, 0.0)) for r, p in zip(rows, ps)]
+    total_room = sum(rooms)
+    frac = (q_each * n / total_room) if total_room > 0 else 0.0
+    return [(r[0], p, frac * room) for r, p, room in zip(rows, ps, rooms)]
+
+
+def _fleet_p_limits(rows):
+    """Average-unit P limits (discharge, charge) of a fleet."""
+    n = len(rows)
+    return sum(r[2] for r in rows) / n, sum(r[3] for r in rows) / n
+
+
+def _fleet_q_room(rows, p_each):
+    """Average-unit |Q| the fleet can still give at this average-unit P."""
+    n = len(rows)
+    caps = [(r[2] if p_each < 0 else r[3]) for r in rows]
+    mean_cap = sum(caps) / n
+    ps = [p_each * c / mean_cap for c in caps] if mean_cap > 0 else [p_each] * n
+    return sum(math.sqrt(max(r[1] ** 2 - p ** 2, 0.0)) for r, p in zip(rows, ps)) / n
 
 
 def _set_storage_dispatch(net, storage_names, p_each, q_each):
     """Electrisim storage sign: p_mw > 0 charge, p_mw < 0 discharge.
 
     p_each/q_each are the average-unit setpoint. With SLD-as-drawn ratings each
-    PCS takes it scaled by its own MVA share, so the fleet total stays
-    n * p_each and every unit sits at the same fraction of its rating.
+    PCS takes its own share of it (_fleet_split).
     """
+    rows = _fleet(net, storage_names)
+    if rows:
+        for idx, p, q in _fleet_split(rows, float(p_each), float(q_each)):
+            net.storage.at[idx, 'p_mw'] = float(p)
+            net.storage.at[idx, 'q_mvar'] = float(q)
+        return
     for idx in _storage_indices(net, storage_names):
-        w = _unit_weight(net, idx)
-        net.storage.at[idx, 'p_mw'] = float(p_each) * w
-        net.storage.at[idx, 'q_mvar'] = float(q_each) * w
+        net.storage.at[idx, 'p_mw'] = float(p_each)
+        net.storage.at[idx, 'q_mvar'] = float(q_each)
 
 
 def _has_controllers(net):
@@ -269,13 +312,35 @@ def _clamp_to_rating(p_each, q_each, sn_unit):
     return p_lim, q_lim, True
 
 
-def _clamp_unit_pq(p_each, q_each, params):
+def _clamp_fleet_pq(rows, p_each, q_each, params):
+    """Average-unit clamp for a fleet with its own SLD ratings: P within the
+    mean unit P limit (every unit at its own limit together), then Q within the
+    apparent power the units have left at that P."""
+    p_dis, p_chg = _fleet_p_limits(rows)
+    reason = None
+    p_lim = max(-p_dis, min(p_chg, p_each))
+    if abs(p_lim - p_each) > 1e-9:
+        reason = params.get('_fleet_p_reason') or 'PCS P limit'
+        p_each = p_lim
+    q_room = _fleet_q_room(rows, p_each)
+    q_lim = max(-q_room, min(q_room, q_each))
+    if abs(q_lim - q_each) > 1e-9:
+        q_each = q_lim
+        if reason is None:
+            reason = 'PCS apparent power'
+    return p_each, q_each, reason is not None, reason
+
+
+def _clamp_unit_pq(p_each, q_each, params, net=None):
     """Clamp per-PCS P/Q for the POC-target solver.
 
     Battery DC Pmax, when set, is a physical P cap. Wizard PCS Pmax is not
     applied here so the plant can still cover auxiliaries and losses up to
     Sn (named cases already use _capped_unit_p).
     """
+    rows = _fleet(net, params.get('storageNames') or []) if net is not None else None
+    if rows:
+        return _clamp_fleet_pq(rows, p_each, q_each, params)
     sn_unit = _f(params.get('storageSnMva'), 0.0)
     batt = abs(_f(params.get('batteryPmax_MW'), 0.0))
     reason = None
@@ -313,7 +378,7 @@ def _solve_poc_target(net, params, target_p_mw, target_q_mvar, max_iter=25, tol=
 
     clamp_reason = None
     for i in range(max_iter):
-        p_each, q_each, hit, reason = _clamp_unit_pq(p_each, q_each, params)
+        p_each, q_each, hit, reason = _clamp_unit_pq(p_each, q_each, params, net)
         clamped = clamped or hit
         if hit and reason:
             clamp_reason = reason
@@ -330,7 +395,7 @@ def _solve_poc_target(net, params, target_p_mw, target_q_mvar, max_iter=25, tol=
             break
         p_try = p_each - dp / n
         q_try = q_each - dq / n
-        p_new, q_new, hit2, reason2 = _clamp_unit_pq(p_try, q_try, params)
+        p_new, q_new, hit2, reason2 = _clamp_unit_pq(p_try, q_try, params, net)
         if hit2:
             clamped = True
             if reason2:
@@ -432,59 +497,88 @@ def _strip_dc_for_ac_lf(net):
             pass
 
 
-def _sld_unit_ratings(net, idx):
-    """(Sn, P discharge limit, P charge limit) of one PCS as drawn on the SLD."""
+def _sld_racks(params):
+    """Battery / DC bus wired to each PCS on the SLD, keyed by PCS display name
+    (sent by the frontend for Run Study on SLD as drawn)."""
+    racks = (params or {}).get('sldDcRacks') or {}
+    return racks if isinstance(racks, dict) else {}
+
+
+def _sld_unit_ratings(net, idx, params=None):
+    """(Sn, P discharge limit, P charge limit, battery DC Pmax) of one PCS as
+    drawn on the SLD.
+
+    Read the way the PCS dialog draws its Q capability curve: a P limit entered
+    on one side only (Max or Min Active Power) applies to both directions, and
+    with neither the converter MVA is the only cap. The battery DC Pmax of the
+    rack wired to this PCS caps both directions as well.
+    """
     sn = abs(_f(net.storage.at[idx, 'sn_mva'], 0.0))
     p_dis = p_chg = 0.0
     if 'min_p_mw' in net.storage.columns:
         p_dis = abs(_f(net.storage.at[idx, 'min_p_mw'], 0.0))
     if 'max_p_mw' in net.storage.columns:
         p_chg = abs(_f(net.storage.at[idx, 'max_p_mw'], 0.0))
-    # A blank P limit means the converter MVA is the only cap.
-    p_dis = min(p_dis, sn) if p_dis > 0 else sn
-    p_chg = min(p_chg, sn) if p_chg > 0 else sn
-    return sn, p_dis, p_chg
+    if p_dis <= 0 and p_chg <= 0:
+        p_dis = p_chg = sn
+    elif p_dis <= 0:
+        p_dis = p_chg
+    elif p_chg <= 0:
+        p_chg = p_dis
+    rack = _sld_racks(params).get(_display_name(net, net.storage.at[idx, 'name'])) or {}
+    batt = abs(_f(rack.get('pmax_mw'), 0.0))
+    if batt > 0:
+        p_dis = min(p_dis, batt)
+        p_chg = min(p_chg, batt)
+    return sn, min(p_dis, sn), min(p_chg, sn), (batt if batt > 0 else None)
 
 
 def _use_sld_ratings(net, params):
     """Take every PCS rating from the diagram instead of the wizard table.
 
-    Units may differ (mixed OEM products). Dispatch is shared in proportion to
-    each unit's MVA; the solver works on the average unit, whose limits are the
-    tightest unit's limit scaled back to the average (so no PCS is pushed past
-    its own Pmax or MVA). Writes the effective average-unit ratings into params.
+    Units may differ (mixed OEM products, a PCS with more MVA than its P
+    limit). P is shared in proportion to each unit's own P limit and Q in
+    proportion to the apparent power each unit has left (_fleet_split). The
+    solver works on the average unit. Writes the effective average-unit
+    ratings into params.
     """
     idxs = _storage_indices(net, params.get('storageNames') or [])
     if not idxs:
         raise ValueError('No Storage/PCS units from the SLD were found in the network.')
-    rows = [(idx, *_sld_unit_ratings(net, idx)) for idx in idxs]
-    missing = [_display_name(net, net.storage.at[idx, 'name']) for idx, sn, _d, _c in rows if sn <= 0]
+    rows = [(idx, *_sld_unit_ratings(net, idx, params)) for idx in idxs]
+    missing = [_display_name(net, net.storage.at[idx, 'name']) for idx, sn, *_ in rows if sn <= 0]
     if missing:
         raise ValueError('Set a rated power (sn_mva) on these PCS / Storage elements: ' + ', '.join(missing))
-    sn_avg = sum(r[1] for r in rows) / len(rows)
-    if WEIGHT_COL not in net.storage.columns:
-        net.storage[WEIGHT_COL] = 1.0
-    p_dis_avg = p_chg_avg = None
+    for col in (CAP_DIS_COL, CAP_CHG_COL):
+        if col not in net.storage.columns:
+            net.storage[col] = float('nan')
+    total_dis = sum(r[2] for r in rows)
     units = []
-    for idx, sn, p_dis, p_chg in rows:
-        w = sn / sn_avg
-        net.storage.at[idx, WEIGHT_COL] = w
+    batt_binds = False
+    for idx, sn, p_dis, p_chg, batt in rows:
+        net.storage.at[idx, CAP_DIS_COL] = p_dis
+        net.storage.at[idx, CAP_CHG_COL] = p_chg
+        # The P/Q envelope reads each unit's P limit from min/max_p_mw.
         net.storage.at[idx, 'min_p_mw'] = -p_dis
         net.storage.at[idx, 'max_p_mw'] = p_chg
-        p_dis_avg = p_dis / w if p_dis_avg is None else min(p_dis_avg, p_dis / w)
-        p_chg_avg = p_chg / w if p_chg_avg is None else min(p_chg_avg, p_chg / w)
+        if batt is not None and batt <= min(p_dis, p_chg) + 1e-9:
+            batt_binds = True
         units.append({
             'name': _display_name(net, net.storage.at[idx, 'name']),
             'sn_mva': _json_num(sn),
             'p_discharge_mw': _json_num(p_dis),
             'p_charge_mw': _json_num(p_chg),
-            'share': _json_num(w / len(rows)),
+            'battery_dc_pmax_mw': _json_num(batt),
+            'p_share': _json_num(p_dis / total_dis if total_dis > 0 else 1.0 / len(rows)),
         })
-    params['storageSnMva'] = sn_avg
+    fleet = [(r[0], r[1], r[2], r[3]) for r in rows]
+    p_dis_avg, p_chg_avg = _fleet_p_limits(fleet)
+    params['storageSnMva'] = sum(r[1] for r in rows) / len(rows)
     params['pMaxDischarge_MW'] = p_dis_avg
     params['pMaxCharge_MW'] = p_chg_avg
-    # Battery DC caps are already folded into each PCS P limit on the diagram.
+    # Battery DC caps are folded into each PCS P limit; DC rows come from sldDcRacks.
     params['batteryPmax_MW'] = 0.0
+    params['_fleet_p_reason'] = 'Battery DC Pmax' if batt_binds else 'PCS P limit'
     params['_sld_units'] = units
     return units
 
@@ -506,8 +600,42 @@ def _apply_storage_p_limits(net, params):
             pass
 
 
+def _sld_battery_dc_rows(net, params):
+    """DC rows for Run Study on SLD as drawn: each battery is paired with the
+    PCS it is wired to on the SLD, with that rack's own DC Pmax."""
+    racks = _sld_racks(params)
+    rows = []
+    for idx in _storage_indices(net, params.get('storageNames') or []):
+        stor_disp = _display_name(net, net.storage.at[idx, 'name'])
+        rack = racks.get(stor_disp)
+        if not isinstance(rack, dict):
+            continue
+        batt = abs(_f(rack.get('pmax_mw'), 0.0))
+        if batt <= 0:
+            continue
+        p, _q, _lp, _sn = _storage_loading(net, idx)
+        p_abs = abs(p)
+        name = rack.get('battery_name') or rack.get('dc_bus_name') or f'{stor_disp} battery'
+        rows.append({
+            'id': rack.get('battery_id') or rack.get('dc_bus_id') or name,
+            'name': name,
+            'technical_name': name,
+            'dc_bus_id': rack.get('dc_bus_id'),
+            'dc_bus_name': rack.get('dc_bus_name'),
+            'type': 'battery_dc',
+            'p_mw': _json_num(p),
+            'p_dc_mw': _json_num(p_abs),
+            'pmax_mw': batt,
+            'loading_percent': p_abs / batt * 100.0,
+            'paired_storage': stor_disp,
+        })
+    return rows
+
+
 def _battery_dc_rows(net, params):
     """Rating rows: |AC Storage P| / Battery DC Pmax, keyed to SLD Source DC."""
+    if (params or {}).get('useSldRatings'):
+        return _sld_battery_dc_rows(net, params)
     batt = abs(_f((params or {}).get('batteryPmax_MW'), 0.0))
     if batt <= 0:
         return []
@@ -1078,9 +1206,13 @@ def _restore_storage(net, snap):
 def _bisect_available_q(net, params, p_each, q_sign):
     """Largest feasible |Q| at a fixed P and tap. Mutates then restores storage
     dispatch (no deepcopy). q_sign -1 = capacitive, +1 = inductive."""
-    sn = _f(params.get('storageSnMva'), abs(p_each) * 1.1)
-    q_hi = math.sqrt(max(0.0, sn ** 2 - p_each ** 2))
     names = params.get('storageNames') or []
+    rows = _fleet(net, names)
+    if rows:
+        q_hi = _fleet_q_room(rows, p_each)
+    else:
+        sn = _f(params.get('storageSnMva'), abs(p_each) * 1.1)
+        q_hi = math.sqrt(max(0.0, sn ** 2 - p_each ** 2))
     snap = _snapshot_storage(net, names)
     try:
         r_hi = _dispatch_trial(net, params, p_each, q_sign * q_hi)
@@ -1406,12 +1538,9 @@ def _plant_p_capability(net, params, storage_names):
     if not idxs:
         return 0.0, 0.0
     cap_dis = cap_chg = 0.0
-    if params.get('useSldRatings'):
-        for idx in idxs:
-            _sn, p_dis, p_chg = _sld_unit_ratings(net, idx)
-            cap_dis += p_dis
-            cap_chg += p_chg
-        return cap_dis, cap_chg
+    rows = _fleet(net, storage_names)
+    if rows:
+        return sum(r[2] for r in rows), sum(r[3] for r in rows)
     for idx in idxs:
         try:
             sn = abs(_f(net.storage.at[idx, 'sn_mva'], 0.0))
