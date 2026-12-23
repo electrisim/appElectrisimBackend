@@ -62,12 +62,16 @@ def _appended(column, value, given):
     n = len(column)
     if type(dtype) is pd.Int64Dtype:
         # Nullable integers (the references to characteristics): an empty cell is <NA>
-        if given:
+        filled = given and value is not None
+        if filled and not _is_int(value):
             return None
         data = np.ones(n + 1, dtype=column._data.dtype)
         data[:n] = column._data
         mask = np.ones(n + 1, dtype=bool)
         mask[:n] = column._mask
+        if filled:
+            data[n] = value
+            mask[n] = False
         return type(column)(data, mask)
     if not isinstance(dtype, np.dtype):
         return None

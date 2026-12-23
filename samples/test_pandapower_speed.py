@@ -49,6 +49,8 @@ def element_calls():
         pp.create_gen(net, b[2], 5, vm_pu=1.0, max_q_mvar=2.0 if i else np.nan, controllable=True if i == 2 else None)
         pp.create_shunt(net, b[4], q_mvar=0.5, step=i, max_step=3)
         pp.create_shunt_as_capacitor(net, b[4], q_mvar=0.5, loss_factor=0.01)
+        pp.create_shunt(net, b[4], q_mvar=0.5, step=1.0, max_step=2.0, step_dependency_table=True,
+                        id_characteristic_table=i if i else None)
         pp.create_storage(net, b[5], 0.5, 2, soc_percent=50 if i else np.nan)
         pp.create_switch(net, b[3], b[4], et='b', closed=bool(i), type='CB')
         pp.create_motor(net, b[4], 0.1, 0.9, scaling=1.0, vn_kv=20 if i else np.nan)
