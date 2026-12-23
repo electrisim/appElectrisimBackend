@@ -28,12 +28,14 @@ from sc_fault_location import (
     resolve_pp_fault_bus_indices,
 )
 from converter_sc_electrisim import (
+    _is_current_source,
     apply_converter_short_circuit_k,
     apply_negative_sequence_ikss,
     attach_converter_sc_inputs,
     negative_sequence_export_lines,
     sgen_k_export_lines,
 )
+import pandapower_speed
 import sc_zero_sequence_zbus
 import zero_sequence_dialog
 import protection_study
@@ -44,6 +46,8 @@ try:
 except ImportError:  # older pandapower: no park controller support
     BinarySearchControl = ()
 
+# Networks are built and solved with the same tables and results, but faster.
+pandapower_speed.install()
 zero_sequence_dialog.install()
 # Single-phase faults: Z0 stays right when part of the network has no zero-sequence earth.
 sc_zero_sequence_zbus.install()
@@ -1992,7 +1996,7 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
             async_part = ''
             gtype = str(row.get('generator_type') or '').strip().lower() if 'generator_type' in row.index else ''
             if gtype in ('async', 'async_doubly_fed'):
-                async_part = f", generator_type={gtype!r}" + _export_finite_kwargs(row, _SGEN_ASYNC_EXPORT_COLS)
+                async_part = f", generator_type={gtype!r}, current_source=False" + _export_finite_kwargs(row, _SGEN_ASYNC_EXPORT_COLS)
             lines.append(
                 f"pp.create_sgen(net, bus=bus_{bus}, p_mw={p_mw}, q_mvar={q_mvar}, name={_py_str(name)}"
                 f"{sn_part}{scale_part}{type_part}{async_part}{_export_out_of_service(row)})"
@@ -5414,7 +5418,7 @@ def create_other_elements(in_data,net,x, Busbars):
             )
             k_dialog = safe_float(in_data[x].get('k'), 0.0)
             sgen_idx = pp.create_sgen(net, bus=bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], p_mw=safe_float(in_data[x]['p_mw']), q_mvar=safe_float(in_data[x]['q_mvar']), sn_mva=safe_float(in_data[x]['sn_mva']), scaling=safe_float(in_data[x].get('scaling'), 1.0), type=in_data[x].get('type') or 'wye',
-                           k=(k_dialog if k_dialog > 0 else float('nan')), rx=safe_float(in_data[x]['rx']), generator_type=in_data[x]['generator_type'], lrc_pu=safe_float(in_data[x]['lrc_pu']), max_ik_ka=safe_float(in_data[x]['max_ik_ka']), current_source=in_data[x]['current_source'], kappa = 1.5, in_service=in_service,
+                           k=(k_dialog if k_dialog > 0 else float('nan')), rx=safe_float(in_data[x]['rx']), generator_type=in_data[x]['generator_type'], lrc_pu=safe_float(in_data[x]['lrc_pu']), max_ik_ka=safe_float(in_data[x]['max_ik_ka']), current_source=_is_current_source(in_data[x]), kappa = 1.5, in_service=in_service,
                            **_sgen_opf)
             attach_converter_sc_inputs(net, sgen_idx, in_data[x])
             

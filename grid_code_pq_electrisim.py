@@ -25,6 +25,7 @@ import pandas as pd
 import pandapower as pp
 
 import pandapower_electrisim as pp_el
+import parallel_sweep
 from storage_q_capability import interp_storage_pq_limits
 
 
@@ -3031,7 +3032,6 @@ def _pq_sweep_voltage(net, ctx, v_pu, u_scale, p_points, i_park, tap_bounds, sig
     ):
         k = float(pmax_pcc) / float(pn)
         v_req = _pq_scale_requirement(v_req, k)
-        requirements[v_key] = v_req
         _pq_emit(
             f'  Grid-code envelope: Pmax at PCC={pmax_pcc:.3f} MW '
             f'(Pn={pn:.3f} MW, scale={k:.4f})',
@@ -3063,6 +3063,7 @@ def _pq_sweep_voltage(net, ctx, v_pu, u_scale, p_points, i_park, tap_bounds, sig
         'summary': summary,
         'tap_health': local['tap_health'],
         'lf_count': local['iLDF'][0],
+        'requirement': v_req,
     }
 
 
@@ -3469,10 +3470,33 @@ def grid_code_pq_capability(net, pq_params, in_data=None):
                 net_v, ctx, v_pu, u_scale, p_points, i_park, tap_bounds, sign_out,
                 requirements, scale_requirement_to_pcc, pn, rc2, rc3, gen_info)
 
+        study_pid = os.getpid()
+
+        def _voltage_part(i, progress):
+            # The levels share no state and return all they find: each starts from the network as it is here
+            if os.getpid() == study_pid:
+                return _run_voltage(voltage_levels[i], deepcopy(net))
+            # In a process of its own the network is a copy already, and the study stops it from outside
+            ctx['progress_cb'] = progress
+            ctx['cancel_event'] = None
+            return _run_voltage(voltage_levels[i], net)
+
         n_v = len(voltage_levels)
-        workers = 1 if n_v < 2 else min(n_v, os.cpu_count() or 2, 4)
+        in_processes = parallel_sweep.available()
+        workers = 1 if n_v < 2 else min(
+            n_v, parallel_sweep.cpu_count() if in_processes else (os.cpu_count() or 2), 4)
         if workers == 1:
             swept = [_run_voltage(v, net) for v in voltage_levels]
+        elif in_processes:
+            _pq_emit(
+                f'  Running {n_v} voltage levels in parallel ({workers} processes)',
+                ctx, progress=True)
+            cancel_event = ctx.get('cancel_event')
+            swept = parallel_sweep.run(
+                _voltage_part, range(n_v), progress=progress_cb, workers=workers,
+                cancelled=cancel_event.is_set if cancel_event is not None else None)
+            if swept is None:
+                raise GridCodePqCancelled('Stopped by user')
         else:
             _pq_emit(
                 f'  Running {n_v} voltage levels in parallel ({workers} workers)',
@@ -3497,6 +3521,8 @@ def grid_code_pq_capability(net, pq_params, in_data=None):
         for item in swept:
             v_key = item['v_key']
             curves[v_key] = item['curve']
+            if requirements and item['requirement']:
+                requirements[v_key] = item['requirement']   # scaled to the point of connection
             compliance[v_key] = item['compliance']
             point_loadflows[v_key] = item['point_loadflows']
             warnings_list.extend(item['warnings'])

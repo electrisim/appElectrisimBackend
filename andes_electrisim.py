@@ -1674,6 +1674,63 @@ def _data_centre_results(dc: Dict[str, Any], t: np.ndarray, v: np.ndarray, idx: 
     }
 
 
+def _connected_parts(ss, line_status) -> List[set]:
+    """Buses (positions) of each connected part of the network, for a given status of the lines."""
+    parent = list(range(ss.Bus.n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    if ss.Line.n:
+        ends = zip(ss.Bus.idx2uid(list(ss.Line.bus1.v)), ss.Bus.idx2uid(list(ss.Line.bus2.v)), line_status)
+        for a, b, on in ends:
+            if on:
+                parent[root(int(a))] = root(int(b))
+    parts: Dict[int, set] = {}
+    for i in range(ss.Bus.n):
+        parts.setdefault(root(i), set()).add(i)
+    return list(parts.values())
+
+
+def _cut_off_buses(ss, line_status_before) -> List[str]:
+    """Names of the buses that a line outage of the run separated from the largest part of the network.
+
+    ANDES 1.9 stopped with an IndexError when a part was left without a reference. ANDES 2 carries on: it
+    holds the voltages of that part at their last value and reports a converged run, so a network that has
+    fallen apart would look perfectly stable.
+    """
+    before = _connected_parts(ss, line_status_before)
+    after = _connected_parts(ss, ss.Line.u.v if ss.Line.n else [])
+    if len(after) <= len(before):
+        return []
+    names = list(ss.Bus.name.v)
+    cut_off = set()
+    for part in before:
+        pieces = sorted((p for p in after if p <= part), key=len, reverse=True)
+        for piece in pieces[1:]:
+            cut_off |= piece
+    return [str(names[i]) for i in sorted(cut_off)]
+
+
+def _island_error(meta: Dict[str, Any], exception: str = "", buses: Optional[List[str]] = None) -> str:
+    where = ""
+    if buses:
+        shown = ", ".join(buses[:5]) + (f" and {len(buses) - 5} more" if len(buses) > 5 else "")
+        where = f"Cut off: {shown}. "
+    return json.dumps({
+        "error": True,
+        "message": "The line outage or generator trip splits the network into an island "
+                   "that ANDES cannot simulate (no slack/reference in that part). " + where +
+                   "Choose an element whose outage keeps the network connected.",
+        "exception": exception,
+        "defaults_applied": meta["defaults_applied"],
+        "warnings": meta["warnings"],
+    })
+
+
 def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
     """Run power flow + time-domain simulation; return JSON string."""
     try:
@@ -1716,22 +1773,18 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         if data_centres:
             ss.TDS.callpert = _data_centre_stepper(ss, data_centres)
 
+        line_status = [float(u) for u in ss.Line.u.v] if ss.Line.n else []
         try:
             tds_ok = bool(ss.TDS.run())
         except IndexError:
             # ANDES re-checks connectivity at each switching event and fails with a bare
             # IndexError when a Toggle leaves part of the network without a slack bus.
             if params.get("toggle_line") or params.get("line_outage") or params.get("toggle_gen")                     or params.get("generator_trip"):
-                return json.dumps({
-                    "error": True,
-                    "message": "The line outage or generator trip splits the network into an island "
-                               "that ANDES cannot simulate (no slack/reference in that part). "
-                               "Choose an element whose outage keeps the network connected.",
-                    "exception": traceback.format_exc(),
-                    "defaults_applied": meta["defaults_applied"],
-                    "warnings": meta["warnings"],
-                })
+                return _island_error(meta, traceback.format_exc())
             raise
+        cut_off = _cut_off_buses(ss, line_status)
+        if cut_off:
+            return _island_error(meta, buses=cut_off)
         # A run that stopped early (e.g. the system went unstable) still has the series up to
         # that point; they are returned with converged=False so the user can see what happened.
         if not tds_has_output(ss):

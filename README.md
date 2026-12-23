@@ -79,6 +79,9 @@ appElectrisimBackend/
 ├── andes_electrisim.py            # ANDES transient stability and eigenvalues
 ├── *_electrisim.py                # One module per study (see the table above)
 ├── script_guard.py                # Sandbox for uploaded pandapower scripts
+├── pandapower_speed.py            # Same pandapower tables and results, faster: creating elements, preparing load flows
+├── parallel_sweep.py              # Runs the independent parts of a long study in processes of their own
+├── warm_up.py                     # Compiles the solvers when a worker starts (gunicorn.conf.py)
 ├── create_network_from_data.py    # Writes a pandapower .py model from diagram JSON
 ├── samples/
 │   ├── run_all_tests.py           # Runs every smoke test
@@ -208,7 +211,9 @@ The rating is the current at which the hottest conductor reaches its maximum tem
 Each `samples/test_*.py` is a standalone smoke test that exits non-zero on failure.
 
 ```bash
+pip install -r requirements-dev.txt
 python samples/run_all_tests.py                 # run all
+python samples/run_all_tests.py -j 4            # run all, four files at a time
 python samples/run_all_tests.py -k ansi grid    # only files whose name contains a term
 python samples/run_all_tests.py --timeout 900   # per-file timeout in seconds (default 600)
 python samples/test_weak_grid_connection.py     # run one

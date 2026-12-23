@@ -1126,7 +1126,11 @@ if __name__ == '__main__':
     failed = []
     for t in tests:
         try:
-            t()
+            if 'monkeypatch' in t.__code__.co_varnames[:t.__code__.co_argcount]:
+                with pytest.MonkeyPatch.context() as monkeypatch:
+                    t(monkeypatch)
+            else:
+                t()
             print(f'PASS {t.__name__}')
         except Exception as ex:
             failed.append((t.__name__, ex))

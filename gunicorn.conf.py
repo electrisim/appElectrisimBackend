@@ -33,3 +33,11 @@ def post_fork(server, worker):
     folder = tempfile.mkdtemp(prefix=f'electrisim-worker-{os.getpid()}-')
     os.chdir(folder)
     server.log.info('Worker %s works in %s', os.getpid(), folder)
+
+
+def post_worker_init(worker):
+    # Runs after the app is loaded and before the worker accepts connections
+    import warm_up
+    seconds = warm_up.run()
+    if seconds is not None:
+        worker.log.info('Worker %s compiled the solvers in %.1f s', os.getpid(), seconds)

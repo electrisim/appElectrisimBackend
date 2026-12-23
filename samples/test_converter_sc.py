@@ -150,7 +150,50 @@ def test_export_lines():
     print(text)
 
 
+def _diagram_with_generator(generator_type, current_source):
+    """A 110/20 kV substation with one static generator, as the editor sends it: every value is text."""
+    return {
+        "0": {"typ": "ShortCircuitPandaPower Parameters"},
+        "1": {"typ": "Bus0", "name": "hv", "id": "hv", "vn_kv": "110"},
+        "2": {"typ": "Bus1", "name": "lv", "id": "lv", "vn_kv": "20"},
+        "3": {"typ": "Static Generator0", "name": "gen", "id": "gen", "bus": "lv", "p_mw": "5", "q_mvar": "0",
+              "sn_mva": "5.5", "scaling": "1", "type": "wye", "rx": "0.1", "generator_type": generator_type,
+              "lrc_pu": "5", "max_ik_ka": "0.5", "kappa": "1.5", "current_source": current_source,
+              "in_service": "true"},
+    }
+
+
+def test_asynchronous_generator_counts_once():
+    """An asynchronous generator is modelled by its locked-rotor impedance. The column current_source used to
+    be True for it (the text "false" is a true value, and the box is ticked by default), so pandapower added a
+    converter current of k * In on top of the machine."""
+    import pandapower.shortcircuit as sc
+    import pandapower_electrisim as pp_el
+
+    def ikss(generator_type, current_source):
+        diagram = _diagram_with_generator(generator_type, current_source)
+        net = pp.create_empty_network()
+        buses = pp_el.create_busbars(diagram, net)
+        pp_el.create_other_elements(diagram, net, None, buses)
+        pp.create_ext_grid(net, buses["hv"], s_sc_max_mva=2000, rx_max=0.1)
+        pp.create_transformer(net, buses["hv"], buses["lv"], "25 MVA 110/20 kV")
+        apply_converter_short_circuit_k(net, "3ph")
+        sc.calc_sc(net, case="max", fault="3ph")
+        return float(net.res_bus_sc.ikss_ka[buses["lv"]]), bool(net.sgen.current_source.iloc[0])
+
+    for flag in ("true", "false"):
+        current, column = ikss("async", flag)
+        if column:
+            raise SystemExit(f"async generator marked as a current source (box: {flag})")
+        _expect(f"async generator, box {flag}: machine alone", current, 6.9455)
+    current, column = ikss("current_source", "true")
+    if not column:
+        raise SystemExit("converter not marked as a current source")
+    _expect("converter: k * In", current, 6.2485, 2e-3)
+
+
 def main():
+    test_asynchronous_generator_counts_once()
     test_k_formula()
     test_apply_k()
     test_negative_sequence_changes_2ph()
