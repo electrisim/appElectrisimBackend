@@ -713,11 +713,23 @@ def test_q_moves_from_full_string_transformers_to_one_with_room():
     assert 'q_redispatch' not in _case_state(res, 'Unom_Export_Inductive')[0]
 
 
-def test_q_shift_is_refused_when_it_breaks_the_voltage_band():
+def test_q_shift_stops_at_the_voltage_limit():
+    """Clearing the overload would take LV_3 below the band: Q moves only up to
+    the limit, and the result names the bus and the voltage it would need."""
     res = _uneven_strings_study(vmin_pu=0.865)
     c, el, volts = _case_state(res, 'Umin_Export_Inductive')
-    assert c['q_redispatch'] == {'applied': False, 'blocked_by': 'voltage'}, c['q_redispatch']
-    assert el['Trafo_1']['loading_percent'] > 100.0 and min(volts.values()) >= 0.865, volts
+    q = c['q_redispatch']
+    assert q['applied'] and not q['overload_cleared'] and q['to_units'] == ['PCS_5'], q
+    assert (q['blocked_by'], q['voltage_bus'], q['voltage_limit_pu']) == ('voltage', 'LV_3', 0.865), q
+    assert q['voltage_needed_pu'] < 0.865, q
+    assert volts['LV_3'] == pytest.approx(0.865, abs=2e-4) and volts['LV_3'] >= 0.865 - 1e-6, volts
+    assert el['Trafo_1']['loading_percent'] > 100.0 and c['target_met'] and not c['pass'], c
+
+
+def test_q_shift_is_refused_when_the_bus_is_already_outside_the_band():
+    c, _el, _v = _case_state(_uneven_strings_study(vmin_pu=0.88), 'Umin_Export_Inductive')
+    q = c['q_redispatch']
+    assert q['applied'] is False and q['blocked_by'] == 'voltage' and q['voltage_bus'] == 'LV_3', q
 
 
 def test_envelope_goes_on_with_strings_that_have_room(monkeypatch):

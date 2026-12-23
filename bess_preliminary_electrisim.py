@@ -462,7 +462,8 @@ def _relieve_branches(net, params, case_def, solve, vmin_pu, vmax_pu):
 
     The POC target and the P split stay as they are. A shift is kept only if it
     lowers the overload, overloads nothing else and makes no bus voltage
-    violation worse; only the Q needed to reach the limit is moved. Returns (net, solve, info); info is None when nothing was
+    violation worse; only the Q needed to reach the limit is moved. When a bus
+    voltage stops it earlier, Q is moved up to that voltage limit. Returns (net, solve, info); info is None when nothing was
     overloaded or there is nowhere to move Q.
     """
     from copy import deepcopy
@@ -489,7 +490,7 @@ def _relieve_branches(net, params, case_def, solve, vmin_pu, vmax_pu):
         return net, solve, None
     idx_of = {str(net.storage.at[i, 'name']): i for i in _storage_indices(net, names)}
     best, best_solve, best_over = net, solve, over0
-    voltage_hit = False
+    voltage_stop = None  # (Q holds, bus, voltage) that would clear or lower the overload
     trial = deepcopy(net)
     last = {}  # held branch -> (|Q|, loading) of the previous pass
     for _ in range(10):
@@ -532,12 +533,39 @@ def _relieve_branches(net, params, case_def, solve, vmin_pu, vmax_pu):
             not over or sum(over.values()) < sum(best_over.values()) - 1e-6)
         if better and err <= err0 + 2e-3:
             if volt > volt0 + 1e-6:
-                voltage_hit = True
+                known = {v['name']: v['vm_pu'] for v in _voltage_violations(net, vmin_pu, vmax_pu)}
+                worst = max(_voltage_violations(trial, vmin_pu, vmax_pu),
+                            key=lambda v: abs(v['vm_pu'] - known.get(
+                                v['name'], vmin_pu if v['vm_pu'] < vmin_pu else vmax_pu)))
+                voltage_stop = (dict(holds), worst['name'], worst['vm_pu'])
             else:
                 best, best_solve, best_over = deepcopy(trial), trial_solve, over
-    blocked = 'voltage' if voltage_hit and best_over else None
+    stop = {}
+    if voltage_stop and best_over:
+        full, bus, vm = voltage_stop
+        stop = {'blocked_by': 'voltage', 'voltage_bus': bus, 'voltage_needed_pu': vm,
+                'voltage_limit_pu': vmin_pu if vm < vmin_pu else vmax_pu}
+        # Go as far toward that shift as the voltage limit allows.
+        start = {n: abs(float(best.storage.at[idx_of[n], 'q_mvar'])) for n in full}
+        lo, hi = 0.0, 1.0
+        for _ in range(8):
+            mid = 0.5 * (lo + hi)
+            trial = deepcopy(net)
+            trial.storage[Q_HOLD_COL] = math.inf
+            for n in full:
+                trial.storage.at[idx_of[n], Q_HOLD_COL] = start[n] + mid * (full[n] - start[n])
+            trial_solve = _solve_poc_target(trial, params, target_p, target_q)
+            ok = bool(trial_solve.get('converged'))
+            if ok:
+                over, volt, err = _state(trial)
+                ok = (volt <= volt0 + 1e-6 and err <= err0 + 2e-3 and set(over) <= set(over0)
+                      and sum(over.values()) < sum(best_over.values()) - 1e-6)
+            if ok:
+                lo, best, best_solve, best_over = mid, trial, trial_solve, over
+            else:
+                hi = mid
     if best is net:
-        return net, solve, ({'applied': False, 'blocked_by': blocked} if blocked else None)
+        return net, solve, ({'applied': False, **stop} if stop else None)
     moved = {n: abs(float(best.storage.at[i, 'q_mvar'])) - abs(float(net.storage.at[i, 'q_mvar']))
              for n, i in idx_of.items()}
     return best, best_solve, {
@@ -545,7 +573,7 @@ def _relieve_branches(net, params, case_def, solve, vmin_pu, vmax_pu):
         'moved_mvar': sum(d for d in moved.values() if d > 0),
         'to_units': [_display_name(net, n) for n, d in moved.items() if d > 1e-3],
         'overload_cleared': not best_over,
-        'blocked_by': blocked,
+        **stop,
     }
 
 
