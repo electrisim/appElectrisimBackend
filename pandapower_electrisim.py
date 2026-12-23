@@ -5934,9 +5934,13 @@ def create_other_elements(in_data,net,x, Busbars):
                 if raw is None or str(raw).strip().lower() in ('', 'none', 'null'):
                     raw = in_data[x].get(fallback)
                 return raw
+            imp_r, imp_x = _imp_value('rft_pu', 'r_pu'), _imp_value('xft_pu', 'x_pu')
+            if safe_float(imp_x) == 0.0 and safe_float(imp_r) != 0.0:
+                # A pure resistance: the start values of a load flow divide by X. With this X the magnitude
+                # of the impedance changes in the ninth digit.
+                imp_x = 1e-4 * abs(safe_float(imp_r))
             pp.create_impedance(net, from_bus=from_bus_idx, to_bus=to_bus_idx, name=in_data[x]['name'], id=in_data[x]['id'],
-                                rft_pu=_imp_value('rft_pu', 'r_pu'), xft_pu=_imp_value('xft_pu', 'x_pu'),
-                                sn_mva=in_data[x]['sn_mva'], in_service=in_service)         
+                                rft_pu=imp_r, xft_pu=imp_x, sn_mva=in_data[x]['sn_mva'], in_service=in_service)
          
         if (in_data[x]['typ'].startswith("Ward")):
             bus_idx = Busbars.get(in_data[x]['bus'])
@@ -6121,6 +6125,13 @@ def create_other_elements(in_data,net,x, Busbars):
                     p_res, q_res, q_min_lim, q_max_lim = resolve_storage_pq(in_data[x])
                     net.storage.at[stor_idx, 'p_mw'] = p_res
                     net.storage.at[stor_idx, 'q_mvar'] = q_res
+                    if in_service and abs(p_res - p_mw) > 1e-6:
+                        if not hasattr(net, 'warnings') or net.warnings is None:
+                            net.warnings = []
+                        net.warnings.append(
+                            f"Battery '{in_data[x].get('userFriendlyName') or stor_nm}': {abs(p_mw):g} MW is more than its "
+                            f"rating of {sn_mva:g} MVA allows; it is calculated with {abs(p_res):g} MW. "
+                            "Enter a higher rating (sn_mva) or a lower power.")
                     if q_min_lim is not None:
                         net.storage.at[stor_idx, 'min_q_mvar'] = q_min_lim
                     if q_max_lim is not None:
