@@ -1369,6 +1369,30 @@ def simulation():
                     return response
                 return response_data
 
+            if "TransientAnalysisPandaPower" in typ:
+                # Transient analysis: EMT waveforms (with an ATP-EMTP file), ANDES stability, or both coupled
+                import transient_analysis_electrisim
+                user_email = in_data[x].get('user_email', 'unknown@user.com')
+                print(f"=== TRANSIENT ANALYSIS ({in_data[x].get('mode') or 'fast'}) REQUESTED BY USER: {user_email} ===")
+
+                def _transient_network(key=x):
+                    net = pp.create_empty_network(f_hz=_parse_frequency(in_data[key].get('frequency', '50')))
+                    Busbars = pandapower_electrisim.create_busbars(in_data, net)
+                    pandapower_electrisim.create_other_elements(in_data, net, key, Busbars)
+                    return net
+
+                response_data = transient_analysis_electrisim.transient_analysis(in_data, x, _transient_network)
+
+                accept_encoding = request.headers.get('Accept-Encoding', '')
+                if 'gzip' in accept_encoding and len(response_data) > 1024:
+                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    response = make_response(compressed)
+                    response.headers['Content-Encoding'] = 'gzip'
+                    response.headers['Content-Type'] = 'application/json'
+                    response.headers['Content-Length'] = len(compressed)
+                    return response
+                return response_data
+
             if "VoltageStabilityPandaPower" in typ:
                 import voltage_stability_electrisim
                 user_email = in_data[x].get('user_email', 'unknown@user.com')

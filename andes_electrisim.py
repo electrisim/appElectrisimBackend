@@ -1461,6 +1461,18 @@ def build_system(
         else:
             warnings.append(f"Generator trip target '{toggle_gen}' not found; no Toggle applied.")
 
+    # Any number of faults and switchings, put together by transient_analysis_electrisim
+    for n, event in enumerate(params.get("_events") or [], start=1):
+        if event["kind"] == "fault":
+            ss.add("Fault", idx=f"Fault_E{n}", bus=bus_map[event["bus"]], tf=event["t"], tc=event["t_clear"],
+                   xf=max(event["x_pu"], 1e-4), rf=event["r_pu"])
+        elif event["kind"] == "generator":
+            syn = (gen_map.get(event["name"]) or {}).get("syn_idx")
+            if syn:
+                ss.add("Toggle", {"idx": f"Toggle_E{n}", "model": "SynGen", "dev": syn, "t": event["t"]})
+        elif event["name"] in line_map:
+            ss.add("Toggle", {"idx": f"Toggle_E{n}", "model": "Line", "dev": line_map[event["name"]], "t": event["t"]})
+
     ss.setup()
 
     meta = {
@@ -1531,6 +1543,10 @@ def _restore_angles_after_fault(ss: Any) -> None:
     ANDES restores the pre-fault voltages but keeps the angles of the faulted state. A bus that
     sat at zero voltage (downstream of a bolted fault) then starts Newton from a meaningless
     angle and settles on the trivial V = 0 solution, so the network never recovered.
+
+    The same happens at a switching while a fault is still on (a line tripped at one end): the solver
+    started from the low voltages of the fault and stayed at V = 0 on buses that are fed again. Such a
+    switching starts from the voltages before the fault, as the beginning of the fault does.
     """
     fault = getattr(ss, "Fault", None)
     if fault is None or not fault.n:
@@ -1539,18 +1555,35 @@ def _restore_angles_after_fault(ss: Any) -> None:
     apply_fault, clear_fault = fault.tf.callback, fault.tc.callback
 
     def _apply(is_time):
-        if np.any(is_time):
+        if np.any(is_time) and not stored.get("on"):
             stored["a"] = np.array(ss.dae.y[:ss.Bus.n])
+            stored["v"] = np.array(ss.dae.y[ss.Bus.v.a])
+        stored["on"] = stored.get("on", 0) + int(np.sum(is_time))
         return apply_fault(is_time)
 
     def _clear(is_time):
         done = clear_fault(is_time)
+        stored["on"] = max(stored.get("on", 0) - int(np.sum(is_time)), 0)
         if done and "a" in stored and getattr(fault.config, "restore", 1):
             ss.dae.y[:ss.Bus.n] = stored["a"]
         return done
 
     fault.tf.callback = _apply
     fault.tc.callback = _clear
+
+    toggle = getattr(ss, "Toggle", None)
+    if toggle is None or not toggle.n:
+        return
+    switch = toggle.t.callback
+
+    def _switch(is_time):
+        done = switch(is_time)
+        if done and stored.get("on") and "v" in stored:
+            ss.dae.y[:ss.Bus.n] = stored["a"]
+            ss.dae.y[ss.Bus.v.a] = stored["v"]
+        return done
+
+    toggle.t.callback = _switch
 
 
 def _data_centre_stepper(ss: Any, data_centres: List[Dict[str, Any]]):
@@ -1721,7 +1754,7 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         except IndexError:
             # ANDES re-checks connectivity at each switching event and fails with a bare
             # IndexError when a Toggle leaves part of the network without a slack bus.
-            if params.get("toggle_line") or params.get("line_outage") or params.get("toggle_gen")                     or params.get("generator_trip"):
+            if params.get("_events") or params.get("toggle_line") or params.get("line_outage") or params.get("toggle_gen")                     or params.get("generator_trip"):
                 return json.dumps({
                     "error": True,
                     "message": "The line outage or generator trip splits the network into an island "
@@ -1758,6 +1791,8 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
                 f"The simulation stopped at {t[-1]:.2f} s of {tf:g} s because the solver could not "
                 f"continue.{fault_note} The curves show the response up to that point."
             )
+        if callable(params.get("_on_finished")):  # the EMT part of a transient analysis reads the states
+            params["_on_finished"](ss, meta, t)
         max_pts = int(_sf(params.get("max_points"), 800))
         t_ds = _downsample(t, max_pts)
         # indices for downsample of series
