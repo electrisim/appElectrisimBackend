@@ -29,7 +29,7 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | Arc Flash | IEEE 1584-2018 | `arcflash_electrisim.py` |
 | **Stability & Dynamics** | Voltage Stability Margin (P-V curves) | pandapower | `voltage_stability_electrisim.py` |
 | | Motor Starting (steady-state locked rotor and dynamic run-up) | pandapower / ANDES | `motor_starting_electrisim.py` |
-| | Transient Stability (incl. STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
+| | Transient Stability (incl. three-winding transformers, STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
 | | Eigenvalue Analysis | ANDES | `andes_electrisim.py` |
 | | Small-signal screening of a converter plant on a weak grid | CIGRE TB 928 | `small_signal_tb928_electrisim.py` |
 | | Grid-Forming STATCOM EMT Test (STATCOM and supercapacitors in the time domain) | own EMT model | `grid_forming_emt_electrisim.py` |
