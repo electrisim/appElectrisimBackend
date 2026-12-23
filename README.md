@@ -32,6 +32,8 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | Transient Stability (incl. STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
 | | Eigenvalue Analysis | ANDES | `andes_electrisim.py` |
 | | Small-signal screening of a converter plant on a weak grid | CIGRE TB 928 | `small_signal_tb928_electrisim.py` |
+| | Transient analysis: ANDES stability and EMT waveforms from one list of events, coupled | ANDES + own EMTP-type solver | `transient_analysis_electrisim.py` |
+| | EMT part (faults, switching, lightning; ATP-EMTP file of the same circuit) | own EMTP-type solver | `emt_transients_electrisim.py`, `emt_network.py`, `emt_solver.py`, `atp_export.py` |
 | | Grid-Forming STATCOM EMT Test (STATCOM and supercapacitors in the time domain) | own EMT model | `grid_forming_emt_electrisim.py` |
 | **Grid Connection & Power Quality** | Grid Code Compliance P-Q and V-Q (U-Q/Pmax) at the point of connection | pandapower | `grid_code_pq_electrisim.py`, `grid_code_vq_electrisim.py` |
 | | Reactive Power Capability (park controller, plant supervisory controller) | pandapower | `park_q_control.py`, `plant_supervisory_control.py`, `storage_q_capability.py` |
