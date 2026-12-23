@@ -203,6 +203,33 @@ def test_time_series_reports_failed_steps():
     print(f"time series OK: {len(failed)} unsolved hour(s) reported, {len(steps_with_rows)} solved")
 
 
+def test_time_series_in_processes():
+    """The same numbers when stretches of hours are solved at the same time as one after the other."""
+    net = network("study_time_series_basic.json")
+    params = dict(TIME_SERIES, time_steps=200, load_profile="daily", generation_profile="solar")
+    limit = pe._TS_PARALLEL_FROM_S
+    try:
+        pe._TS_PARALLEL_FROM_S = 1e9
+        _, one = run(net, params)
+        pe._TS_PARALLEL_FROM_S = 0
+        _, several = run(net, params)
+    finally:
+        pe._TS_PARALLEL_FROM_S = limit
+    assert not one.get("error"), one
+    assert one["failed_time_steps"] == several["failed_time_steps"]
+    assert [(r["id"], r["time_step"]) for r in one["busbars"]] == [(r["id"], r["time_step"]) for r in several["busbars"]]
+    for table, fields in (("busbars", ("vm_pu", "va_degree", "p_mw")), ("lines", ("loading_percent",)),
+                          ("loads", ("p_mw", "q_mvar"))):
+        for a, b in zip(one[table], several[table]):
+            # hours start from other voltages, so they agree to the solver's tolerance
+            assert all(abs(a[f] - b[f]) < 1e-6 for f in fields), (table, a, b)
+    stats = one["voltage_statistics"]
+    for name, values in stats.items():
+        column = [r["vm_pu"] for r in one["busbars"] if r["name"] == name]
+        assert values["min_vm_pu"] == min(column) and values["max_vm_pu"] == max(column)
+    print(f"time series in processes OK: {len(one['busbars'])} bus rows alike")
+
+
 def test_line_between_dc_buses():
     net = network("study_italian_grid_hvdc.json")
     status, data = run(net, LOAD_FLOW)
@@ -302,6 +329,7 @@ def main() -> None:
     test_contingency_leaves_network_unchanged()
     test_statcom_network_in_repeated_studies()
     test_time_series_reports_failed_steps()
+    test_time_series_in_processes()
     test_line_between_dc_buses()
     test_zero_impedance_line_is_named()
     test_minimum_short_circuit_inputs()

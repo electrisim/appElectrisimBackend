@@ -8,7 +8,14 @@ progress through a pipe and sends its result back at the end.
 
 A part whose process cannot start, or dies (for example out of memory), is run again in this process.
 Without ``fork`` (Windows) ``available()`` is False and the study keeps its own way.
+
+OpenBLAS, the matrix library inside numpy and scipy, must not have threads of its own in a process that forks:
+its handler ends them before the fork, and the next large matrix operation of the *parent* then waits for a
+lock for ever (seen with scipy 1.16.3 in blas_thread_init). The server worked until the first study with
+processes, and the next short circuit on that worker never came back. app.py and gunicorn.conf.py therefore set
+OPENBLAS_NUM_THREADS=1 before numpy is loaded; ``available()`` makes sure of it for every other way in.
 """
+import ctypes
 import multiprocessing
 import multiprocessing.connection
 import os
@@ -37,8 +44,46 @@ def cpu_count():
     return max(1, count)
 
 
+def _loaded_openblas():
+    """Paths of the OpenBLAS libraries in this process; numpy, scipy and kvxopt each bring their own."""
+    try:
+        with open('/proc/self/maps', encoding='utf-8', errors='replace') as f:
+            return sorted({line.split(None, 5)[5].strip() for line in f if 'openblas' in line.lower()})
+    except (OSError, IndexError):
+        return []
+
+
+def _one_blas_thread():
+    """Limit every loaded OpenBLAS to one thread. False when one of them cannot be limited."""
+    for path in _loaded_openblas():
+        try:
+            library = ctypes.CDLL(path)
+        except OSError:
+            return False
+        for prefix in ('', 'scipy_'):
+            for suffix in ('', '64_', '_64', '64'):
+                get = getattr(library, f'{prefix}openblas_get_num_threads{suffix}', None)
+                put = getattr(library, f'{prefix}openblas_set_num_threads{suffix}', None)
+                if get is None or put is None:
+                    continue
+                get.argtypes, get.restype = [], ctypes.c_int
+                put.argtypes, put.restype = [ctypes.c_int], None
+                if get() != 1:
+                    put(1)
+                if get() != 1:
+                    return False
+                break
+            else:
+                continue
+            break
+        else:
+            return False                      # an OpenBLAS without the functions we know
+    return True
+
+
 def available():
-    return 'fork' in multiprocessing.get_all_start_methods() and sys.platform != 'darwin'
+    return ('fork' in multiprocessing.get_all_start_methods() and sys.platform != 'darwin'
+            and _one_blas_thread())
 
 
 def _child(connection, function, item):
@@ -76,6 +121,13 @@ def run(function, items, progress=None, cancelled=None, workers=None):
     items = list(items)
     workers = max(1, min(workers or cpu_count(), len(items)))
     progress = progress or (lambda message: None)
+    if not available():
+        results = []
+        for item in items:
+            if cancelled is not None and cancelled():
+                return None
+            results.append(function(item, progress))
+        return results
     context = multiprocessing.get_context('fork')
     results = {}
     waiting = list(range(len(items)))

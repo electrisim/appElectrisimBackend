@@ -3,6 +3,7 @@
 result with its voltage levels in processes as one after the other."""
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -55,6 +56,31 @@ def test_helper():
     assert parallel_sweep.run(lambda item, progress: time.sleep(30), [0, 1], cancelled=stop.is_set, workers=2) is None
     assert time.time() - start < 5, 'stopping took too long'
     print('helper: order, progress, errors, lost process and stopping OK')
+
+
+_MATRICES_AFTER_FORK = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np
+import scipy.linalg
+import parallel_sweep
+a = np.random.default_rng(0).random((300, 300)) + 300 * np.eye(300) + 0j
+for _ in range(3):
+    np.linalg.inv(a), scipy.linalg.inv(a)
+    assert parallel_sweep.run(lambda item, progress: item, range(8), workers=4) == list(range(8))
+np.linalg.inv(a), scipy.linalg.inv(a)
+print('done')
+"""
+
+
+def test_matrices_after_processes():
+    """A large matrix operation after a study with processes waited for ever when OpenBLAS had threads."""
+    for threads in ('4', '1'):
+        env = dict(os.environ, OPENBLAS_NUM_THREADS=threads)
+        out = subprocess.run([sys.executable, '-c', _MATRICES_AFTER_FORK, ROOT], env=env, timeout=60,
+                             capture_output=True, text=True)
+        assert out.stdout.strip() == 'done', (threads, out.stdout, out.stderr[-500:])
+    print('matrix operations after processes OK')
 
 
 def test_pq_study():

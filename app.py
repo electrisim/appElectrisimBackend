@@ -2,6 +2,10 @@
 import os
 import sys
 
+# One thread for matrix operations, set before numpy is loaded: a process whose OpenBLAS has threads must not
+# fork (parallel_sweep.py), and up to a few hundred buses one thread is also the fastest.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+
 
 class _SafeTextStream:
     """A closed Windows console makes print() raise OSError 22 and abort the request.
@@ -190,6 +194,25 @@ def _element_typ(item):
     return typ if isinstance(typ, str) else ''
 
 
+def _gzip(data):
+    """Level 5 packs a study's numbers four times faster than the default (9) into nearly the same size."""
+    return gzip.compress(data, compresslevel=5)
+
+
+@app.after_request
+def _compress_json(response):
+    """Answers made with jsonify leave compressed too; a year of a time series is 15 MB, packed 1.2 MB."""
+    if (response.status_code == 200 and response.mimetype == 'application/json' and not response.is_streamed
+            and not response.direct_passthrough and 'Content-Encoding' not in response.headers
+            and 'gzip' in request.headers.get('Accept-Encoding', '')):
+        data = response.get_data()
+        if len(data) > 1024:
+            response.set_data(_gzip(data))          # sets Content-Length as well
+            response.headers['Content-Encoding'] = 'gzip'
+            response.headers.add('Vary', 'Accept-Encoding')
+    return response
+
+
 @app.after_request
 def add_noindex_header(response):
     """API host is not a website — keep it out of Google Search index."""
@@ -264,7 +287,7 @@ def simulation():
             response_data = cable_ampacity_iec60287.cable_ampacity_study(cable_amp_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -381,7 +404,7 @@ def simulation():
             response_data = opender_electrisim.bess_dispatch_reversal(in_data, bess_rev_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -397,7 +420,7 @@ def simulation():
             response_data = opendss_electrisim.dg_interconnection_screening(in_data, dg_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -416,7 +439,7 @@ def simulation():
                 import traceback            # local to this function: its last lines import it as well
                 traceback.print_exc()
                 out = {'error': str(ex)}
-            response = make_response(gzip.compress(json.dumps(out).encode('utf-8')))
+            response = make_response(_gzip(json.dumps(out).encode('utf-8')))
             response.headers['Content-Encoding'] = 'gzip'
             response.headers['Content-Type'] = 'application/json'
             return response
@@ -496,7 +519,7 @@ def simulation():
             response_data = bess_preliminary_electrisim.bess_preliminary_study(net, bess_prelim_params, in_data)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -571,7 +594,7 @@ def simulation():
             # Check if client accepts gzip compression
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -672,7 +695,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -782,7 +805,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -888,7 +911,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -994,7 +1017,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1021,7 +1044,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1044,7 +1067,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1064,7 +1087,7 @@ def simulation():
                 )
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1083,7 +1106,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1110,7 +1133,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1125,7 +1148,7 @@ def simulation():
                 response_data = andes_electrisim.run_tds(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1139,7 +1162,7 @@ def simulation():
                 response_data = andes_electrisim.run_eig(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1168,7 +1191,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1183,7 +1206,7 @@ def simulation():
                 response_data = opendss_electrisim.dg_interconnection_screening(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1253,7 +1276,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1360,7 +1383,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1379,7 +1402,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1399,7 +1422,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1480,7 +1503,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1496,7 +1519,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1564,7 +1587,7 @@ def simulation():
                 response_data = export_availability_electrisim.export_availability_study(in_data, x)
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1580,7 +1603,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1596,7 +1619,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1632,7 +1655,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1678,7 +1701,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'

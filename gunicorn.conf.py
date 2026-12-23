@@ -23,6 +23,9 @@
 import os
 import tempfile
 
+# Read when numpy is loaded; app.py explains it and sets it too
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+
 worker_class = "gthread"
 workers = 2
 threads = 1

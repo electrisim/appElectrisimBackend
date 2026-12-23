@@ -432,42 +432,94 @@ class _AfterLoss:
     def __init__(self, net, load_idx):
         self.net = net
         self.load_idx = load_idx
+        self.work = None       # one copy for all load flows; what a case switches off is switched on again
+        self.solved = {}       # results found ahead of time by prepare()
         self.cache = {}
         self.runs = 0
         self.skipped = 0
 
+    @staticmethod
+    def key(fault, lost):
+        return fault['kind'], fault['index'], frozenset(lost)
+
     def __call__(self, fault, lost):
-        key = (fault['kind'], fault['index'], frozenset(lost))
+        key = self.key(fault, lost)
         if key in self.cache:
             return self.cache[key]
         if self.runs >= MAX_AFTER_LOAD_FLOWS:
             self.skipped += 1
             return None
         self.runs += 1
-        work = copy.deepcopy(self.net)
-        if fault['kind'] == 'bus':
-            for b in fault['buses']:
-                work.bus.at[b, 'in_service'] = False
-        elif fault['parallel'] > 1:
-            work.line.at[fault['index'], 'parallel'] = int(fault['parallel'] - 1)
-        else:
-            work.line.at[fault['index'], 'in_service'] = False
-        for i in lost:
-            work.load.at[self.load_idx[i], 'in_service'] = False
+        self.cache[key] = self.solved[key] if key in self.solved else self._solve(fault, lost)
+        return self.cache[key]
+
+    def _solve(self, fault, lost):
+        if self.work is None:
+            self.work = copy.deepcopy(self.net)
+        work, undo = self.work, []
+
+        def put(table, idx, column, value):
+            undo.append((table, idx, column, work[table].at[idx, column]))
+            work[table].at[idx, column] = value
+
         out = None
         try:
+            if fault['kind'] == 'bus':
+                for b in fault['buses']:
+                    put('bus', b, 'in_service', False)
+            elif fault['parallel'] > 1:
+                put('line', fault['index'], 'parallel', int(fault['parallel'] - 1))
+            else:
+                put('line', fault['index'], 'in_service', False)
+            for i in lost:
+                put('load', self.load_idx[i], 'in_service', False)
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore')
                 pe.electrisim_runpp_robust(work, calculate_voltage_angles=True, max_plans=3,
                                            **pe._electrisim_enforce_q_lims_kw(work))
-            vm = work.res_bus.vm_pu
+            vm = work.res_bus.vm_pu.copy()
             if vm.notna().any():
                 top = vm.idxmax()
                 out = {'vm': vm, 'max_vm': float(vm.at[top]), 'max_bus': _friendly(self.net, 'bus', top)}
         except Exception:
             out = None
-        self.cache[key] = out
+        for table, idx, column, value in reversed(undo):
+            work[table].at[idx, column] = value
         return out
+
+    def prepare(self, cases, more):
+        """Solve on every processor what the study is about to ask for, case by case: [(fault, lost)].
+
+        ``more(lost, state)`` gives the sites that leave next, so the cases go on in rounds. The study then
+        goes through its cases in its own order and finds the answers ready; one that is missing (the budget
+        of load flows is spent in another order here) it solves itself.
+        """
+        import parallel_sweep
+        workers = parallel_sweep.cpu_count() if parallel_sweep.available() else 1
+        if workers < 2 or len(cases) < 2 * workers:
+            return
+        cases = [(fault, set(lost)) for fault, lost in cases]
+        while cases:
+            wanted = {}
+            for fault, lost in cases:
+                key = self.key(fault, lost)
+                if key not in self.solved:
+                    wanted.setdefault(key, (fault, lost))
+            wanted = list(wanted.items())[:max(MAX_AFTER_LOAD_FLOWS - len(self.solved), 0)]
+            if len(wanted) < 2 * workers:
+                return
+            size = math.ceil(len(wanted) / (3 * workers))
+            for part in parallel_sweep.run(
+                    lambda items, _progress: [(key, self._solve(*case)) for key, case in items],
+                    [wanted[i:i + size] for i in range(0, len(wanted), size)], workers=workers):
+                self.solved.update(part)
+            rounds = []
+            for fault, lost in cases:
+                state = self.solved.get(self.key(fault, lost))
+                leaving = more(lost, state) if state else None
+                if leaving:
+                    rounds.append((fault, lost | leaving))
+            cases = rounds
 
 
 def _first_stage(bands, seconds, v, transfer, dips, counter, isolated):
@@ -569,6 +621,15 @@ def _study(net, params, in_data):
     leaves = ('isolated', 'curve', 'counter')
     order = sorted(range(len(rows)), key=lambda r: -sum(p_mw[i] for i in range(n_loads) if rows[r]['why'][i] in leaves))
     progress('Voltages after the load loss…')
+
+    def leaves_next(lost, state):
+        """Sites whose voltage is too high once the ``lost`` ones have gone."""
+        return {i for i in range(n_loads) if i not in lost and i not in high_before
+                and _num(state['vm'].get(buses[i]), 0.0) > v_high + 1e-9}
+
+    first_lost = [(rows[r], {i for i in range(n_loads) if rows[r]['why'][i] in leaves}) for r in order]
+    after.prepare([(row['fault'], lost) for row, lost in first_lost
+                   if any(row['why'][i] in ('curve', 'counter') for i in lost)], leaves_next)
     for r in order:
         row = rows[r]
         lost = {i for i in range(n_loads) if row['why'][i] in leaves}
@@ -581,8 +642,7 @@ def _study(net, params, in_data):
             if state is None:
                 break
             row['max_vm'], row['max_bus'] = state['max_vm'], state['max_bus']
-            more = {i for i in range(n_loads) if i not in lost and i not in high_before
-                    and _num(state['vm'].get(buses[i]), 0.0) > v_high + 1e-9}
+            more = leaves_next(lost, state)
             if not more:
                 break
             for i in more:

@@ -14264,24 +14264,48 @@ def _ts_resolve_profile_mode(mode, values, orig_p):
     return mode
 
 
-def _ts_set_pq(table, idx, orig_p, orig_q, value, mode):
-    op = float(orig_p.loc[idx])
-    oq = float(orig_q.loc[idx]) if orig_q is not None else 0.0
-    if mode == 'absolute':
-        new_p = float(value)
-        if op != 0:
-            net_q = oq * (new_p / op)
-        elif oq != 0:
-            net_q = oq
+def _ts_profile_columns(table, kind, preset, resolved_profiles, time_steps):
+    """P and Q of loads or generators at every step: [(table, column, values [step, element])].
+
+    An element with a profile of its own follows that, every other one the preset. A scale factor changes
+    P and Q alike; an absolute MW value keeps the power factor of the element.
+    """
+    p0 = table['p_mw'].to_numpy(dtype=float, copy=True)
+    has_q = 'q_mvar' in table.columns
+    q0 = table['q_mvar'].to_numpy(dtype=float, copy=True) if has_q else np.zeros(len(table))
+    steps = np.arange(time_steps)
+    common = np.asarray(preset, dtype=float)[steps % len(preset)]
+    p, q = np.outer(common, p0), np.outer(common, q0)
+    for i, name in enumerate(table['name'].tolist()):
+        spec = resolved_profiles.get(str(name))
+        if not spec or spec.get('element_type') != kind:
+            continue
+        values = np.asarray(spec['values'], dtype=float)
+        if spec.get('mode', 'scale') != 'absolute':
+            p[:, i], q[:, i] = p0[i] * values, q0[i] * values
+            continue
+        p[:, i] = values
+        if p0[i] != 0:
+            q[:, i] = q0[i] * (values / p0[i])
         else:
-            net_q = new_p * 0.66
-    else:
-        scale = float(value)
-        new_p = op * scale
-        net_q = oq * scale
-    table.loc[idx, 'p_mw'] = new_p
-    if 'q_mvar' in table.columns:
-        table.loc[idx, 'q_mvar'] = net_q
+            q[:, i] = q0[i] if q0[i] != 0 else values * 0.66
+    return [(table, 'p_mw', p)] + ([(table, 'q_mvar', q)] if has_q else [])
+
+
+def _ts_storage_columns(table, resolved_profiles, time_steps):
+    """P of the batteries at every step. Those without a profile keep the P of the diagram."""
+    p0 = table['p_mw'].to_numpy(dtype=float, copy=True)
+    p = np.tile(p0, (time_steps, 1))
+    changed = False
+    for i, name in enumerate(table['name'].tolist()):
+        spec = resolved_profiles.get(str(name))
+        if not spec or spec.get('element_type') != 'storage':
+            continue
+        # Positive = charging, negative = discharging (pandapower convention).
+        values = np.asarray(spec['values'], dtype=float)
+        p[:, i] = values if spec.get('mode') == 'absolute' else p0[i] * values
+        changed = True
+    return [(table, 'p_mw', p)] if changed else []
 
 
 def _ts_run_powerflow(net, timeseries_params, time_index, prev_converged):
@@ -14307,6 +14331,10 @@ def _ts_run_powerflow(net, timeseries_params, time_index, prev_converged):
     return bool(net.converged)
 
 
+# A run expected to take longer than this uses all processors
+_TS_PARALLEL_FROM_S = 3.0
+
+
 def time_series_simulation(net, timeseries_params):
     """
     Sequential AC power flow over time steps with scaled loads and generators.
@@ -14330,14 +14358,6 @@ def time_series_simulation(net, timeseries_params):
         # One hour per step; timedelta keeps runs longer than 24 steps valid (hour=24 raised ValueError).
         _ts_start = datetime.datetime(2024, 1, 1)
         time_stamps = [_ts_start + datetime.timedelta(hours=h) for h in range(time_steps)]
-
-        orig_load_p = net.load['p_mw'].copy() if len(net.load) > 0 else None
-        orig_load_q = net.load['q_mvar'].copy() if len(net.load) > 0 else None
-        orig_gen_p = net.gen['p_mw'].copy() if len(net.gen) > 0 else None
-        orig_gen_q = net.gen['q_mvar'].copy() if len(net.gen) > 0 and 'q_mvar' in net.gen.columns else None
-        orig_sgen_p = net.sgen['p_mw'].copy() if len(net.sgen) > 0 else None
-        orig_sgen_q = net.sgen['q_mvar'].copy() if len(net.sgen) > 0 else None
-        orig_storage_p = net.storage['p_mw'].copy() if len(net.storage) > 0 else None
 
         load_profile_values = _ts_build_load_preset(load_profile, time_steps)
         gen_profile_values = _ts_build_gen_preset(generation_profile, time_steps)
@@ -14373,258 +14393,131 @@ def time_series_simulation(net, timeseries_params):
                     'id': str(elem_name),
                 }
 
-        def _element_profile(name, element_type, t, global_values):
-            spec = resolved_profiles.get(str(name))
-            if spec and spec.get('element_type') == element_type:
-                return spec['values'][t], spec.get('mode', 'scale')
-            return global_values[t % len(global_values)], 'scale'
-
-        all_results = []
-        prev_converged = False
-        failed_time_steps = []
-        first_failure = None
-
         # STATCOMs are solved as equivalent voltage sources, as in the Load Flow study.
         if _electrisim_net_has_facts(net):
             _electrisim_validate_ssc(net)
             _electrisim_ssc_to_equivalent_gens(net)
 
-        for t in range(time_steps):
-            if orig_load_p is not None:
-                for idx in net.load.index:
-                    elem_name = str(net.load.loc[idx, 'name'])
-                    val, mode = _element_profile(elem_name, 'load', t, load_profile_values)
-                    _ts_set_pq(net.load, idx, orig_load_p, orig_load_q, val, mode)
+        # P and Q of every element at every step, as whole columns: (table, column, values [step, element])
+        inputs = []
+        for table, kind, preset in ((net.load, 'load', load_profile_values), (net.sgen, 'sgen', gen_profile_values),
+                                    (net.gen, 'gen', gen_profile_values)):
+            if len(table):
+                inputs.extend(_ts_profile_columns(table, kind, preset, resolved_profiles, time_steps))
+        if len(net.storage):
+            inputs.extend(_ts_storage_columns(net.storage, resolved_profiles, time_steps))
 
-            if orig_sgen_p is not None:
-                for idx in net.sgen.index:
-                    elem_name = str(net.sgen.loc[idx, 'name'])
-                    val, mode = _element_profile(elem_name, 'sgen', t, gen_profile_values)
-                    _ts_set_pq(net.sgen, idx, orig_sgen_p, orig_sgen_q, val, mode)
+        # Snapshots: only the columns the answer needs
+        wanted = {
+            'bus': ('vm_pu', 'va_degree', 'p_mw', 'q_mvar'), 'line': ('loading_percent', 'p_from_mw', 'p_to_mw'),
+            'load': ('p_mw', 'q_mvar'), 'sgen': ('p_mw', 'q_mvar'), 'gen': ('p_mw', 'q_mvar', 'vm_pu'),
+            'trafo': ('loading_percent', 'p_hv_mw', 'q_hv_mvar'), 'trafo3w': ('loading_percent', 'p_hv_mw'),
+            'ext_grid': ('p_mw', 'q_mvar'), 'storage': ('p_mw', 'q_mvar'),
+        }
+        wanted = {table: fields for table, fields in wanted.items() if len(net[table])}
 
-            if orig_gen_p is not None:
-                for idx in net.gen.index:
-                    elem_name = str(net.gen.loc[idx, 'name'])
-                    val, mode = _element_profile(elem_name, 'gen', t, gen_profile_values)
-                    _ts_set_pq(net.gen, idx, orig_gen_p, orig_gen_q, val, mode)
+        def _snapshot():
+            taken = {}
+            for table, fields in wanted.items():
+                res = net['res_' + table]
+                taken[table] = (res.index.to_numpy(copy=True), [
+                    res[f].to_numpy(dtype=float, copy=True) if f in res.columns else None for f in fields])
+            return taken
 
-            if orig_storage_p is not None:
-                for idx in net.storage.index:
-                    spec = resolved_profiles.get(str(net.storage.loc[idx, 'name']))
-                    if not spec or spec.get('element_type') != 'storage':
-                        continue
-                    # Positive = charging, negative = discharging (pandapower convention).
-                    val = float(spec['values'][t])
-                    if spec.get('mode') == 'absolute':
-                        net.storage.loc[idx, 'p_mw'] = val
-                    else:
-                        net.storage.loc[idx, 'p_mw'] = float(orig_storage_p.loc[idx]) * val
+        def _solve_steps(steps, prev_converged):
+            """[(step, converged, snapshot or None, reason)], each step started from the one before."""
+            solved = []
+            for t in steps:
+                for table, column, values in inputs:
+                    table[column] = values[t]
+                # One hour that cannot be solved (voltage collapse at peak load, for example) used to
+                # abort the whole study. It is now reported as a failed step and the run goes on.
+                try:
+                    prev_converged = _ts_run_powerflow(net, timeseries_params, t, prev_converged)
+                except Exception as step_err:
+                    prev_converged = False
+                    solved.append((t, False, None, str(step_err)))
+                    continue
+                solved.append((t, bool(net.converged), _snapshot(), None))
+            return solved, prev_converged
 
-            # One hour that cannot be solved (voltage collapse at peak load, for example) used to
-            # abort the whole study. It is now reported as a failed step and the run goes on.
-            try:
-                prev_converged = _ts_run_powerflow(net, timeseries_params, t, prev_converged)
-            except Exception as step_err:
-                prev_converged = False
-                failed_time_steps.append(t)
-                if first_failure is None:
-                    first_failure = step_err
-                all_results.append({'time_step': t, 'converged': False, 'bus_results': None,
-                                    'line_results': None})
-                continue
+        # The first step tells how long a step takes. A longer run then goes on in several processes,
+        # each with its own stretch of hours that starts from the voltages of the first one.
+        first = min(time_steps, 1)
+        start = time.perf_counter()
+        all_results, prev_converged = _solve_steps(range(first), False)
+        step_seconds = time.perf_counter() - start
+        import parallel_sweep
+        workers = parallel_sweep.cpu_count() if parallel_sweep.available() else 1
+        if workers > 1 and time_steps > 4 * workers and step_seconds * time_steps > _TS_PARALLEL_FROM_S:
+            size = max(math.ceil((time_steps - first) / (workers * 3)), 8)
+            for part, _ in parallel_sweep.run(
+                    lambda steps, _progress: _solve_steps(steps, prev_converged),
+                    [range(i, min(i + size, time_steps)) for i in range(first, time_steps, size)], workers=workers):
+                all_results.extend(part)
+        else:
+            all_results.extend(_solve_steps(range(first, time_steps), prev_converged)[0])
 
-            all_results.append({
-                'time_step': t,
-                'converged': net.converged,
-                'bus_results': net.res_bus.copy(),
-                'line_results': net.res_line.copy(),
-                'gen_results': net.res_gen.copy() if len(net.gen) > 0 else None,
-                'sgen_results': net.res_sgen.copy() if len(net.sgen) > 0 else None,
-                'load_results': net.res_load.copy() if len(net.load) > 0 else None,
-                'trafo_results': net.res_trafo.copy() if len(net.trafo) > 0 else None,
-                'trafo3w_results': net.res_trafo3w.copy() if len(net.trafo3w) > 0 else None,
-                'ext_grid_results': net.res_ext_grid.copy() if len(net.ext_grid) > 0 else None,
-                'storage_results': net.res_storage.copy() if len(net.storage) > 0 else None,
-            })
-
+        failed_time_steps = [t for t, _, taken, _ in all_results if taken is None]
         if failed_time_steps and len(failed_time_steps) == len(all_results):
             raise RuntimeError(
-                f"no time step could be solved (step 0: {first_failure}). Run Load Flow on the "
+                f"no time step could be solved (step 0: {all_results[0][3]}). Run Load Flow on the "
                 "diagram first; if it converges, check the profiles for unrealistic values.")
-
-        # Prepare results
-        class TimeSeriesBusOut(object):
-            def __init__(self, name: str, id: str, time_step: int, vm_pu: float, va_degree: float, p_mw: float, q_mvar: float):
-                self.name = name
-                self.id = id
-                self.time_step = time_step
-                self.vm_pu = vm_pu
-                self.va_degree = va_degree
-                self.p_mw = p_mw
-                self.q_mvar = q_mvar
-        
-        class TimeSeriesLineOut(object):
-            def __init__(self, name: str, id: str, time_step: int, loading_percent: float, p_from_mw: float, p_to_mw: float,
-                         from_bus: str = None, to_bus: str = None):
-                self.name = name
-                self.id = id
-                self.time_step = time_step
-                self.loading_percent = loading_percent
-                self.p_from_mw = p_from_mw
-                self.p_to_mw = p_to_mw
-                self.from_bus = from_bus
-                self.to_bus = to_bus
-
-        class TimeSeriesLoadOut(object):
-            def __init__(self, name: str, id: str, time_step: int, p_mw: float, q_mvar: float):
-                self.name = name
-                self.id = id
-                self.time_step = time_step
-                self.p_mw = p_mw
-                self.q_mvar = q_mvar
-
-        class TimeSeriesSgenOut(object):
-            def __init__(self, name: str, id: str, time_step: int, p_mw: float, q_mvar: float):
-                self.name = name
-                self.id = id
-                self.time_step = time_step
-                self.p_mw = p_mw
-                self.q_mvar = q_mvar
-        
-        # Collect results for each time step (from sequential runpp snapshots)
-        all_busbars = []
-        all_lines = []
-        all_loads = []
-        all_sgens = []
-
-        for result in all_results:
-            if not result['converged']:
-                continue   # failed step: no rows, listed in failed_time_steps
-            t = result['time_step']
-            bus_results = result['bus_results']
-            line_results = result['line_results']
-            load_results = result.get('load_results')
-            sgen_results = result.get('sgen_results')
-
-            for idx, bus in bus_results.iterrows():
-                bus_name = net.bus.loc[idx, 'name']
-                user_friendly_name = getattr(net, 'user_friendly_names', {}).get(bus_name, bus_name)
-                all_busbars.append(TimeSeriesBusOut(
-                    name=get_display_name(user_friendly_name, bus_name, 'Bus', idx, 'timeseries'),
-                    id=str(bus_name),
-                    time_step=t,
-                    vm_pu=safe_float(bus['vm_pu']),
-                    va_degree=safe_float(bus['va_degree']),
-                    p_mw=safe_float(bus['p_mw']),
-                    q_mvar=safe_float(bus['q_mvar'])
-                ))
-
-            for idx, line in line_results.iterrows():
-                line_name = net.line.loc[idx, 'name']
-                user_friendly_name = getattr(net, 'user_friendly_names', {}).get(line_name, line_name)
-                all_lines.append(TimeSeriesLineOut(
-                    name=get_display_name(user_friendly_name, line_name, 'Line', idx, 'timeseries'),
-                    id=str(line_name),
-                    time_step=t,
-                    loading_percent=safe_float(line['loading_percent']),
-                    p_from_mw=safe_float(line['p_from_mw']),
-                    p_to_mw=safe_float(line['p_to_mw']),
-                    from_bus=str(net.bus.loc[net.line.loc[idx, 'from_bus'], 'name']),
-                    to_bus=str(net.bus.loc[net.line.loc[idx, 'to_bus'], 'name'])
-                ))
-
-            if load_results is not None:
-                for idx, load in load_results.iterrows():
-                    load_name = net.load.loc[idx, 'name']
-                    user_friendly_name = getattr(net, 'user_friendly_names', {}).get(load_name, load_name)
-                    all_loads.append(TimeSeriesLoadOut(
-                        name=get_display_name(user_friendly_name, load_name, 'Load', idx, 'timeseries'),
-                        id=str(load_name),
-                        time_step=t,
-                        p_mw=safe_float(load['p_mw']),
-                        q_mvar=safe_float(load['q_mvar'])
-                    ))
-
-            if sgen_results is not None:
-                for idx, sgen in sgen_results.iterrows():
-                    sgen_name = net.sgen.loc[idx, 'name']
-                    user_friendly_name = getattr(net, 'user_friendly_names', {}).get(sgen_name, sgen_name)
-                    all_sgens.append(TimeSeriesSgenOut(
-                        name=get_display_name(user_friendly_name, sgen_name, 'Static Generator', idx, 'timeseries'),
-                        id=str(sgen_name),
-                        time_step=t,
-                        p_mw=safe_float(sgen['p_mw']),
-                        q_mvar=safe_float(sgen['q_mvar'])
-                    ))
 
         ufn_map = getattr(net, 'user_friendly_names', {}) or {}
 
-        def _ts_rows(table, res_key, kind, fields):
+        def _ts_rows(table, kind, extra=None, converged_only=False):
+            """One row per element and step: name, id, time_step, the values, and what ``extra(idx)`` adds."""
+            if table not in wanted:
+                return []
+            fields = wanted[table]
+            labels = {}
+            for idx in net[table].index:
+                tech = net[table].at[idx, 'name']
+                labels[idx] = {
+                    'name': get_display_name(ufn_map.get(tech, tech), tech, kind, idx, 'timeseries'),
+                    'id': str(tech), **(extra(idx) if extra else {})}
             rows = []
-            for result in all_results:
-                res = result.get(res_key)
-                if res is None:
-                    continue
-                for idx, r in res.iterrows():
-                    tech = net[table].loc[idx, 'name']
-                    row = {
-                        'name': get_display_name(ufn_map.get(tech, tech), tech, kind, idx, 'timeseries'),
-                        'id': str(tech),
-                        'time_step': result['time_step'],
-                    }
-                    for f in fields:
-                        row[f] = safe_float(r[f]) if f in r.index else 0.0
-                    rows.append(row)
+            for t, converged, taken, _ in all_results:
+                if taken is None or (converged_only and not converged):
+                    continue   # failed step: no rows, listed in failed_time_steps
+                index, columns = taken[table]
+                values = [[0.0] * len(index) if c is None else np.where(np.isnan(c), 0.0, c).tolist() for c in columns]
+                for idx, *row in zip(index.tolist(), *values):
+                    rows.append({**labels[idx], 'time_step': t, **dict(zip(fields, row))})
             return rows
 
-        all_trafos = _ts_rows('trafo', 'trafo_results', 'Transformer', ('loading_percent', 'p_hv_mw', 'q_hv_mvar'))
-        all_trafos3w = _ts_rows('trafo3w', 'trafo3w_results', 'Three Winding Transformer', ('loading_percent', 'p_hv_mw'))
-        all_ext_grids = _ts_rows('ext_grid', 'ext_grid_results', 'External Grid', ('p_mw', 'q_mvar'))
-        all_gens = _ts_rows('gen', 'gen_results', 'Generator', ('p_mw', 'q_mvar', 'vm_pu'))
-        all_storages = _ts_rows('storage', 'storage_results', 'Storage', ('p_mw', 'q_mvar'))
+        def _ts_line_ends(idx):
+            return {end: str(net.bus.at[net.line.at[idx, end], 'name']) for end in ('from_bus', 'to_bus')}
 
-        # Summary statistics with display names (user-friendly + technical ID)
-        vm_stats = {}
-        for idx, bus in net.bus.iterrows():
-            bus_name = bus['name']
-            user_friendly_name = getattr(net, 'user_friendly_names', {}).get(bus_name, bus_name)
-            display_name = get_display_name(user_friendly_name, bus_name, 'Bus', idx, 'timeseries')
-            vm_values = [all_busbars[i].vm_pu for i in range(len(all_busbars)) 
-                        if all_busbars[i].name == display_name]
-            if vm_values:  # Check if list is not empty
-                vm_stats[display_name] = {
-                    'min_vm_pu': min(vm_values),
-                    'max_vm_pu': max(vm_values),
-                    'avg_vm_pu': sum(vm_values) / len(vm_values)
-                }
-            else:
-                vm_stats[display_name] = {
-                    'min_vm_pu': 0.0,
-                    'max_vm_pu': 0.0,
-                    'avg_vm_pu': 0.0
-                }
-        
-        loading_stats = {}
-        for idx, line in net.line.iterrows():
-            line_name = line['name']
-            user_friendly_name = getattr(net, 'user_friendly_names', {}).get(line_name, line_name)
-            display_name = get_display_name(user_friendly_name, line_name, 'Line', idx, 'timeseries')
-            loading_values = [all_lines[i].loading_percent for i in range(len(all_lines)) 
-                             if all_lines[i].name == display_name]
-            if loading_values:  # Check if list is not empty
-                loading_stats[display_name] = {
-                    'min_loading_percent': min(loading_values),
-                    'max_loading_percent': max(loading_values),
-                    'avg_loading_percent': sum(loading_values) / len(loading_values)
-                }
-            else:
-                loading_stats[display_name] = {
-                    'min_loading_percent': 0.0,
-                    'max_loading_percent': 0.0,
-                    'avg_loading_percent': 0.0
-                }
-        
-        timeseries_converged = all(result['converged'] for result in all_results)
+        all_busbars = _ts_rows('bus', 'Bus', converged_only=True)
+        all_lines = _ts_rows('line', 'Line', _ts_line_ends, converged_only=True)
+        all_loads = _ts_rows('load', 'Load', converged_only=True)
+        all_sgens = _ts_rows('sgen', 'Static Generator', converged_only=True)
+        all_trafos = _ts_rows('trafo', 'Transformer')
+        all_trafos3w = _ts_rows('trafo3w', 'Three Winding Transformer')
+        all_ext_grids = _ts_rows('ext_grid', 'External Grid')
+        all_gens = _ts_rows('gen', 'Generator')
+        all_storages = _ts_rows('storage', 'Storage')
+
+        def _ts_statistics(table, kind, rows, field):
+            """Smallest, largest and mean value per display name; elements with the same name count together."""
+            by_name = {}
+            for row in rows:
+                by_name.setdefault(row['name'], []).append(row[field])
+            stats = {}
+            for idx in net[table].index:
+                tech = net[table].at[idx, 'name']
+                display_name = get_display_name(ufn_map.get(tech, tech), tech, kind, idx, 'timeseries')
+                values = by_name.get(display_name) or [0.0]
+                stats[display_name] = {f'min_{field}': min(values), f'max_{field}': max(values),
+                                       f'avg_{field}': sum(values) / len(values)}
+            return stats
+
+        vm_stats = _ts_statistics('bus', 'Bus', all_busbars, 'vm_pu')
+        loading_stats = _ts_statistics('line', 'Line', all_lines, 'loading_percent')
+
+        timeseries_converged = all(converged for _, converged, _, _ in all_results)
         
         return {
             'timeseries_converged': timeseries_converged,
@@ -14635,16 +14528,16 @@ def time_series_simulation(net, timeseries_params):
             'load_profile_values': load_profile_values,
             'generation_profile_values': gen_profile_values,
             'profiles_used': profiles_used,
-            'busbars': [vars(bus) for bus in all_busbars],
-            'lines': [vars(line) for line in all_lines],
-            'loads': [vars(ld) for ld in all_loads],
-            'sgens': [vars(sg) for sg in all_sgens],
+            'busbars': all_busbars,
+            'lines': all_lines,
+            'loads': all_loads,
+            'sgens': all_sgens,
             'gens': all_gens,
             'transformers': all_trafos,
             'transformers3w': all_trafos3w,
             'externalgrids': all_ext_grids,
             'storages': all_storages,
-            'time_step_converged': [bool(r['converged']) for r in all_results],
+            'time_step_converged': [converged for _, converged, _, _ in all_results],
             'failed_time_steps': failed_time_steps,
             'voltage_statistics': vm_stats,
             'loading_statistics': loading_stats,
