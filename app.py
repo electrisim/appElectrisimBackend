@@ -413,6 +413,7 @@ def simulation():
             try:
                 out = powerfactory_export.export(pf_export_params, in_data)
             except Exception as ex:
+                import traceback            # local to this function: its last lines import it as well
                 traceback.print_exc()
                 out = {'error': str(ex)}
             response = make_response(gzip.compress(json.dumps(out).encode('utf-8')))

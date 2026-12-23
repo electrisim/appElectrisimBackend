@@ -413,10 +413,25 @@ def powsybl(out):
     near('PowSyBl: highest voltage', v.max(), out['check']['vm_max'], 3e-4)
 
 
+def endpoint():
+    """The server passes the reason of a failed export on to the user."""
+    try:
+        import app
+    except ImportError as exc:
+        print(f'The server cannot be started here ({exc}): its error message is not checked')
+        return
+    import gzip
+    with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+        answer = app.app.test_client().post('/', json={'powerfactory_export_params': {'typ': 'PowerFactoryExport'}})
+    text = answer.data if answer.data[:2] != b'\x1f\x8b' else gzip.decompress(answer.data)
+    message = json.loads(text).get('error', '')
+    ok('a failed export gives its reason', answer.status_code == 200 and message and 'traceback' not in message, f'{answer.status_code} {message}')
+
+
 if __name__ == '__main__':
     logging.disable(logging.WARNING)
     warnings.simplefilter('ignore')
-    for case in (elements, study, operating_point):
+    for case in (elements, study, operating_point, endpoint):
         case()
     print('PowerFactory export: ' + (f'{failed} failed' if failed else 'all checks passed'))
     sys.exit(1 if failed else 0)
