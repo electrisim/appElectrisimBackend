@@ -10,6 +10,7 @@ from pandapower.diagnostic import diagnostic
 import pandapower.topology as top
 from typing import List
 import math
+import time
 import traceback
 import json
 import numpy as np
@@ -11535,20 +11536,24 @@ def _contingency_num(value):
 
 def _contingency_limit_violations(net, voltage_limits, thermal_limits, min_vm_pu, max_vm_pu,
                                   max_loading_percent):
-    """Voltage and loading limit violations in the load-flow results currently held by ``net``."""
+    """Voltage and loading limit violations in the load-flow results currently held by ``net``.
+
+    A list of (key, violation); the key (table, index) names the element beyond doubt, as two lines
+    may have the same name.
+    """
     found = []
     if voltage_limits and not net.res_bus.empty:
         vm = net.res_bus.vm_pu
         for bus_idx in vm.index[(vm < min_vm_pu) | (vm > max_vm_pu)]:
             value = float(vm.at[bus_idx])
             bus_name = _contingency_friendly_name(net, net.bus.at[bus_idx, 'name'])
-            found.append({
+            found.append((('bus', bus_idx), {
                 'type': 'voltage',
                 'element': f"Bus_{bus_name}",
                 'description': f"Voltage violation: {value:.3f} p.u.",
                 'severity': 'high' if value < 0.9 or value > 1.1 else 'medium',
                 'value': value,
-            })
+            }))
     if thermal_limits:
         for table_name, res_name, prefix, label in (('line', 'res_line', 'Line', 'Line'),
                                                     ('trafo', 'res_trafo', 'Trafo', 'Transformer'),
@@ -11561,32 +11566,58 @@ def _contingency_limit_violations(net, voltage_limits, thermal_limits, min_vm_pu
             for idx in loading.index[loading > max_loading_percent]:
                 value = float(loading.at[idx])
                 name = _contingency_friendly_name(net, table.at[idx, 'name'])
-                found.append({
+                found.append(((table_name, idx), {
                     'type': 'thermal',
                     'element': f"{prefix}_{name}",
                     'description': f"{label} overload: {value:.1f}%",
                     'severity': 'high' if value > 120 else 'medium',
                     'value': value,
-                })
+                }))
     return found
 
 
-def _contingency_mark_pre_existing(case_violations, base_by_key):
-    """Flag violations the network already has with nothing switched out.
+def _contingency_mark_pre_existing(limit_violations, base_violations, base_position):
+    """The violations of an outage, with those flagged that the network has with nothing switched out.
 
     Without this every contingency lists the same base-case violation, and the ones an
     outage really causes are hard to find.
     """
-    for violation in case_violations:
-        base = base_by_key.get((violation['type'], violation['element']))
-        if base is None:
+    for key, violation in limit_violations:
+        if key not in base_position:
             continue
+        base = base_violations[base_position[key]]
         violation['pre_existing'] = True
         violation['base_value'] = base['value']
         if violation['type'] == 'voltage':
             violation['description'] += f" (base case: {base['value']:.3f} p.u.)"
         else:
             violation['description'] += f" (base case: {base['value']:.1f}%)"
+    return [violation for _, violation in limit_violations]
+
+
+def _contingency_split_pre_existing(limit_violations, base_violations, base_position):
+    """The short form of the same: (violations the outage causes, [changed, gone]).
+
+    A network with 400 violations of its own has them in every outage; spelled out for each of 1751
+    outages they made an answer of 300 MB. Here an outage only says what is different:
+    changed: [position in the base case violations, new value, 1 when severe], if it shows in the
+             digits that are displayed;
+    gone:    positions of base case violations the outage removes.
+    The results window puts the full list together again (results/contingencyViolations.js).
+    """
+    caused, changed, kept = [], [], set()
+    for key, violation in limit_violations:
+        position = base_position.get(key)
+        if position is None:
+            caused.append(violation)
+            continue
+        kept.add(position)
+        base = base_violations[position]
+        digits = 3 if violation['type'] == 'voltage' else 1
+        value = round(violation['value'], digits)
+        if value != round(base['value'], digits) or violation['severity'] != base['severity']:
+            changed.append([position, value, 1 if violation['severity'] == 'high' else 0])
+    return caused, [changed, [i for i in range(len(base_violations)) if i not in kept]]
 
 
 def _contingency_result_rows(net):
@@ -11626,6 +11657,10 @@ def _contingency_result_rows(net):
     return buses, lines, trafos
 
 
+# A screening expected to take longer than this uses all processors; starting them takes about 0.1 s
+_CONTINGENCY_PARALLEL_FROM_S = 1.5
+
+
 def contingency_analysis(net, contingency_params):
     """
     N-1 screening: switch out each in-service element of the selected type in turn, run an
@@ -11658,6 +11693,7 @@ def contingency_analysis(net, contingency_params):
 
         # Base case (nothing switched out). Its violations are reported once and flagged in
         # every contingency, so the ones an outage causes stand out.
+        base_start = time.perf_counter()
         try:
             electrisim_runpp_robust(net, algorithm='nr', calculate_voltage_angles=True,
                                     **_electrisim_enforce_q_lims_kw(net))
@@ -11666,6 +11702,8 @@ def contingency_analysis(net, contingency_params):
                 "The load flow of the intact network did not converge, so no outage can be "
                 "screened. Run Load Flow first and resolve the problems it reports. "
                 f"({base_exc})")})
+
+        base_seconds = time.perf_counter() - base_start
 
         # Buses that are dead before any outage (open switch, spare section) are not an
         # effect of a contingency: name them once and leave them out of every case.
@@ -11678,9 +11716,11 @@ def contingency_analysis(net, contingency_params):
                 f"{len(base_dead)} bus(es) are not supplied in the intact network and are left out "
                 f"of the screening: {shown}.")
 
-        base_violations = _contingency_limit_violations(
+        base_rows = _contingency_limit_violations(
             net, voltage_limits, thermal_limits, min_vm_pu, max_vm_pu, max_loading_percent)
-        base_by_key = {(v['type'], v['element']): v for v in base_violations}
+        base_violations = [violation for _, violation in base_rows]
+        base_position = {key: i for i, (key, _) in enumerate(base_rows)}
+        compact = _contingency_flag(contingency_params.get('compact'), default=False)
 
         contingency_cases = []
 
@@ -11712,12 +11752,13 @@ def contingency_analysis(net, contingency_params):
                 f"{len(net.trafo) + len(net.trafo3w)} transformers and {len(net.gen)} generators.")},
                 separators=(',', ':'))
 
-        contingency_results = []
-        violations = []
-        critical_contingencies = []
-        worst = None   # (violation count, name, rows) of the converged case shown in the tables
+        def _is_worse(count, case_name, worst):
+            """worst: (violation count, name, rows) of the converged case shown in the tables so far."""
+            return (worst is None or count > worst[0]
+                    or (count == worst[0] and count > 0 and case_name.casefold() < worst[1].casefold()))
 
-        for contingency_case in contingency_cases:
+        def _screen(contingency_case, worst):
+            """One outage: its result, its entry in the list of critical ones (or None), the worst case so far."""
             # The element is switched out on the network itself and switched back in afterwards:
             # copying the whole network for every case dominated the run time on large diagrams.
             table = getattr(net, contingency_case['type'])
@@ -11755,31 +11796,39 @@ def contingency_analysis(net, contingency_params):
 
                 limit_violations = _contingency_limit_violations(
                     net, voltage_limits, thermal_limits, min_vm_pu, max_vm_pu, max_loading_percent)
-                _contingency_mark_pre_existing(limit_violations, base_by_key)
-                case_violations.extend(limit_violations)
+                count = len(case_violations) + len(limit_violations)
+                severe = bool(case_violations) or any(v['severity'] == 'high' for _, v in limit_violations)
+                if compact:
+                    caused, base_changes = _contingency_split_pre_existing(
+                        limit_violations, base_violations, base_position)
+                    case_violations.extend(caused)
+                else:
+                    case_violations.extend(_contingency_mark_pre_existing(
+                        limit_violations, base_violations, base_position))
 
-                contingency_results.append({
+                result = {
                     'name': contingency_case['name'],
                     'description': contingency_case['description'],
                     'converged': True,
                     'violations': case_violations,
                     'new_violations': sum(1 for v in case_violations if not v.get('pre_existing')),
-                })
-
-                if case_violations:
-                    violations.extend(case_violations)
-                    if any(v['severity'] == 'high' for v in case_violations):
-                        critical_contingencies.append({
-                            'name': contingency_case['name'],
-                            'description': contingency_case['description'],
-                            'violations': len(case_violations)
-                        })
+                }
+                if compact:
+                    result['violation_count'] = count
+                    result['base'] = base_changes
+                critical = None
+                if severe:
+                    critical = {
+                        'name': contingency_case['name'],
+                        'description': contingency_case['description'],
+                        'violations': count
+                    }
 
                 # Keep full result rows only for the case shown in the result tables.
-                count, case_name = len(case_violations), contingency_case['name']
-                if (worst is None or count > worst[0]
-                        or (count == worst[0] and count > 0 and case_name.casefold() < worst[1].casefold())):
+                case_name = contingency_case['name']
+                if _is_worse(count, case_name, worst):
                     worst = (count, case_name, _contingency_result_rows(net))
+                return result, critical, worst
 
             except Exception as e:
                 err_text = str(e)
@@ -11799,7 +11848,7 @@ def contingency_analysis(net, contingency_params):
                     violation_desc = err_text
                     violation_type = 'error'
 
-                contingency_results.append({
+                result = {
                     'name': contingency_case['name'],
                     'description': contingency_case['description'],
                     'converged': False,
@@ -11811,20 +11860,50 @@ def contingency_analysis(net, contingency_params):
                         'severity': 'high'
                     }],
                     'new_violations': 1,
-                })
-                critical_contingencies.append({
+                }
+                critical = {
                     'name': contingency_case['name'],
                     'description': failure_desc,
                     'violations': 1
-                })
+                }
+                return result, critical, worst
             finally:
                 table.at[element_idx, 'in_service'] = True
 
+        def _screen_part(cases, _progress=None):
+            """The outages of one part, and the worst of them."""
+            found, worst = [], None
+            for contingency_case in cases:
+                result, critical, worst = _screen(contingency_case, worst)
+                found.append((result, critical))
+            return found, worst
+
+        # The outages do not depend on each other, so a longer screening uses every processor.
+        # The parts are smaller than one per processor: cases that do not converge take longer.
+        import parallel_sweep
+        workers = parallel_sweep.cpu_count() if parallel_sweep.available() else 1
+        if workers > 1 and base_seconds * len(contingency_cases) > _CONTINGENCY_PARALLEL_FROM_S:
+            size = max(1, math.ceil(len(contingency_cases) / (workers * 3)))
+            parts = parallel_sweep.run(
+                _screen_part, [contingency_cases[i:i + size] for i in range(0, len(contingency_cases), size)],
+                workers=workers)
+        else:
+            parts = [_screen_part(contingency_cases)]
+
+        contingency_results = [result for found, _ in parts for result, _ in found]
+        critical_contingencies = [critical for found, _ in parts for _, critical in found if critical]
+        worst = None
+        for _, part_worst in parts:
+            if part_worst and _is_worse(part_worst[0], part_worst[1], worst):
+                worst = part_worst
+        # Cases that did not converge have no limit violations to count
+        total_violations = sum(c.get('violation_count', len(c['violations']))
+                               for c in contingency_results if c['converged'])
+
         summary = {
             'contingencies_analyzed': len(contingency_cases),
-            'violations': violations,
             'critical_contingencies': critical_contingencies,
-            'total_violations': len(violations),
+            'total_violations': total_violations,
             'total_critical': len(critical_contingencies),
             'base_case_violations': base_violations,
             'cases_with_new_violations': sum(1 for c in contingency_results if c.get('new_violations')),

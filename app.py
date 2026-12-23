@@ -1616,6 +1616,7 @@ def simulation():
                     'min_vm_pu': in_data[x].get('min_vm_pu', '0.95'),
                     'max_vm_pu': in_data[x].get('max_vm_pu', '1.05'),
                     'max_loading_percent': in_data[x].get('max_loading_percent', '100'),
+                    'compact': in_data[x].get('compact', 'false'),
                 }
                 
                 # Create network at the system frequency chosen in the dialog (line charging

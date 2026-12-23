@@ -104,6 +104,48 @@ def test_contingency_base_case_and_trafo3w():
           f"{summary['cases_with_new_violations']} cases with new ones")
 
 
+def test_contingency_short_form_and_processes():
+    """The short form holds the same violations, and the outages give the same in one process or several."""
+    net = network("study_multivoltage.json")
+    params = dict(CONTINGENCY, element_type="all")
+    limit = pe._CONTINGENCY_PARALLEL_FROM_S
+    try:
+        pe._CONTINGENCY_PARALLEL_FROM_S = 1e9
+        _, full = run(net, params)
+        pe._CONTINGENCY_PARALLEL_FROM_S = 0
+        _, parallel = run(net, params)
+        _, short = run(net, dict(params, compact="true"))
+    finally:
+        pe._CONTINGENCY_PARALLEL_FROM_S = limit
+    assert parallel == full
+    assert short["summary"] == full["summary"] and short["bus"] == full["bus"]
+
+    base = short["summary"]["base_case_violations"]
+    rebuilt = 0
+    for a, b in zip(full["contingency_results"], short["contingency_results"]):
+        assert a["name"] == b["name"] and a["new_violations"] == b["new_violations"]
+        if not a["converged"]:
+            assert a == b
+            continue
+        assert b["violation_count"] == len(a["violations"])
+        changed, gone = b["base"]
+        values = {i: (value, bool(high)) for i, value, high in changed}
+        want = sorted((v["type"], v["element"], round(v["value"], 3 if v["type"] == "voltage" else 1), v["severity"])
+                      for v in a["violations"] if v.get("pre_existing"))
+        got = []
+        for i, v in enumerate(base):
+            if i in gone:
+                continue
+            digits = 3 if v["type"] == "voltage" else 1
+            value, high = values.get(i, (round(v["value"], digits), v["severity"] == "high"))
+            got.append((v["type"], v["element"], value, "high" if high else "medium"))
+        assert sorted(got) == want, (a["name"], got, want)
+        assert b["violations"] == [v for v in a["violations"] if not v.get("pre_existing")]
+        rebuilt += len(got)
+    assert rebuilt > 0
+    print(f"contingency short form OK: {rebuilt} violations of the intact network put together again")
+
+
 def test_contingency_leaves_network_unchanged():
     data = network("study_multivoltage.json")
     net = pp.create_empty_network()
@@ -256,6 +298,7 @@ def test_empty_and_unsupplied_diagrams():
 
 def main() -> None:
     test_contingency_base_case_and_trafo3w()
+    test_contingency_short_form_and_processes()
     test_contingency_leaves_network_unchanged()
     test_statcom_network_in_repeated_studies()
     test_time_series_reports_failed_steps()
