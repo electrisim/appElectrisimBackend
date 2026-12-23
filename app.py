@@ -352,6 +352,8 @@ def simulation():
                             continue
                         if kind == 'progress':
                             yield json.dumps({'type': 'progress', 'message': payload}, ensure_ascii=False) + '\n'
+                        elif kind in ('steps', 'step'):         # the list of steps, and where the study is on it
+                            yield json.dumps({'type': kind, 'data': payload}, ensure_ascii=False) + '\n'
                         else:
                             if payload is None:
                                 yield json.dumps({'type': 'cancelled', 'message': 'Stopped by user'}) + '\n'
@@ -402,6 +404,21 @@ def simulation():
                 response.headers['Content-Length'] = len(compressed)
                 return response
             return response_data
+
+        # Export of the diagram to DIgSILENT PowerFactory (DGS file)
+        pf_export_params = in_data.get('powerfactory_export_params')
+        if isinstance(pf_export_params, dict) and pf_export_params.get('typ') == 'PowerFactoryExport':
+            import powerfactory_export
+            print(f"=== POWERFACTORY EXPORT REQUESTED BY USER: {pf_export_params.get('user_email', 'unknown@user.com')} ===")
+            try:
+                out = powerfactory_export.export(pf_export_params, in_data)
+            except Exception as ex:
+                traceback.print_exc()
+                out = {'error': str(ex)}
+            response = make_response(gzip.compress(json.dumps(out).encode('utf-8')))
+            response.headers['Content-Encoding'] = 'gzip'
+            response.headers['Content-Type'] = 'application/json'
+            return response
 
         # BESS preliminary design study
         bess_prelim_params = in_data.get('bess_preliminary_params')

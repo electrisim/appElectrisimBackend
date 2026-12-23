@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import types
 
 import numpy as np
 
@@ -50,6 +51,10 @@ def load_flow(ctx, layout, o):
     b = eq.run(1.0, 1.0, 0.0, need)
     net = full.net
     vm = net.res_bus.vm_pu
+    # the ratings of the drawn network: for the share of the charging current in this load flow
+    for key, cable in list(o['cables'].items()):
+        if cable is not None and key in full.worst:
+            o['cables'][key] = lib.for_share(cable, full.worst[key][2])
     loading = {k: round(v, 1) for k, v in a['loading'].items() if v}
     worst = max(loading.values())
     ok = worst <= 100.0 and VOLTAGE_RANGE[0] <= vm.min() and vm.max() <= VOLTAGE_RANGE[1]
@@ -61,20 +66,19 @@ def load_flow(ctx, layout, o):
 
 
 def ampacity(ctx, layout, o):
-    """Exact IEC 60287 rating of every cable against its highest current at the corners of the requirement."""
+    """Rating of every cable in its soil for the load over time against its highest current at the corners of the requirement."""
     env, f, n = lib.env_key(ctx['env']), ctx['frequency'], o['n_circuits']
     design = sizing.to_design(ctx, layout, o, o['q_share'])
     plant = Plant(design, full=True)
     limit_q = o['statcom_mvar'] * n
-    top = {}
+    top, worst_lines = {}, o.setdefault('line_worst', {})
+    worst_lines.clear()
 
     def record():
-        net = plant.net
-        for i, name in net.line.name.items():
-            key = name.split('_')[1]
-            if key == 'array':
-                key = ('array', layout['sections'][int(name.rsplit('_', 1)[1]) - 1]['cable'])
-            top[key] = max(top.get(key, 0.0), float(net.res_line.i_ka.at[i]))
+        for key, found in plant.worst.items():
+            top[key] = max(top.get(key, (0.0, 0.0, 0.0)), found)
+        for name, (amps, pct) in plant.line_currents().items():         # for the table of every cable
+            worst_lines[name] = max(worst_lines.get(name, (0.0, 0.0)), (amps, pct))
     corners = [c for c in ctx['requirement'] if c[0] >= 0.99] or [(1.0, 1.0, 0.0, 0.0)]
     for p, u, lo, hi in corners:
         for side, target in ((1, hi), (-1, lo)):
@@ -88,34 +92,59 @@ def ampacity(ctx, layout, o):
                     break
     rows = []
 
-    def add(where, cable, key, exact, km):
-        i = top.get(key, 0.0)
-        rows.append({'where': where, 'cable': cable['name'], 'rating_a': 1000 * exact, 'current_a': 1000 * i, 'loading_pct': 100 * i / exact, 'km': km})
-    c = o['cables']
+    curves = []
+
+    def add(where, cable, exact, km, ground, factor=1.0):
+        """cable: as in the network; exact: rated with all its neighbours; ground: laying conditions of the place."""
+        found = top.get(where[1])
+        if found is None:
+            return
+        _, amps, share = found
+        load = 100.0 * float(lib.loading(exact, amps, share)) / factor
+        rated = lib.for_share(exact, share)['max_i_ka'] * factor
+        depth, rho, ambient = ground
+        rows.append({'where': where[0], 'cable': cable['name'], 'steady_a': 1000 * exact['steady_i_ka'] * factor, 'rating_a': 1000 * rated,
+                     'current_a': 1000 * amps, 'loading_pct': load, 'km': km, 'depth_m': depth, 'rho': rho, 'ambient_c': ambient,
+                     'charging_share_pct': 100 * math.sqrt(share), 'conductor_c': ambient + (90.0 - ambient) * (load / 100.0) ** 2})
+        response, load_curve = exact['response'], ctx['env']['load']
+        if not load_curve.continuous:
+            hours, pu, rise = load_curve.curve(response, share)
+            steady = (90.0 - ambient) * (amps / (exact['steady_i_ka'] * factor)) ** 2
+            curves.append({'where': where[0], 'hours': [round(h, 1) for h in hours], 'load_pu': [round(x, 3) for x in pu],
+                           'conductor_c': [round(ambient + steady * r, 1) for r in rise]})
+    c, e = o['cables'], ctx['env']
+    seabed = e['sea_depth_m'], e['sea_rho'], e['sea_temp_c']
+    ashore = e['land_depth_m'], e['land_rho'], e['land_temp_c']
     for k, cable in enumerate(layout['cables']):
         if ('array', k) in top:
-            add('Array cable', cable, ('array', k), cable['max_i_ka'] * ctx['array_rating_factor'],
-                next(r['length_km'] for r in layout['cable_totals'] if r['cable'] == k))
-    add('Seabed', c['sea'], 'sea', lib.sea_cable(o['export_kv'], c['sea']['material'], c['sea']['area_mm2'], env, 1, 'sea', f)['max_i_ka'],
-        sum(x['sea_km'] for x in o['circuits']))
+            add(('Array cable', ('array', k)), cable, cable, next(r['length_km'] for r in layout['cable_totals'] if r['cable'] == k), seabed,
+                ctx['array_rating_factor'])
+    add(('Seabed', 'sea'), c['sea'], c['sea'], sum(x['sea_km'] for x in o['circuits']), seabed)
     if c['landfall']:
-        add('Landfall', c['landfall'], 'landfall', lib.sea_cable(o['export_kv'], c['landfall']['material'], c['landfall']['area_mm2'], env, n, 'landfall',
-                                                                 f, exact=True)['max_i_ka'], sum(x['landfall_km'] for x in o['circuits']))
+        add(('Landfall', 'landfall'), c['landfall'],
+            lib.sea_cable(o['export_kv'], c['landfall']['material'], c['landfall']['area_mm2'], env, n, 'landfall', f, exact=True),
+            sum(x['landfall_km'] for x in o['circuits']), (e['landfall_depth_m'], e['landfall_rho'], e['landfall_temp_c']))
     for key, where, kv, count, km in (('land', 'Land, export circuits', o['export_kv'], n, sum(x['land_km'] for x in o['circuits'])),
                                       ('grid', 'Land, grid connection', ctx['grid']['kv'], o['n_grid'], o['n_grid'] * ctx['grid_km'])):
         if c[key]:
-            add(where, c[key], key, lib.land_cable(kv, c[key]['material'], c[key]['area_mm2'], env, count, f, exact=True)['max_i_ka'], km)
+            add((where, key), c[key], lib.land_cable(kv, c[key]['material'], c[key]['area_mm2'], env, count, f, exact=True), km, ashore)
+    if not rows:
+        raise ValueError('no load flow at the corners of the reactive power requirement')
     worst = max(rows, key=lambda r: r['loading_pct'])
-    return {'status': 'pass' if worst['loading_pct'] <= 100.5 else 'fail', 'rows': rows,
-            'text': f'Highest loading {worst["loading_pct"]:.0f} % of the IEC 60287 rating: {worst["where"].lower()}, {worst["cable"]}, at a corner '
-                    'of the reactive power requirement.'}
+    basis = 'its IEC 60287 rating' if ctx['env']['load'].continuous else 'its rating for the load over time'
+    # one curve per place: the array cable that gets warmest stands for all of them
+    warm = max((x for x in curves if x['where'] == 'Array cable'), key=lambda x: max(x['conductor_c']), default=None)
+    return {'status': 'pass' if worst['loading_pct'] <= 100.5 else 'fail', 'rows': rows, 'load': ctx['env']['load'].name,
+            'curves': [x for x in curves if x['where'] != 'Array cable' or x is warm],
+            'text': f'Highest loading {worst["loading_pct"]:.0f} % of {basis}: {worst["where"].lower()}, {worst["cable"]}, at a corner '
+                    f'of the reactive power requirement; conductor {worst["conductor_c"]:.0f} °C of 90 °C.'}
 
 
 # ------------------------------------------------------------------------------- reactive capability
 
 def _capability_params(ctx, data, **extra):
     names = lambda typ: [v['name'] for v in data.values() if v['typ'].startswith(typ)]
-    return {'pcc_bus_name': 'owf_poc', 'ext_grid_name': 'owf_grid', 'generator_names': names('Static Generator'),
+    return {'pcc_bus_name': 'owf_poc', 'ext_grid_name': 'owf_grid', 'generator_names': names('Wind Turbine'),
             'q_capability_mode': 'from_sgen_curve', 'i_trf_ctrl': True, 'limit_overloads': False, 'max_loading_percent': 100,
             'shunt_names': names('Shunt Reactor') + names('Capacitor'), 'ssc_names': names('SSC'), 'pn_mw': ctx['installed_mw'],
             'i_show_pq0': False, **extra}
@@ -147,7 +176,8 @@ def pq_capability(ctx, layout, o, cancelled=None):
                        [p * pn * scale for p, _, _ in rows], [lo * pn for _, lo, _ in rows], [hi * pn for _, _, hi in rows])
     return _capability_result('P-Q', margins, {
         'curve': {k: c[k] for k in ('p_max_mw', 'q_max_mvar', 'p_min_mw', 'q_min_mvar')},
-        'requirement': {'p_mw': [p * pn for p, _, _ in rows], 'q_min_mvar': [lo * pn for _, lo, _ in rows], 'q_max_mvar': [hi * pn for _, _, hi in rows]},
+        # P in per unit of the power that reaches the connection point, as in the comparison above
+        'requirement': {'p_mw': [p * pn * scale for p, _, _ in rows], 'q_min_mvar': [lo * pn for _, lo, _ in rows], 'q_max_mvar': [hi * pn for _, _, hi in rows]},
         'load_flows': res.get('load_flow_count'), 'study_compliance': (res.get('compliance') or {}).get('1.0000')}, len(rows))
 
 
@@ -255,14 +285,25 @@ def short_circuit(ctx, layout, o):
     used = [layout['cables'][r['cable']] for r in layout['cable_totals']]
     small = min(used, key=lambda c: c['area_mm2'])
     array = at['Offshore substation, array busbar']
+    link = o['interlink'] and o['interlink']['design']
+    if link:
+        near = array if link['kind'] == 'array' else at.get('Offshore substation, export side') or export
+        cables.append({'cable': f'interlink {link["cable"]}', 'fault_ka': near['ith_ka'] or near['ik3_ka'],
+                       'withstand_ka': link['parallel'] * THERMAL_K[link['data']['material']] * link['data']['area_mm2'] / 1000 / t})
     cables.append({'cable': small['name'], 'fault_ka': array['ith_ka'] or array['ik3_ka'], 'withstand_ka': THERMAL_K[small['material']] * small['area_mm2'] / 1000 / t})
     no_class = [r['where'] for r in rows if r['breaker_ka'] is None]
     weak = [c['cable'] for c in cables if c['fault_ka'] > c['withstand_ka']]
+    aux = o['aux'] and o['aux']['trafo']
     text = 'Breaking capacity: ' + ', '.join(f'{r["breaker_ka"]:g} kA at {r["kv"]:g} kV ({r["where"].lower()})' for r in rows if r['breaker_ka']) + '.'
     if no_class:
         text += ' Above the standard breaker ratings: ' + ', '.join(no_class).lower() + '.'
     if weak:
         text += f' The conductor of {", ".join(weak)} does not withstand the fault for {FAULT_CLEARING_S:g} s.'
+    if aux and array['ik1_ka'] is not None:
+        text += (f' Each earthing transformer gives {aux["earth_fault_ka"]:g} kA of earth-fault current at its array busbar; the {array["ik1_ka"]:.1f} kA of IEC 60909 there '
+                 'also hold the current of the converters.')
+    elif array['ik1_ka'] is not None and array['ik1_ka'] < 0.1 * array['ik3_ka']:
+        text += ' The array busbars have no earthing transformer: earth faults there only carry the charging current of the cables.'
     return {'status': 'fail' if no_class or weak else 'pass', 'text': text, 'rows': rows, 'cables': cables, 'duration_s': FAULT_CLEARING_S}
 
 
@@ -367,12 +408,31 @@ def fault_ride_through(ctx, layout, o):
 
 # ------------------------------------------------------------------------------- harmonics
 
+def _harmonic_sources(ctx, o):
+    """What the harmonic study used, as [what, value], and which of it came from the user."""
+    import harmonic_assessment_presets as presets
+    h = ctx['harmonic']
+    background = {'fraction': f'{h["background_percent_of_planning"]:g} % of the planning level at every order'}.get(h['background_type'], presets.BACKGROUND_TYPES[h['background_type']])
+    entered = lambda key: 'values entered' if key in h else None
+    rows = [['Background distortion at the connection point', 'values of the TSO entered' if h['background_type'] == 'values' else background],
+            ['Harmonic currents of the turbines', entered('wtg_spectrum') or 'generic full-converter spectrum'],
+            ['Converter model of the turbines', presets.WTG_MODELS[h['wtg_model']]['label']],
+            ['Planning levels', entered('planning_levels') or 'from the chosen limits'], ['Emission limits of the wind farm', entered('emission_limits') or 'from the chosen limits'],
+            ['Impedance of the grid', {'sector': 'sector between the smallest and largest short-circuit power', 'tso': 'impedance loci of the TSO', 'none': 'short-circuit power only'}[h['locus_type']]],
+            ['Summation of the turbines', {'iec': 'IEC 61000-3-6 summation law', 'coherent': 'arithmetic sum', 'vector': 'vector sum'}[h['aggregation']]]]
+    own = {'background': h['background_type'] in ('values', 'none'), 'turbine spectrum': 'wtg_spectrum' in h}
+    if o['statcom_mvar']:
+        rows[3:3] = [['Harmonic currents of the STATCOMs', entered('statcom_spectrum') or 'generic modular multilevel converter'], ['Converter model of the STATCOMs', presets.STATCOM_MODELS[h['statcom_model']]['label']]]
+        own['STATCOM spectrum'] = 'statcom_spectrum' in h
+    return rows, own
+
+
 def harmonics(ctx, layout, o, cancelled=None):
     import harmonic_assessment_electrisim as study
     design = sizing.to_design(ctx, layout, o, o['q_share'])
     params = {'typ': 'HarmonicAssessmentPandaPower Parameters', 'frequency': str(ctx['frequency']), 'study_depth': 'standard', 'mc_runs': 200,
               'requirement_set': ctx['harmonic_set'], 'grid_s_sc_max_mva': ctx['grid']['s_sc_max_mva'], 'grid_s_sc_min_mva': ctx['grid']['s_sc_min_mva'],
-              'scan_step_hz': 10}
+              'scan_step_hz': 10, **ctx['harmonic']}
     if o['direct']:
         params['filter_at_poc'] = True
     data = {'0': params, **build(design, full=False).dict()}
@@ -387,28 +447,76 @@ def harmonics(ctx, layout, o, cancelled=None):
     left = [r['order'] for r in orders if min(r.get('filter_emission_margin_pct') if r.get('filter_emission_margin_pct') is not None else 1,
                                              r.get('filter_combined_margin_pct') if r.get('filter_combined_margin_pct') is not None else 1) < 0]
     bad = sorted(set(emission + combined))
+    data, own = _harmonic_sources(ctx, o)
     listed = lambda v: ', '.join(str(x) for x in v[:12]) + (' ...' if len(v) > 12 else '')
     if not bad:
         text = 'Harmonic emission and the amplified background stay within the limits at every order.'
     else:
-        text = (f'The farm\'s own emission {"exceeds its limit at orders " + listed(emission) if emission else "is within the limits"}; with the assumed '
+        text = (f'The farm\'s own emission {"exceeds its limit at orders " + listed(emission) if emission else "is within the limits"}; with the {"" if own["background"] else "assumed "}'
                 f'background distortion {"orders " + listed(combined) + " exceed the planning level" if combined else "every order is within the planning level"}.')
         if f.get('total_mvar'):
             text += f' Proposed filter: {f["summary"]}' + (f', which leaves orders {listed(left)}.' if left else ', which clears every order.')
-    return {'status': 'pass' if not bad else 'review', 'text': text + ' Generic turbine spectrum and background; use the TSO\'s and the manufacturer\'s data.',
+    generic = [name for name, given in own.items() if not given]
+    if generic:
+        text += f' Generic data: {", ".join(generic)}. Replace them with the data of the TSO and the manufacturers.'
+    return {'status': 'pass' if not bad else 'review', 'text': text, 'data': data, 'own_data': not generic,
             'requirement_set': s.get('requirement_set'),
-            'orders': [{k: r.get(k) for k in ('order', 'limit_pct', 'planning_pct', 'owf_pct', 'combined_pct', 'k_max', 'filter_owf_pct', 'filter_combined_pct',
+            'orders': [{k: r.get(k) for k in ('order', 'limit_pct', 'planning_pct', 'background_pct', 'owf_pct', 'combined_pct', 'k_max', 'filter_owf_pct', 'filter_combined_pct',
                                               'status', 'filter_status')} for r in orders],
             'fails': bad, 'fails_with_filter': left, 'filter': {'summary': f.get('summary'), 'mvar': f.get('total_mvar'), 'parts': f.get('parts'),
                                                                'elements': f.get('elements')} if f.get('total_mvar') else None,
             'thd': out['compliance'].get('thd')}
 
 
+# ------------------------------------------------------------------------------- reliability
+
+def availability(ctx, layout, o, say, stopped):
+    """Design availability of the export system with the study Offshore Wind Export Availability: failure rates and repair
+    times of every device, and a load flow with each of them out of service."""
+    import export_availability_electrisim as study
+    rel, w = ctx['reliability'], ctx['weather']
+    design = sizing.to_design(ctx, layout, o, o['q_share'])
+    params = {'typ': 'OffshoreExportAvailability Parameters', 'frequency': str(ctx['frequency']), 'poc_bus_id': 'owf_poc', 'data_set': ctx['data_set'],
+              'connection_mw': rel['connection_mw'] or '', 'cdf_basis': rel['cdf_basis'], 'sl_busbar': rel['sl_busbar'], 'sm_busbar': rel['sm_busbar'],
+              'energy_estimate': True, 'wind_mean_ms': w['mean_ms'], 'weibull_k': w['k'], 'cut_in_ms': w['cut_in'], 'rated_ms': w['rated'],
+              'cut_out_ms': w['cut_out']}
+    data = {'0': params, **build(design, full=False).dict()}
+    say('Reliability: outages of the export system', 'availability')
+    try:
+        out = json.loads(study.export_availability_study(data, '0', lambda text: say(f'Reliability: {text}'), types.SimpleNamespace(is_set=stopped)))
+    except Exception as exc:                    # a stop comes as an exception too
+        if stopped():
+            return _failed('The availability study', 'stopped')
+        return _failed('The availability study', f'{type(exc).__name__}: {exc}'[:200])
+    if out.get('error'):
+        return _failed('The availability study', out['error'])
+    s, loss, energy = out['summary'], out['loss_check'], out.get('energy') or {}
+    met = s['positive'] and loss['pass']
+    text = f'Design availability of the export system {s["availability_percent"]:.2f} %'
+    if energy.get('dp_expected_percent') is not None:
+        text += f', {energy["dp_expected_percent"]:.2f} % of the yearly energy can be exported'
+    text += f'. The largest loss after a single outage is {loss["worst_mw"]:.0f} MW ({loss["worst_case"]}). '
+    text += (f'The limits of the Polish regulation for offshore wind ({s["criterion1"]["limit"]:.2f} % and {loss["limit_mw"]:.0f} MW) are '
+             + ('met.' if met else 'not met; they apply to farms connected in Poland.'))
+    top = sorted(out['devices'], key=lambda r: -r['fcu'])[:8]
+    return {'status': 'pass' if met else 'review', 'text': text, 'report': out, 'availability_pct': s['availability_percent'],
+            'partial_pct': s['partial_availability_percent'], 'criterion1': s['criterion1'], 'criterion2': s['criterion2'], 'largest_loss': loss,
+            'energy_pct': energy.get('dp_expected_percent'),
+            'devices': [{'device': r['device'], 'count': r['count'], 'fr': r['fr'], 'mttr': r['mttr'], 'cdf': r['cdf'], 'fcu': r['fcu']} for r in top]}
+
+
 # ------------------------------------------------------------------------------- all together
 
 NAMES = {'pq': 'P-Q capability', 'uq': 'U-Q capability', 'load_flow': 'load flow', 'ampacity': 'cable and transformer loading',
          'short_circuit': 'short circuit', 'energisation': 'energising an export circuit', 'grid_strength': 'grid strength',
-         'stability': 'fault ride-through', 'harmonics': 'harmonics'}
+         'stability': 'fault ride-through', 'harmonics': 'harmonics', 'availability': 'export availability'}
+
+
+def _short(result):
+    """First sentence of a finding, for the list of steps."""
+    text = result['text']
+    end = text.find('. ')
+    return text if end < 0 else text[:end + 1]
 
 
 def verify(ctx, layout, o, say, stopped, last=True):
@@ -424,18 +532,32 @@ def verify(ctx, layout, o, say, stopped, last=True):
             return _failed(what, f'{type(exc).__name__}: {exc}'[:200])
     harmonic = None
     if want['harmonics']:
-        say('Harmonics: distortion at the connection point and filter')
+        say('Harmonics: distortion at the connection point and filter', 'harmonics')
+        given = o['filter_mvar']
+        o['filter_mvar'] = 0.0                  # the study looks for the filter itself
         harmonic = guarded('The harmonic study', harmonics)
+        o['filter_mvar'] = given
         found = harmonic.get('filter')
-        if found and ctx['filter'] == 'auto' and 2 * len(harmonic['fails_with_filter']) <= len(harmonic['fails']):
+        if ctx['fixed']:
+            if found and given >= 0.99 * found['mvar']:
+                harmonic['filter_added'] = True
+            elif found:
+                harmonic['status'] = 'review'
+                harmonic['text'] += f' This design has a filter of {given:g} Mvar.' if given else ' This design has no filter.'
+        elif found and ctx['filter'] == 'auto' and 2 * len(harmonic['fails_with_filter']) <= len(harmonic['fails']):
             o['filter_mvar'] = float(found['mvar'])
             o['reactor_on_mvar'] += o['filter_mvar'] / o['n_circuits']         # start of the sizing: the reactors take the filter up
             say(f'Harmonic filter {o["filter_mvar"]:g} Mvar added: sizing the compensation again')
             if sizing.size_reactive(ctx, layout, o, stopped) is None:
                 return None
             harmonic['filter_added'] = True
-    if not last:
-        say('Cable ratings (IEC 60287)')
+            if not harmonic['fails_with_filter'] and harmonic.get('own_data'):
+                harmonic['status'] = 'pass'
+        left = harmonic.get('fails_with_filter') or []
+        say.finish('harmonics', _short(harmonic) if not harmonic.get('filter_added') else
+                   f'Harmonic filter of {o["filter_mvar"]:g} Mvar: ' + ('every order within the limits.' if not left else f'orders {", ".join(map(str, left[:8]))} remain above a limit.'), harmonic['status'])
+    if not last and not ctx['fixed']:
+        say('First check of the cable ratings, before the long studies')
         early = guarded('Cable ratings (IEC 60287)', ampacity)
         if early['status'] == 'fail':
             raise sizing.DesignError(early['text'])
@@ -445,10 +567,11 @@ def verify(ctx, layout, o, say, stopped, last=True):
             if stopped():
                 return None
             if want[key]:
-                say(f'Grid code: {name} capability at the connection point' + (f', round {round_ + 1}' if round_ else ''))
+                say(f'Grid code: {name} capability at the connection point' + (f', round {round_ + 1}' if round_ else ''), key)
                 out[key] = guarded(f'The {name} capability study', call)
+                say.finish(key, _short(out[key]), out[key]['status'])
                 results.append(out[key])
-        if round_ == MAX_ROUNDS - 1 or not raise_compensation(o, results):
+        if ctx['fixed'] or round_ == MAX_ROUNDS - 1 or not raise_compensation(o, results):
             break
     sizing.price_option(ctx, layout, o)
     steps = [('load_flow', 'Load flow of the full network', load_flow), ('ampacity', 'Cable ratings (IEC 60287)', ampacity)]
@@ -460,8 +583,9 @@ def verify(ctx, layout, o, say, stopped, last=True):
     for key, name, call in steps:
         if stopped():
             return None
-        say(name)
+        say(name, key)
         out[key] = guarded(name, call)
+        say.finish(key, _short(out[key]), out[key]['status'])
     if harmonic:
         out['harmonics'] = harmonic
     return out

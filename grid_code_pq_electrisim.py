@@ -1627,11 +1627,22 @@ def _pq_remember_q_hint(ctx, direction, tap_bound, x):
         pass
 
 
+def _pq_search_tolerance(ctx, direction, use_park, q_cap):
+    """Resolution of the Q search: Mvar with a park setpoint, else as a fraction of what the search moves. The fraction moves
+    the units and the local STATCOMs together, so both count. With the units alone a plant whose turbines give no Q had a
+    tolerance larger than the whole search, and one diverged load flow ended it at Q = 0."""
+    dq = max(abs(float(ctx['q_step_mw'])), 1e-6)
+    if use_park:
+        return dq
+    side = 2 if direction == 'max' else 3
+    moved = abs(float(q_cap or 0.0)) + sum(abs(float(s[side])) for s in ctx.get('local_statcoms') or [])
+    return dq / max(moved or 1.0, 1e-9)
+
+
 def _pq_bisect_q(work, ctx, p_val, direction, use_park, tap_bound, x_fail, q_cap, reason,
                  x_lo=0.0, r_lo=None):
     """Largest feasible |Q| between x_lo and the failed trial, within q_step."""
-    dq = max(abs(float(ctx['q_step_mw'])), 1e-6)
-    tol = dq if use_park else dq / max(abs(float(q_cap or 0.0)) or 1.0, 1e-9)
+    tol = _pq_search_tolerance(ctx, direction, use_park, q_cap)
     x_lo = float(x_lo)
     x_hi = float(x_fail)
     if r_lo is not None and _pq_feasible(r_lo):
@@ -1793,8 +1804,7 @@ def _pq_continue_after_divergence(work, ctx, p_val, direction, use_park, tap_bou
 
 def _pq_continue_steps(work, ctx, p_val, direction, use_park, tap_bound,
                        best_x, best_r, taps, seed, x_cap, q_cap, x_ok, r_ok):
-    dq = max(abs(float(ctx['q_step_mw'])), 1e-6)
-    tol = dq if use_park else dq / max(abs(float(q_cap or 0.0)) or 1.0, 1e-9)
+    tol = _pq_search_tolerance(ctx, direction, use_park, q_cap)
     gap = float(x_cap) - best_x
     # Start with a step about the size of the part that already solved, then grow it after
     # each solved trial and halve it after each diverged one.
