@@ -229,6 +229,18 @@ def test_placeholder_grid_level_is_flagged():
     assert "placeholder" in out["warnings"][0]
 
 
+def test_empty_grid_fault_level_is_named():
+    """0 MVA used to end in pandapower's "nan value detected in Ybus matrix"."""
+    data = _fixture()
+    grid = next(v for v in data.values() if isinstance(v, dict) and str(v.get("typ", "")).startswith("External Grid"))
+    grid["s_sc_min_mva"] = "0"
+    message = _post(copy.deepcopy(data))["error"]
+    assert "minimum short-circuit power" in message and str(grid["userFriendlyName"]) in message, message
+    assert "nan" not in message.lower(), message
+    # the value typed in the study's dialog is enough
+    assert _post(copy.deepcopy(data), sk_min_mva="10000").get("study") == "weak_grid_connection_tb671"
+
+
 def test_nearby_plant_and_parallel_export():
     data = _fixture()
     # one more circuit on the 79 km export cable: losing it is a credible outage

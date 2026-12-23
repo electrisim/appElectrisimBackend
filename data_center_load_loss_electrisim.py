@@ -38,6 +38,7 @@ import warnings
 
 import numpy as np
 import pandapower as pp
+import pandas as pd
 import pandapower.shortcircuit as sc
 from scipy.sparse import coo_matrix, csgraph
 
@@ -271,6 +272,11 @@ class _Network:
         problem = pe.trafo3w_vector_group_problem(work, '1ph', in_data)
         if problem:
             raise LoadLossError(problem)
+        # The same stand-in for an empty short-circuit power as in the positive sequence (_add_sources).
+        used, other = (f's_sc_{c}_mva' for c in (('max', 'min') if self.case == 'max' else ('min', 'max')))
+        if used in work.ext_grid.columns and other in work.ext_grid.columns:
+            empty = ~(pd.to_numeric(work.ext_grid[used], errors='coerce') > 0)
+            work.ext_grid.loc[empty, used] = work.ext_grid.loc[empty, other]
         pe.ensure_ext_grid_zero_sequence_min(work)
         for fill in (pe.ensure_ext_grid_zero_sequence_ratios, pe.ensure_trafo3w_zero_sequence_data,
                      pe.ensure_line_zero_sequence_data):
@@ -283,7 +289,8 @@ class _Network:
                 sc.calc_sc(work, fault='1ph', case=self.case, ip=False, ith=False, branch_results=False)
             zbus0 = np.asarray(work[KEEP_ZBUS_KEY][-1])
         except Exception as e:
-            raise LoadLossError(f'The zero-sequence network for single-phase faults cannot be built: {e}. '
+            why = pe.short_circuit_failure_message(work, self.case, e).rstrip('.')
+            raise LoadLossError(f'The zero-sequence network for single-phase faults cannot be built: {why}. '
                                 'Run three-phase faults only, or complete the zero-sequence data.')
         lookup = work._pd2ppc_lookups['bus']
         z0 = np.full((self.n, self.n), 1e20 * (1 + 1j), dtype=complex)

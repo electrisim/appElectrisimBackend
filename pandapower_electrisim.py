@@ -517,12 +517,13 @@ def warn_unrealistic_ext_grid_sc_power(net, case='max', in_data_full=None, limit
     return messages
 
 
-def sc_min_case_missing_grid_power(net):
-    """Names of in-service External Grids without a minimum short-circuit power.
+def sc_case_missing_grid_power(net, case='min'):
+    """Names of in-service External Grids without a short-circuit power for this case.
 
-    The minimum case reads S"k min; with 0 or nothing entered pandapower stops with
-    "nan value detected in Ybus matrix", which says nothing about the cause.
+    The minimum case reads S"k min and the maximum case S"k max; with 0 or nothing entered
+    pandapower stops with "nan value detected in Ybus matrix", which says nothing about the cause.
     """
+    col = 's_sc_min_mva' if case == 'min' else 's_sc_max_mva'
     eg = getattr(net, 'ext_grid', None)
     if eg is None or eg.empty:
         return []
@@ -531,7 +532,7 @@ def sc_min_case_missing_grid_power(net):
     for idx, row in eg.iterrows():
         if 'in_service' in eg.columns and not bool(row['in_service']):
             continue
-        value = row.get('s_sc_min_mva') if 's_sc_min_mva' in eg.columns else None
+        value = row.get(col) if col in eg.columns else None
         try:
             value = float(value)
         except (TypeError, ValueError):
@@ -540,6 +541,33 @@ def sc_min_case_missing_grid_power(net):
             name = str(row.get('name'))
             missing.append(str(ufn.get(name) or name))
     return missing
+
+
+def sc_min_case_missing_grid_power(net):
+    """Names of in-service External Grids without a minimum short-circuit power."""
+    return sc_case_missing_grid_power(net, 'min')
+
+
+def missing_grid_power_message(names, case='min', needed_by='Minimum short circuit', way_out=''):
+    """One sentence that says which External Grid field is empty, and where to fill it in."""
+    word, field = ('minimum', 'S"k min') if case == 'min' else ('maximum', 'S"k max')
+    listed = ', '.join(f"'{n}'" for n in names[:8])
+    if len(names) > 8:
+        listed += f' and {len(names) - 8} more'
+    hint = ' (usually somewhat below S"k max)' if case == 'min' else ''
+    return (f'{needed_by} needs the {word} short-circuit power of every External Grid, and it is 0 or empty for '
+            f'{listed}. Open the External Grid, go to the short-circuit parameters and enter {field}{hint}'
+            f'{way_out}.')
+
+
+def short_circuit_failure_message(net, case, exc, needed_by='The short-circuit calculation'):
+    """Why a short-circuit calculation failed: the empty External Grid field when that is the reason."""
+    text = str(exc)
+    if 'nan value' in text.lower():
+        names = sc_case_missing_grid_power(net, case)
+        if names:
+            return missing_grid_power_message(names, case, needed_by)
+    return text
 
 
 def ensure_line_endtemp_for_min_case(net):
@@ -10945,16 +10973,10 @@ def shortcircuit(net, in_data, in_data_full=None, export_python=False, Busbars=N
     if fault_location == 'min':
         _no_min_power = sc_min_case_missing_grid_power(net)
         if _no_min_power:
-            _names = ', '.join(f"'{n}'" for n in _no_min_power[:8])
-            if len(_no_min_power) > 8:
-                _names += f" and {len(_no_min_power) - 8} more"
             return json.dumps({
                 "error": True,
-                "message": (
-                    "Minimum short circuit needs the minimum short-circuit power of every External "
-                    f"Grid, and it is 0 or empty for {_names}. Open the External Grid, go to the "
-                    "short-circuit parameters and enter S\"k min (usually somewhat below S\"k max), "
-                    "or run the Maximum case."),
+                "message": missing_grid_power_message(
+                    _no_min_power, 'min', way_out=', or run the Maximum case'),
             })
         ensure_line_endtemp_for_min_case(net)
 
@@ -18520,7 +18542,7 @@ def _prot_run_bus_scenario(base_net, fault_bus_idx, fault_type, case, attach_sum
         return {
             'fault_location_mode': 'bus',
             'fault_bus_idx': int(fault_bus_idx),
-            'error': f'calc_sc failed: {e}',
+            'error': short_circuit_failure_message(net_sc, case, e, 'The fault calculation'),
             'fault_bus': _prot_fault_bus_label(net_sc, fault_bus_idx),
             'trip': [],
             'short_circuit': {},
@@ -18588,7 +18610,7 @@ def _prot_run_scenario(base_net, sc_line_id, sc_fraction, fault_type, case, atta
         ensure_ext_grid_zero_sequence_min(net_sc)
         sc.calc_sc(net_sc, bus=fault_bus, branch_results=True, fault=fault_type, case=case)
     except Exception as e:
-        return {**failed, 'error': f'calc_sc failed: {e}'}
+        return {**failed, 'error': short_circuit_failure_message(net_sc, case, e, 'The fault calculation')}
 
     current_warning = _prot_relay_currents(net_sc, fault_type, case, fault_bus)
     trip, prot_warning = _prot_native_and_custom_trips(

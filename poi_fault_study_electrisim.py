@@ -231,6 +231,7 @@ def _iec_bus_sc(
         ensure_gen_short_circuit_data,
         ensure_line_zero_sequence_data,
         ensure_trafo3w_zero_sequence_data,
+        short_circuit_failure_message,
     )
 
     ensure_gen_short_circuit_data(work)  # before k: k from Ik" needs the rating
@@ -257,12 +258,7 @@ def _iec_bus_sc(
         )
         apply_negative_sequence_ikss(work, fault=fault, case=case, bus=int(bus_idx))
     except Exception as e:
-        message = str(e)
-        if case == "min" and "nan" in message.lower() and not work.ext_grid.empty and (
-                (work.ext_grid.get("s_sc_min_mva", 0).fillna(0) <= 0).any()):
-            message = ("The minimum short-circuit calculation needs the External Grid minimum "
-                       "short-circuit power (s_sc_min_mva), which is 0. Set it in Edit data -> "
-                       "Short circuit parameters.")
+        message = short_circuit_failure_message(work, case, e)
         return {"error": message, "ikss_ka": None, "ip_ka": None, "ith_ka": None}
     row = work.res_bus_sc.loc[bus_idx]
     return {

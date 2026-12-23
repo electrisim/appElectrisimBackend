@@ -1402,6 +1402,13 @@ def _study(in_data, x):
         raise _StudyError('Weak grid connection (TB 671) needs an External Grid or a synchronous Generator: the fault '
                           'level of the grid comes from them.')
     grid_info = _apply_grid_override(net, params, warnings)
+    for case in ('min', 'max'):
+        without = pe.sc_case_missing_grid_power(net, case)
+        if without:
+            names = {str(e.get('name')): e.get('userFriendlyName') for e in in_data.values() if isinstance(e, dict)}
+            raise _StudyError(pe.missing_grid_power_message(
+                [str(names.get(n) or n) for n in without], case, 'The weak grid study',
+                way_out=', or type it in this dialog' if len(net.ext_grid) == 1 else ''))
 
     units, base_kind = _units(net, params)
 
