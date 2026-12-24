@@ -84,6 +84,9 @@ def main():
     grid = solve(shave())['externalgrids'][0]['p_mw']
     assert abs(grid - 5.0) < 0.12 < plain['externalgrids'][0]['p_mw'] - 5.0, grid
 
+    off = {**shave(), 'st': dict(STORAGE, in_service='false')}      # crashed OpenDSS
+    assert any('no storage' in w for w in solve(off)['warnings'])
+
     # ---- Daily: 24 different hours
     answer = solve({}, 'Daily')
     load = day(answer, 'loads', 'p_mw')
@@ -111,6 +114,23 @@ def main():
     assert min(steady) > 3.9, steady
     assert 'load shapes' in solve({}, 'Yearly')['warnings'][0]
     assert math.isfinite(sum(produced))
+
+    # Units out of service with an inverter control, and a circuit without solution: both crashed OpenDSS
+    solve({'st': dict(STORAGE, in_service='false', inv_control_mode='VOLTVAR')}, 'Daily')
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        broken = base.network()
+        broken['l1']['length_km'] = '0'
+        answer = app.app.test_client().post('/', json={'0': {**base.OPENDSS, 'mode': 'M1'}, **broken})
+    assert 'did not converge' in str(json.loads(answer.get_data(as_text=True)))
+
+    # Short circuit: the controllers change nothing, and the StorageController crashed OpenDSS
+    def fault(extra):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            result = app.app.test_client().post('/', json={'0': dict(base.SHORT_CIRCUIT), **base.network(), **copy.deepcopy(extra)})
+        return {b['name']: b['ikss_ka'] for b in json.loads(result.get_data(as_text=True))['busbars']}
+    controlled = {**shave(), **cap(type='Voltage'), **reg(vreg='120', ptratio='')}
+    assert fault(controlled) == fault({key: controlled[key] for key in ('st', 'cp')}) != {}
+    assert fault({'st': dict(STORAGE, soc_percent='0')}) == fault({'st': dict(STORAGE)})      # an empty storage did, too
 
     # ---- Monte Carlo: names of the diagram, the mode, how often limits are violated
     bus = {'c': dict(base.network()['c'], userFriendlyName='Feeder end')}

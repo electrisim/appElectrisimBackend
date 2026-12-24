@@ -154,9 +154,13 @@ def pt_ratio(entered, preset, setting, nominal_v, who, warn):
 class Controls:
     """Creates the controllers. ``find(reference, dict)`` gives the OpenDSS name of an element of the diagram."""
 
-    def __init__(self, dss, in_data, send, warn, find, sanitize, lines, trafos, trafos3w, capacitors, storages):
+    def __init__(self, dss, in_data, send, warn, find, sanitize, in_service, lines, trafos, trafos3w, capacitors, storages):
         self.dss, self.in_data, self.send, self.warn, self.find, self.sanitize = dss, in_data, send, warn, find, sanitize
-        self.trafos, self.capacitors, self.storages = trafos, capacitors, storages
+        # Only what is in service: a controller of a disabled storage crashes OpenDSS
+        off = {sanitize(e.get('name') or '') for e in in_data.values() if isinstance(e, dict) and not in_service(e)}
+        lines, trafos, trafos3w, self.capacitors, self.storages = (
+            {key: name for key, name in names.items() if key not in off} for names in (lines, trafos, trafos3w, capacitors, storages))
+        self.trafos = trafos
         self.branches = Branches(in_data, lines, trafos, trafos3w, sanitize)
 
     @staticmethod

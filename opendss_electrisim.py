@@ -2449,7 +2449,8 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
                 if controls is None:
                     controls = opendss_controls.Controls(
                         dss, in_data, execute_dss_command or dss.Text.Command, _opendss_warn, _resolve_controlled_element,
-                        _sanitize_opendss_name, LinesDict, TransformersDict, Transformers3WDict, CapacitorsDict, StoragesDict)
+                        _sanitize_opendss_name, _opendss_in_service, LinesDict, TransformersDict, Transformers3WDict,
+                        CapacitorsDict, StoragesDict)
                     (execute_dss_command or dss.Text.Command)('set MaxControlIter=100')
                 {'R': controls.reg_control, 'C': controls.cap_control, 'S': controls.storage_controller}[element_type[0]](
                     element_name, element_data)
@@ -4577,6 +4578,8 @@ def create_invcontrol_for_der(dss, der_class, element_name, element_data, execut
     mode = str(element_data.get('inv_control_mode', 'NONE')).upper()
     if mode in ('NONE', '', 'OFF', 'FIXED_Q', 'FIXED_PF'):
         return False
+    if not _opendss_in_service(element_data):
+        return False        # OpenDSS crashes in Daily mode when a control has a disabled unit
 
     der_class = str(der_class or 'Storage').strip()
     if der_class not in ('Storage', 'PVSystem'):
@@ -5437,7 +5440,11 @@ def shortcircuit(in_data, frequency=50, fault_type='3ph', export_open_dss_result
     Reference: https://opendss.epri.com/OpenDSSFaultStudyMode.html
     OpenDSSDirect.py: dss.Solution.Mode(4) for FaultStudy, dss.Bus.Isc(), dss.Bus.Zsc1()
     """
-    in_data = _without_dc_elements(in_data)
+    # A fault study takes no control actions (ControlMode=OFF), and a StorageController makes OpenDSS crash in it
+    in_data = {key: element for key, element in _without_dc_elements(in_data).items() if not opendss_controls.is_control(element)}
+    # So does an empty storage, and a new one starts with 0 %. The fault current does not depend on the state of charge
+    in_data = {key: {**element, 'soc_percent': '1'} if isinstance(element, dict) and str(element.get('typ') or '').startswith('Storage')
+               and 0 <= _opendss_float(element.get('soc_percent'), 100.0) < 1 else element for key, element in in_data.items()}
     opendss_commands = []
 
     def execute_dss_command(command):
@@ -5840,6 +5847,7 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     monte_carlo_mode = mode.upper() in ('M1', 'M2', 'M3')
     day_mode = mode.lower() == 'daily'
     day_result = None
+    monte_carlo_unsolved = False
     try:
         monte_carlo_number = max(1, int(monte_carlo_number or 100))
     except (TypeError, ValueError):
@@ -5927,7 +5935,16 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                 # Retain the requested Number setting in the exported model, then
                 # use one solve at a time to preserve each random realization.
                 execute_dss_command('set Number=1')
-                for sample_index in range(monte_carlo_number):
+                # A snapshot first: OpenDSS crashes in these modes when the circuit cannot be solved
+                monte_carlo_unsolved = True
+                dss.Text.Command('set Mode=Snapshot')
+                dss.Text.Command('solve')
+                monte_carlo_unsolved = not _opendss_circuit_converged(dss) or not _opendss_circuit_has_usable_solution(dss)
+                for command in (f'set Mode={mode}', f'set ControlMode={effective_controlmode}', 'set Number=1',
+                                f'set Random={monte_carlo_random}',
+                                *([f'set Hour={monte_carlo_hour}'] if mode.upper() == 'M3' and monte_carlo_hour not in (None, '') else [])):
+                    dss.Text.Command(command)
+                for sample_index in range(0 if monte_carlo_unsolved else monte_carlo_number):
                     dss.Text.Command('solve')
                     if not dss.Solution.Converged():
                         print(f"[OpenDSS] Monte Carlo sample {sample_index + 1} did not converge")
@@ -6045,8 +6062,8 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
         _opendss_warn(f'{mode} mode: the elements of the diagram have no load shapes for it, so the result is the snapshot. '
                       'Daily calculates 24 hours, and Time Series Simulation any profile.')
 
-    if not monte_carlo_mode:
-        if not _opendss_circuit_converged(dss):
+    if not monte_carlo_mode or monte_carlo_unsolved:
+        if monte_carlo_unsolved or not _opendss_circuit_converged(dss):
             iters = 0
             try:
                 iters = dss.Solution.Iterations()
