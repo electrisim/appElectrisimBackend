@@ -19,10 +19,9 @@ import json
 import math
 import re
 
-import networkx as nx
-import numpy as np
 import pandapower as pp
-from pandapower import topology as top
+
+from import_common import Builder, NotReadable
 
 SQ3 = math.sqrt(3.0)
 SWITCH_TYPES = {'cbk': 'CB', 'sdc': 'LBS', 'swt': 'LS', 'dct': 'DS'}
@@ -35,10 +34,6 @@ _WORDS = {'ElmTr4': 'four-winding transformers', 'ElmTrb': 'booster transformers
           'ElmRec': 'rectifiers (thyristor)', 'ElmRecmono': 'rectifiers (thyristor)', 'ElmInv': 'inverters (thyristor)', 'ElmVscmono': 'converters', 'ElmDcubi': 'DC converters',
           'ElmFilter': 'harmonic filters', 'ElmNec': 'neutral earthing elements', 'ElmTcsc': 'TCSCs', 'ElmUpfc': 'UPFCs', 'ElmSssc': 'SSSCs', 'ElmIac': 'AC current sources',
           'ElmSfc': 'static frequency converters', 'ElmBattery': 'DC batteries', 'ElmSoffswt': 'soft open points', 'ElmHvdclcc': 'HVDC links (LCC)', 'ElmMdm': 'machines in the d-q model'}
-
-
-class NotReadable(ValueError):
-    """The text is no DGS file this can read; the message is for the user."""
 
 
 class Obj:
@@ -134,7 +129,7 @@ class Groups:
         self.parent[self.find(a)] = self.find(b)
 
 
-class Import:
+class Import(Builder):
     def __init__(self, text):
         self.tables = parse(text)
         self.by_id = {}
@@ -146,11 +141,7 @@ class Import:
                     self.by_id.setdefault(foreign, o)
         nets = self.of('ElmNet')
         self.f = next((n.num('frnom') for n in nets if n.num('frnom') > 0), 50.0)
-        self.net = pp.create_empty_network(name=nets[0].name if nets else '', f_hz=self.f)
-        self.lists, self.notes, self.attributes, self.names = {}, [], {}, {}
-        self.slack, self.reference = [], []
-        self.types = {'line': {}, 'trafo': {}}      # row -> name of the type
-        self.machines = []          # (rated power, table, row) of what can take over the balance
+        super().__init__('PowerFactory', nets[0].name if nets else '', self.f)
 
     # ---- helpers
 
@@ -163,30 +154,6 @@ class Import:
             return None
         text = str(value)
         return self.by_id.get(text) or self.by_id.get(text.lstrip('#'))
-
-    def note(self, text):
-        if text not in self.notes:
-            self.notes.append(text)
-
-    def list(self, text, name):
-        """A note with the names it is about; ``text`` has {n} for their number and {names} for them."""
-        names = self.lists.setdefault(text, [])
-        if name not in names:
-            names.append(name)
-
-    def unique(self, table, name):
-        """Element names repeat in PowerFactory; the diagram tells its elements apart by them."""
-        used = self.names.setdefault(table, set())
-        base, n, new = name or table, 1, name or table
-        while new in used:
-            n += 1
-            new = f'{base} ({n})'
-        used.add(new)
-        return new
-
-    def attribute(self, table, index, **values):
-        """Diagram attributes the import has no column for."""
-        self.attributes.setdefault(table, {}).setdefault(int(index), {}).update({k: v for k, v in values.items() if v is not None})
 
     @staticmethod
     def on(obj):
@@ -475,22 +442,6 @@ class Import:
             if t['name']:
                 self.types['line'][index] = t['name']
             self.open_ends('l', 'line', index, places)
-
-    @staticmethod
-    def _group(high, low, hours):
-        """'YNd5' of the windings and the clock number."""
-        return f'{high}{low.lower()}{int(round(hours)) % 12}'
-
-    @staticmethod
-    def _angle(degrees):
-        """Between -180 and 180: 355 instead of -5 degrees misleads the start of the load flow in a loop."""
-        turned = degrees % 360.0
-        return turned - 360.0 if turned > 180.0 else turned
-
-    @staticmethod
-    def _part(vkr, vk):
-        """The resistive part, no larger than the whole."""
-        return math.copysign(min(abs(vkr), abs(vk)), vkr)
 
     @staticmethod
     def _measured(o, position, lowest):
@@ -948,45 +899,6 @@ class Import:
         except (TypeError, ValueError, KeyError):
             return None
 
-    def balance(self):
-        """What holds the voltage angle of every island: external grids, else the reference machine, else the largest one.
-        A part without any is without voltage, in PowerFactory as here."""
-        net = self.net
-        rated = {i: s for s, _, i in self.machines}
-        fed = {int(net.ext_grid.bus.at[i]) for i in self.slack}
-        machines = {}
-        for i in rated:
-            machines.setdefault(int(net.gen.bus.at[i]), []).append(i)
-        islands = sorted(nx.connected_components(top.create_nxgraph(net, respect_switches=True)), key=len, reverse=True)
-        dead = []
-        for number, island in enumerate(islands):
-            if island & fed:
-                continue
-            found = [i for b in island for i in machines.get(b, [])]
-            chosen = [i for i in found if i in self.reference] or sorted(found, key=lambda i: -rated[i])[:1]
-            for index in chosen[:1]:
-                net.gen.at[index, 'slack'] = True
-                net.gen.at[index, 'slack_weight'] = 1.0
-                name, how = net.gen.at[index, 'name'], 'the reference machine in PowerFactory' if index in self.reference else 'the largest one, as in PowerFactory'
-                if number == 0 and not fed:
-                    self.note(f'The network has no external grid: generator "{name}" balances it, {how}.')
-                else:
-                    self.list('Separate parts of the network are balanced by their own generators: {names}.', name)
-            if not chosen:
-                dead += [b for b in island if net.bus.in_service.at[b]]
-        if len(dead) == net.bus.in_service.sum():
-            self.note('The network has neither an external grid nor a generator that holds the voltage. Add an External Grid before you calculate.')
-            return
-        for b in dead:
-            net.bus.at[b, 'in_service'] = False
-            self.list('WITHOUT VOLTAGE: nothing supplies these busbars; they and all that is connected are out of service: {names}.', net.bus.name.at[b])
-        off = set(dead)
-        for table, ends in (*(t for t in (('line', ('from_bus', 'to_bus')), ('trafo', ('hv_bus', 'lv_bus')), ('trafo3w', ('hv_bus', 'mv_bus', 'lv_bus')), ('impedance', ('from_bus', 'to_bus')))),
-                            *((t, ('bus',)) for t in ('load', 'sgen', 'gen', 'shunt', 'storage', 'motor', 'ward', 'xward'))):
-            for index in net[table].index:
-                if off and any(net[table].at[index, end] in off for end in ends):
-                    net[table].at[index, 'in_service'] = False
-
     def leftovers(self):
         handled = {'ElmXnet', 'ElmVac', 'ElmLne', 'ElmTr2', 'ElmTr3', 'ElmLod', 'ElmLodmv', 'ElmLodlv', 'ElmLodlvp', 'ElmSym', 'ElmGenstat', 'ElmPvsys', 'ElmSvs', 'ElmAsm', 'ElmShnt',
                    'ElmZpu', 'ElmSind', 'ElmScap', 'ElmVsc', 'ElmVscmono', 'ElmCoup', *_SILENT}
@@ -1008,17 +920,7 @@ class Import:
         for step in (self.grids, self.lines, self.transformers, self.transformers3w, self.loads, self.synchronous, self.static, self.shunts, self.impedances,
                      self.converters, self.balance, self.leftovers, self.fill_coordinates):
             step()
-        for table, names in self.types.items():
-            if names:
-                self.net[table]['std_type'] = [names.get(i) for i in self.net[table].index]
-        notes = list(self.notes)
-        for text, names in self.lists.items():
-            shown = ', '.join(names[:8]) + (f' and {len(names) - 8} more' if len(names) > 8 else '')
-            notes.append(text.format(n=len(names), names=shown))
-        notes.sort(key=lambda t: not t.startswith(('NOT IMPORTED', 'ENTER', 'WITHOUT VOLTAGE')))
-        net = self.net
-        net.electrisim_import_notes = notes
-        net.electrisim_attributes = self.attributes
+        net = self.finish()
         net.electrisim_results = {self.bus[t.id]: (t.num('m:u'), t.num('m:phiu')) for t in self.of('ElmTerm') if t.num('m:u') > 0 and t.id in self.bus}
         return net
 
@@ -1026,39 +928,3 @@ class Import:
 def read(text):
     """The pandapower network of a DGS file. Raises NotReadable with a message for the user."""
     return Import(text).run()
-
-
-def compare_results(net):
-    """The load flow of the imported network against the voltages in the file: (largest difference in pu, busbar),
-    None without results in the file, False when it does not converge."""
-    if not net.electrisim_results:
-        return None
-    try:
-        pp.runpp(net, init='dc', calculate_voltage_angles=True, max_iteration=30)
-    except Exception:
-        return False
-    worst = max(((abs(float(net.res_bus.vm_pu.at[b]) - u), b) for b, (u, _) in net.electrisim_results.items() if np.isfinite(net.res_bus.vm_pu.at[b])), default=None)
-    return None if worst is None else (worst[0], net.bus.name.at[worst[1]])
-
-
-_COUNTED = (('bus', 'busbar'), ('line', 'line'), ('trafo', 'transformer'), ('trafo3w', 'three-winding transformer'), ('ext_grid', 'external grid'), ('gen', 'generator'),
-            ('sgen', 'static generator'), ('storage', 'battery'), ('load', 'load'), ('motor', 'motor'), ('shunt', 'shunt'), ('impedance', 'impedance'), ('switch', 'switch'),
-            ('ward', 'ward'), ('xward', 'extended ward'))
-
-
-def report(net):
-    """What the window after the import shows."""
-    def words(table, word):
-        n = len(net[table])
-        return f'{n} {word if n == 1 else word[:-1] + "ies" if word.endswith("y") else word + ("es" if word.endswith("ch") else "s")}'
-    result = {'title': f'Imported from PowerFactory{": " + net.name if net.name else ""}',
-              'counts': [words(table, word) for table, word in _COUNTED if len(net[table])], 'notes': list(net.electrisim_import_notes)}
-    check = compare_results(net)
-    if check is False:
-        result['check'] = {'ok': False, 'text': 'The file has load flow results of PowerFactory, but the load flow of the imported network does not converge. See the notes below.'}
-    elif check:
-        difference, bus = check
-        same = difference < 0.002
-        result['check'] = {'ok': bool(same), 'text': f'Compared with the load flow results in the file: the voltages {"agree" if same else "differ"}, the largest difference is '
-                           + (f'{difference:.5f} pu (busbar {bus}).' if difference >= 1e-5 else 'below 0.00001 pu.') + ('' if same else ' Automatic tap changers, station controllers or the load options may be the reason; see the notes.')}
-    return result

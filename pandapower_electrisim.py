@@ -1781,6 +1781,15 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
         lines.append("")
         lines.append("respect_no_load_current_sign(pandapower.build_branch)")
         lines.append("")
+    if _electrisim_has_voltage_dependent_loads(net) and net.load['bus'].duplicated().any() or (
+            _electrisim_has_voltage_dependent_loads(net) and (len(net.sgen) or len(net.storage) or len(net.motor))):
+        lines.append("# pandapower averages the impedance and current shares of the loads at a busbar regardless of their power")
+        lines.append("import numpy as np")
+        lines.append("import pandapower.build_bus, pandapower.pd2ppc, pandapower.powerflow")
+        lines.extend(inspect.getsource(pandapower_fixes.weight_load_shares).rstrip().split('\n'))
+        lines.append("")
+        lines.append("weight_load_shares(pandapower.build_bus, pandapower.pd2ppc, pandapower.powerflow)")
+        lines.append("")
     
     # Get frequency from network
     frequency = net.f_hz

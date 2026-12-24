@@ -1849,6 +1849,8 @@ def pandapower_net_to_json(net):
     import json
     import numpy as np
 
+    from import_common import shunts_of_impedances
+    shunts_of_impedances(net)
     # a large network without coordinates gets some that make a map-like drawing
     computed_coordinates = False
     try:
@@ -2572,19 +2574,28 @@ def import_pandapower():
         return jsonify({'error': str(e), 'details': error_details}), 400
 
 
-@app.route('/import-powerfactory', methods=['POST'])
-def import_powerfactory():
-    """A DGS file of PowerFactory as the diagram data insertComponentsForData expects, with a report for the user."""
+_NETWORK_FILES = {'powerfactory': 'powerfactory_import', 'psse': 'psse_import', 'matpower': 'matpower_import', 'pandapower-json': 'pandapower_json_import'}
+
+
+@app.route('/import-powerfactory', methods=['POST'])        # the name while there was only this one
+@app.route('/import-network', methods=['POST'])
+def import_network():
+    """A network file of another program (``format``, see _NETWORK_FILES) as the diagram data insertComponentsForData expects,
+    with a report for the user."""
+    import importlib
+    from import_common import NotReadable, report
+
     payload = request.get_json(force=True, silent=True)
-    text = payload.get('content', '') if isinstance(payload, dict) else ''
+    payload = payload if isinstance(payload, dict) else {}
+    text, kind = payload.get('content', ''), str(payload.get('format') or 'powerfactory').lower()
     if not isinstance(text, str) or not text.strip():
         return jsonify({'error': 'The file is empty.'}), 400
-
-    import powerfactory_import
+    if kind not in _NETWORK_FILES:
+        return jsonify({'error': f'Unknown file format "{kind[:40]}".'}), 400
     try:
-        net = powerfactory_import.read(text)
+        net = importlib.import_module(_NETWORK_FILES[kind]).read(text)
         model = json.loads(pandapower_net_to_json(net))
-        model['_object']['electrisim_import_report'] = powerfactory_import.report(net)
+        model['_object']['electrisim_import_report'] = report(net)
         if getattr(net, 'electrisim_layout', None):
             model['_object']['_import_layout'] = net.electrisim_layout
         body = json.dumps(model).encode('utf-8')
@@ -2593,11 +2604,11 @@ def import_powerfactory():
             body = _gzip(body)
             headers['Content-Encoding'] = 'gzip'
         return body, 200, headers
-    except powerfactory_import.NotReadable as problem:
+    except NotReadable as problem:
         return jsonify({'error': str(problem)}), 400
     except Exception as e:
         import traceback
-        print(f'Error in import_powerfactory: {traceback.format_exc()}')
+        print(f'Error in import_network ({kind}): {traceback.format_exc()}')
         return jsonify({'error': f'The file could not be read ({type(e).__name__}: {e}).'}), 400
 
 

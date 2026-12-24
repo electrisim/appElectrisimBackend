@@ -23,6 +23,7 @@ import pandapower as pp
 import pandapower.networks as nw
 
 import app as application
+import import_common
 import network_coordinates
 import powerfactory_export as px
 import powerfactory_import as pf
@@ -254,11 +255,11 @@ g.put('ElmLod', b, loc_name='Load', plini=5.0, qlini=1.0)
 u = at(solve(g.read()), 'B')
 g.t['ElmTerm'][0].update({'m:u': 1.02, 'm:phiu': 0.0})
 g.t['ElmTerm'][1].update({'m:u': u, 'm:phiu': 0.0})
-report = pf.report(g.read())
+report = import_common.report(g.read())
 check('the same voltages', report['check']['ok'] and 'agree' in report['check']['text'], report)
 check('what was imported', report['counts'] == ['2 busbars', '1 line', '1 external grid', '1 load'] and report['title'].endswith('Test grid'), report)
 g.t['ElmTerm'][1]['m:u'] = u - 0.03
-report = pf.report(g.read())
+report = import_common.report(g.read())
 check('other voltages, with the busbar', not report['check']['ok'] and '(busbar B)' in report['check']['text'], report)
 
 print('Diagram')

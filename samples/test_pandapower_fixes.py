@@ -45,6 +45,27 @@ def main():
     pp.create_transformer_from_parameters(plain, a, b, 40, 110, 20, 0.5, 12, 20, 1.0)
     pp.runpp(plain)
     assert 0.39 < plain.res_trafo.q_hv_mvar[0] < 0.41, plain.res_trafo.q_hv_mvar[0]
+    # Voltage-dependent loads: every load behaves as entered, whatever else is connected to the busbar
+    def busbar(loads, generation=0.0, second=False):
+        n = pp.create_empty_network()
+        grid, bus = pp.create_bus(n, 20.0), pp.create_bus(n, 20.0)
+        pp.create_ext_grid(n, grid, vm_pu=1.05)
+        pp.create_line_from_parameters(n, grid, bus, 1, 0.5, 1.0, 0, 1)
+        other = pp.create_bus(n, 20.0)
+        pp.create_switch(n, bus, other, et='b', closed=True)            # two busbars that the load flow makes one
+        for k, (p, q, current, impedance) in enumerate(loads):
+            pp.create_load(n, other if second and k else bus, p, q, const_i_p_percent=current, const_i_q_percent=current, const_z_p_percent=impedance, const_z_q_percent=impedance)
+        if generation:
+            pp.create_sgen(n, bus, generation, 0.0)
+        pp.runpp(n, tolerance_mva=1e-10, max_iteration=30)
+        u = n.res_bus.vm_pu[bus]
+        wanted = [sum((s[k] * (1 - (s[2] + s[3]) / 100 + s[2] / 100 * u + s[3] / 100 * u * u)) for s in loads) for k in (0, 1)]
+        return -n.res_line.p_to_mw[0] - wanted[0] + generation, -n.res_line.q_to_mvar[0] - wanted[1]
+    mixed = [(20, 5, 0, 0), (8, 2, 100, 0), (4, 6, 0, 100)]
+    for loads, more in (([(8, 2, 0, 100)], {}), (mixed, {}), (mixed, {'generation': 11.0}), (mixed, {'second': True}), ([(10, 3, 50, 25)], {'generation': 10.0}), ([(10, 0, 0, 100), (-10, 0, 0, 0)], {})):
+        missing = busbar(loads, **more)
+        assert max(map(abs, missing)) < 1e-5, (loads, more, missing)
+
     print(f'IEEE 118 as published, {worst:.1e} pu from the source data; test_pandapower_fixes OK')
 
 
