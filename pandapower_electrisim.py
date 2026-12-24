@@ -2561,7 +2561,7 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
     run_control = run_control or psc_exported
 
     # Run power flow (seed LF for cosphi(P)/Q(V) parks, then final LF with controllers)
-    cva_str = repr(calculate_voltage_angles)
+    cva_str = repr(electrisim_voltage_angles(net, calculate_voltage_angles))
     need_seed = bool(getattr(net, '_electrisim_export_park_need_seed', False))
     enforce_q = bool(getattr(net, '_electrisim_enforce_q_lims', False))
     try:
@@ -3747,9 +3747,35 @@ def _electrisim_lightsim2grid_kwargs(net, algorithm='nr', distributed_slack=Fals
     return {'lightsim2grid': False}
 
 
+def electrisim_voltage_angles(net, calculate_voltage_angles):
+    """What "Auto" means for this network.
+
+    pandapower's "auto" leaves out every transformer angle unless a line above 70 kV exists. The clock numbers of
+    distribution transformers do not matter then, but a phase shifter does: its few degrees drive the flow in a ring.
+    """
+    if not (isinstance(calculate_voltage_angles, str) and calculate_voltage_angles.lower() == 'auto'):
+        return calculate_voltage_angles
+    for table, columns in (('trafo', ('shift_degree',)), ('trafo3w', ('shift_mv_degree', 'shift_lv_degree'))):
+        frame = net.get(table)
+        if frame is None or not len(frame):
+            continue
+        frame = frame[frame['in_service'].astype(bool)]
+        for column in columns:
+            shift = pd.to_numeric(frame[column], errors='coerce').fillna(0.0).to_numpy(dtype=float)
+            if np.any(np.abs(shift - 30.0 * np.round(shift / 30.0)) > 1e-3):
+                return True
+        if {'tap_step_degree', 'tap_pos', 'tap_neutral'} <= set(frame.columns):
+            step, pos, neutral = (pd.to_numeric(frame[c], errors='coerce').fillna(0.0).to_numpy(dtype=float) for c in ('tap_step_degree', 'tap_pos', 'tap_neutral'))
+            if np.any(np.abs(step * (pos - neutral)) > 1e-3):
+                return True
+    return calculate_voltage_angles
+
+
 def electrisim_runpp(net, **kwargs):
     """pp.runpp with lightsim2grid when the network is eligible, otherwise pandapower NR."""
     merged = dict(kwargs)
+    if 'calculate_voltage_angles' in merged:
+        merged['calculate_voltage_angles'] = electrisim_voltage_angles(net, merged['calculate_voltage_angles'])
     backend = _electrisim_lightsim2grid_kwargs(
         net,
         algorithm=merged.get('algorithm', 'nr'),

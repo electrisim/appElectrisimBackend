@@ -149,6 +149,7 @@ class Import:
         self.net = pp.create_empty_network(name=nets[0].name if nets else '', f_hz=self.f)
         self.lists, self.notes, self.attributes, self.names = {}, [], {}, {}
         self.slack, self.reference = [], []
+        self.types = {'line': {}, 'trafo': {}}      # row -> name of the type
         self.machines = []          # (rated power, table, row) of what can take over the balance
 
     # ---- helpers
@@ -472,7 +473,7 @@ class Import:
                 df=l.num('fline', 1.0) or 1.0, parallel=max(int(l.num('nlnum', 1.0)), 1), type='ol' if t['over'] else 'cs', name=self.unique('line', name),
                 in_service=self.on(l), r0_ohm_per_km=t['r0'] or 3 * t['r'], x0_ohm_per_km=t['x0'] or 3 * t['x'], c0_nf_per_km=t['c0'] or t['c'], endtemp_degree=t['end'])
             if t['name']:
-                self.net.line.at[index, 'std_type'] = t['name']
+                self.types['line'][index] = t['name']
             self.open_ends('l', 'line', index, places)
 
     @staticmethod
@@ -556,7 +557,7 @@ class Import:
                 mag0_percent=t.num('zx0hl_n') or 100.0, mag0_rx=t.num('rtox0_n'), si0_hv_partial=t.num('zx0hl_h', 0.5) or 0.5, parallel=max(int(o.num('ntnum', 1.0)), 1),
                 df=o.num('ratfac', 1.0) or 1.0, name=self.unique('trafo', name), in_service=self.on(o), std_type=t.name or None, **tap)
             if t.name:
-                self.net.trafo.at[index, 'std_type'] = t.name
+                self.types['trafo'][index] = t.name
             if tap and o.num('ntrcn') == 1:
                 side = 'hv' if o.num('t2ldc', 1.0) == 0 else 'lv'
                 target = o.num('usetp', 1.0) or 1.0
@@ -1007,6 +1008,9 @@ class Import:
         for step in (self.grids, self.lines, self.transformers, self.transformers3w, self.loads, self.synchronous, self.static, self.shunts, self.impedances,
                      self.converters, self.balance, self.leftovers, self.fill_coordinates):
             step()
+        for table, names in self.types.items():
+            if names:
+                self.net[table]['std_type'] = [names.get(i) for i in self.net[table].index]
         notes = list(self.notes)
         for text, names in self.lists.items():
             shown = ', '.join(names[:8]) + (f' and {len(names) - 8} more' if len(names) > 8 else '')

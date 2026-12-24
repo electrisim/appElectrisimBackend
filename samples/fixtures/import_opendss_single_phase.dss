@@ -1,0 +1,23 @@
+! A village on one phase of a 12.47 kV feeder: branches, 120/240 V centre taps, triplex service drops in several units,
+! loads on a leg and between the legs, a two-winding transformer from phase 2 to node 1, and a roof with PV.
+Clear
+New Circuit.village basekv=12.47 pu=1.02 phases=3 bus1=sub mvasc3=20000 mvasc1=20000
+New Line.main1 phases=1 bus1=sub.2 bus2=p1.2 r1=0.4 x1=0.5 c1=0 length=2 units=km
+New Line.main2 phases=1 bus1=p1.2 bus2=p2.2 r1=0.4 x1=0.5 c1=0 length=1 units=mi
+New Line.branch phases=1 bus1=p1.2 bus2=p3.2 r1=0.00025 x1=0.00015 c1=0 length=3000 units=ft
+New Transformer.t1 phases=1 windings=3 buses=(p2.2, s1.1.0, s1.0.2) conns=(wye wye wye) kvs=(7.2 0.12 0.12) kvas=(25 25 25) %rs=(0.6 1.2 1.2) xhl=2.04 xht=2.04 xlt=1.36
+New Transformer.t2 phases=1 windings=3 buses=(p3.2, s2.1.0, s2.0.2) conns=(wye wye wye) kvs=(7.2 0.12 0.12) kvas=(50 50 50) %rs=(0.6 1.2 1.2) xhl=2.04 xht=2.04 xlt=1.36 taps=(0.98125 1 1)
+New Transformer.t3 phases=1 windings=2 buses=(p1.2, pump.1) conns=(wye wye) kvs=(7.2 0.24) kvas=(15 15) %rs=(0.7 0.7) xhl=1.8
+New Linecode.triplex nphases=2 units=km rmatrix=(1.2 | 0.3 1.2) xmatrix=(0.4 | 0.25 0.4) cmatrix=(0 | 0 0)
+New Line.drop1 phases=2 bus1=s1.1.2 bus2=h1.1.2 linecode=triplex length=40 units=m
+New Line.drop2 phases=2 bus1=s1.1.2 bus2=h2.1.2 linecode=triplex length=0.06 units=km
+New Load.h1light phases=1 bus1=h1.1 kv=0.12 kw=2 pf=0.98
+New Load.h1kitchen phases=1 bus1=h1.2 kv=0.12 kw=1 pf=1
+New Load.h1ac phases=1 bus1=h1.1.2 kv=0.24 kw=4 pf=0.85
+New Load.h2 phases=1 bus1=h2.1.2 kv=0.24 kw=6 kvar=1
+New Load.farm phases=1 bus1=s2.1.2 kv=0.24 kw=20 pf=0.9
+New Load.pump phases=1 bus1=pump.1 kv=0.24 kw=8 pf=0.85
+New Generator.roof phases=1 bus1=h2.1.2 kv=0.24 kw=3 kvar=0
+Set voltagebases=[12.47 0.208]
+Calcv
+Solve

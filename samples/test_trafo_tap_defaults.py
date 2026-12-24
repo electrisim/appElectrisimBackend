@@ -81,6 +81,14 @@ def main() -> None:
     turned, after = run({**shifter, "tap_pos": "3"}, angle=True)
     assert abs(turned - at_neutral) < 1e-8 and abs(after - before + 4.5) < 1e-6, (turned, at_neutral, after, before)
 
+    # Its angle counts with "Auto" angles, too: pandapower drops all angles when no line is above 70 kV, as here.
+    fixed_neutral, fixed_before = run({"shift_degree": "0", "tap_step_percent": "0"}, angle=True)
+    fixed, fixed_after = run({"shift_degree": "-5", "tap_step_percent": "0"}, angle=True)
+    assert abs(fixed - fixed_neutral) < 1e-8 and abs(fixed_after - fixed_before - 5.0) < 1e-6, (fixed, fixed_after, fixed_before)
+    # clock numbers of distribution transformers stay out of it, as in pandapower
+    _, clock = run({"shift_degree": "150", "tap_step_percent": "0"}, angle=True)
+    assert abs(clock - fixed_before) < 1e-6, (clock, fixed_before)
+
     _, one_circuit = run({"tap_pos": "0", "tap_neutral": "0"}, parallel="1")
     _, two_float = run({"tap_pos": "0", "tap_neutral": "0"}, parallel="2.0")
     _, two_int = run({"tap_pos": "0", "tap_neutral": "0"}, parallel="2")
