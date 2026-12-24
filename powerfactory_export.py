@@ -263,9 +263,8 @@ class Export:
     def _no_load(self, row, s, label):
         """No-load current in %; at least the part the iron losses need."""
         i0, least = _get(row, 'i0_percent'), _get(row, 'pfe_kw') / (10.0 * s)
-        if i0 < 0:                                  # some test networks; the load flow takes the size of the value
-            i0 = -i0
-            self.note('Some transformers have a negative no-load current in the diagram; the file has it as a positive value, as the load flow uses it.')
+        if i0 < 0:                                  # charging of an imported branch: see transformer_charging
+            return least * (1 + 1e-5)
         if i0 >= least:
             return i0
         if i0:
@@ -537,6 +536,24 @@ class Export:
             if q < 0 and 'filter' in label.lower():
                 self.note(f'"{label}" is exported as a capacitor bank of {-q:g} Mvar; enter its tuning for harmonic studies.')
 
+    def transformer_charging(self):
+        """A negative no-load current is the charging of a branch from a test network. PowerFactory has no such
+        value; half of it goes into the file as a capacitor at each side."""
+        for i, t in self.rows('trafo'):
+            i0, pfe = _get(t, 'i0_percent'), _get(t, 'pfe_kw') / 1000.0
+            q = math.sqrt(max((i0 / 100.0 * _get(t, 'sn_mva', 1.0)) ** 2 - pfe ** 2, 0.0)) * (int(_get(t, 'parallel', 1) or 1))
+            if i0 >= 0 or not q:
+                continue
+            on = _on(t) and not any(('t', int(i), int(t[side])) in self.open_ends for side in ('hv_bus', 'lv_bus'))
+            for side in ('hv', 'lv'):
+                kv, name = _get(t, f'vn_{side}_kv'), f'{self.label(t)} charging {side.upper()}'
+                e = self.element('ElmShnt', t, {
+                    'systp(i)': 0, 'ctech(i)': 0, 'ushnm(r)': kv, 'ncapx(i)': 1, 'ncapa(i)': 1, 'outserv(i)': int(not on), 'shtype(i)': 2,
+                    'qcapn(r)': q / 2, 'bcap(r)': q / 2 / kv ** 2 * 1e6, 'gparac(r)': 0.0, 'tandc(r)': 0.0}, f'Charging {i} {side}', name=name)
+                self.connect(e, [t[f'{side}_bus']], name)
+            self.note('Some transformers supply reactive power in the diagram (a negative no-load current, from test network data); '
+                      'the file has capacitors at both sides for it.')
+
     def _shunt_step(self, s, p, q):
         table = self.net.get('shunt_characteristic_table')
         try:
@@ -581,7 +598,7 @@ class Export:
     def run(self, payload):
         self.buses()
         for step in (self.grids, self.lines, self.transformers, self.transformers3w, lambda: self.static_generators(payload), lambda: self.machines(payload),
-                     self.compensators, self.loads, self.shunts, self.impedances, self.couplers, self.links):
+                     self.compensators, self.loads, self.shunts, self.transformer_charging, self.impedances, self.couplers, self.links):
             step()
         return self.dgs.text()
 

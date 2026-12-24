@@ -10,6 +10,7 @@ from pandapower.diagnostic import diagnostic
 import pandapower.topology as top
 from typing import List
 import math
+import re
 import time
 import traceback
 import json
@@ -37,6 +38,7 @@ from converter_sc_electrisim import (
     sgen_k_export_lines,
 )
 import pandapower_speed
+import pandapower_fixes
 import sc_zero_sequence_zbus
 import zero_sequence_dialog
 import protection_study
@@ -1737,6 +1739,13 @@ def sc_contact_parting_ms(in_data, default=50.0):
     return value if math.isfinite(value) and value > 0 else float(default)
 
 
+def _script_text(lines):
+    """The lines as one script. A value the diagram does not have is nan in them, a word the script does not
+    know: it is left out, and pandapower takes its own default."""
+    return '\n'.join(re.sub(r", \w+=nan(?=[,)])", '', line) if line.startswith('pp.create_') else line
+                     for line in lines)
+
+
 def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_voltage_angles, init,
                                     study='powerflow', sc_in_data=None):
     """Generate Python code to recreate the pandapower network (load flow or short circuit)."""
@@ -1762,6 +1771,15 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
     if is_sc:
         lines.append("import pandapower.shortcircuit as sc")
     lines.append("")
+    if len(net.trafo) and (pd.to_numeric(net.trafo['i0_percent'], errors='coerce') < 0).any():
+        # The script has to calculate like the study it comes from
+        lines.append("# pandapower ignores the sign of i0_percent; a negative value supplies reactive power")
+        lines.append("import numpy as np")
+        lines.append("import pandapower.build_branch")
+        lines.extend(inspect.getsource(pandapower_fixes.respect_no_load_current_sign).rstrip().split('\n'))
+        lines.append("")
+        lines.append("respect_no_load_current_sign(pandapower.build_branch)")
+        lines.append("")
     
     # Get frequency from network
     frequency = net.f_hz
@@ -1985,8 +2003,12 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
             p_mw = row['p_mw']
             q_mvar = row['q_mvar']
             name = row['name'] if 'name' in row else f"Load_{idx}"
+            # The voltage-dependent shares and the scaling change the result, so they belong in the script
+            shares = ''.join(_export_finite_kwargs(row, (c,)) for c in _ZIP_LOAD_COLUMNS
+                             if c in row.index and pd.notna(row[c]) and float(row[c]) != 0.0)
+            scaling = _export_finite_kwargs(row, ('scaling',)) if row.get('scaling', 1.0) != 1.0 else ''
             lines.append(f"pp.create_load(net, bus=bus_{bus}, p_mw={p_mw}, q_mvar={q_mvar}, name={_py_str(name)}"
-                         f"{_export_out_of_service(row)})")
+                         f"{shares}{scaling}{_export_out_of_service(row)})")
         lines.append("")
     
     # Create static generators
@@ -2074,13 +2096,24 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
     # Create shunts
     if not net.shunt.empty:
         lines.append("# Create shunts")
+        table = net.get('shunt_characteristic_table')
+        if table is not None and len(table) and bool(net.shunt.get('step_dependency_table', pd.Series(dtype=bool)).any()):
+            # Reactive power of each step, for shunts that do not have steps of one size
+            columns = [c for c in ('id_characteristic', 'step', 'q_mvar', 'p_mw') if c in table.columns]
+            rows = [tuple(float(v) if c.endswith(('mvar', 'mw')) else int(v) for c, v in zip(columns, r))
+                    for r in table[columns].itertuples(index=False)]
+            lines.append("import pandas as pd")
+            lines.append(f"net['shunt_characteristic_table'] = pd.DataFrame({rows!r}, columns={columns!r})")
         for idx, row in net.shunt.iterrows():
             bus = row['bus']
             q_mvar = row['q_mvar']
             p_mw = row['p_mw']
             name = row['name'] if 'name' in row else f"Shunt_{idx}"
+            steps = ''.join(f", {c}={int(row[c])}" for c in ('step', 'max_step') if c in row.index and pd.notna(row[c]))
+            if bool(row.get('step_dependency_table', False)) and pd.notna(row.get('id_characteristic_table')):
+                steps += f", step_dependency_table=True, id_characteristic_table={int(row['id_characteristic_table'])}"
             lines.append(f"pp.create_shunt(net, bus=bus_{bus}, q_mvar={q_mvar}, p_mw={p_mw}, name={_py_str(name)}"
-                         f"{_export_out_of_service(row)})")
+                         f"{_export_finite_kwargs(row, ('vn_kv',))}{steps}{_export_out_of_service(row)})")
         lines.append("")
     
     # Create storage elements
@@ -2517,7 +2550,7 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
         lines.append("if hasattr(net, 'res_trafo_sc') and net.res_trafo_sc is not None and not net.res_trafo_sc.empty:")
         lines.append("    print('\\nTransformer SC Results:')")
         lines.append("    print(net.res_trafo_sc)")
-        return '\n'.join(lines)
+        return _script_text(lines)
 
     # Electrisim Park / Wind Turbine controllers (must run before runpp)
     run_control = _append_electrisim_controllers_to_python(
@@ -2550,6 +2583,11 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
         )
         lines.append("")
 
+    # The attempt that solved the study: more iterations or other start values than the dialog asked for
+    solved = dict(getattr(net, '_electrisim_solved_with', None) or {})
+    algorithm = solved.get('algorithm', algorithm)
+    if solved.get('init') not in (None, 'results'):
+        init = solved['init']
     lines.append("# Run power flow")
     run_kwargs = [
         f"algorithm={_py_str(algorithm)}",
@@ -2562,6 +2600,7 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
             run_kwargs.append("max_iter=80")
     if enforce_q:
         run_kwargs.append("enforce_q_lims=True")
+    run_kwargs.extend(f"{key}={solved[key]!r}" for key in ('max_iteration', 'tolerance_mva') if solved.get(key))
     run_kwargs.extend(ls_export_bits)
     lines.append(f"pp.runpp(net, {', '.join(run_kwargs)})")
     lines.append("")
@@ -2576,7 +2615,7 @@ def generate_pandapower_python_code(net, in_data, Busbars, algorithm, calculate_
     lines.append("    print('\\nControllers:')")
     lines.append("    print(net.controller)")
     
-    return '\n'.join(lines)
+    return _script_text(lines)
 
 
 IEC_BREAKER_RATING_COLUMNS = ('interrupting_rating_ka', 'momentary_rating_ka', 'contact_parting_ms',
@@ -8553,6 +8592,7 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                         pf_plan_used = plan_label
                         successful_kwargs = plan_kwargs
                         successful_run_control = plan_run_control
+                        net._electrisim_solved_with = dict(plan_kwargs)   # for the exported script
                         break
                     except Exception as plan_err:
                         pf_last_error = plan_err

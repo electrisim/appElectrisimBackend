@@ -730,7 +730,8 @@ def build_system(
         x_pu = x_t * scale
         # Magnetising branch, as the load flow's T model
         y_scale = (vb2 / vn_lv) ** 2 * parallel / sn_base
-        ym = complex(pfe_mw, -math.sqrt(max(sm_mva ** 2 - pfe_mw ** 2, 0.0))) * y_scale
+        # A negative no-load current (charging of an imported branch) supplies reactive power
+        ym = complex(pfe_mw, math.copysign(math.sqrt(max(sm_mva ** 2 - pfe_mw ** 2, 0.0)), -sm_mva)) * y_scale
         g_pu = b_pu = 0.0
         if ym != 0:
             t_to_pi = 1.0 + complex(r_pu, x_pu) * ym / 4.0
