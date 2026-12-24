@@ -49,13 +49,15 @@ def network(tap_fields, parallel="1"):
     }
 
 
-def run(tap_fields, parallel="1"):
+def run(tap_fields, parallel="1", angle=False):
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         response = app.app.test_client().post("/", json=network(tap_fields, parallel))
     assert response.status_code == 200, response.data[:300]
     data = json.loads(response.data)
     assert not data.get("error"), data.get("message") or data.get("error")
     vm = {b["name"]: float(b["vm_pu"]) for b in data["busbars"]}
+    if angle:
+        return vm["mxCell_b2"], next(float(b["va_degree"]) for b in data["busbars"] if b["name"] == "mxCell_b2")
     loading = next(float(ln["loading_percent"]) for ln in data["lines"])
     return vm["mxCell_b2"], loading
 
@@ -72,6 +74,12 @@ def main() -> None:
     assert abs(minus_one - minus_one_float) < 1e-9, (minus_one, minus_one_float)
     # An HV-side tap below neutral lowers the HV turns, so the LV voltage rises by about one 2.5 % step.
     assert 0.015 < minus_one - neutral < 0.035, (minus_one, neutral)
+
+    # A phase shifter: an angle per step and no voltage step. The 0 % became the default of 1.5 %, and the type was lost.
+    shifter = {"tap_step_percent": "0", "tap_step_degree": "1.5", "tap_neutral": "0", "tap_min": "-9", "tap_max": "9", "tap_changer_type": "Ideal"}
+    at_neutral, before = run({**shifter, "tap_pos": "0"}, angle=True)
+    turned, after = run({**shifter, "tap_pos": "3"}, angle=True)
+    assert abs(turned - at_neutral) < 1e-8 and abs(after - before + 4.5) < 1e-6, (turned, at_neutral, after, before)
 
     _, one_circuit = run({"tap_pos": "0", "tap_neutral": "0"}, parallel="1")
     _, two_float = run({"tap_pos": "0", "tap_neutral": "0"}, parallel="2.0")

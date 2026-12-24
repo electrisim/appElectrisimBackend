@@ -1849,6 +1849,13 @@ def pandapower_net_to_json(net):
     import json
     import numpy as np
 
+    # a large network without coordinates gets some that make a map-like drawing
+    try:
+        import network_coordinates
+        network_coordinates.fill_large(net)
+    except Exception as error:
+        print(f'Import: no coordinates computed: {error}')
+
     def dataframe_to_list(df):
         """Convert a pandapower DataFrame to a list of lists for the frontend"""
         if df.empty:
@@ -2047,8 +2054,8 @@ def pandapower_net_to_json(net):
         """
         limits = ('min_p_mw', 'max_p_mw', 'min_q_mvar', 'max_q_mvar', 'controllable')
         columns = {
-            'bus': ('min_vm_pu', 'max_vm_pu'), 'line': ('max_loading_percent',), 'trafo': ('max_loading_percent',),
-            'trafo3w': ('shift_lv_degree', 'max_loading_percent', 'vector_group', 'vk0_hv_percent', 'vk0_mv_percent',
+            'bus': ('min_vm_pu', 'max_vm_pu'), 'line': ('max_loading_percent',), 'trafo': ('max_loading_percent', 'tap_changer_type', 'mag0_percent', 'mag0_rx', 'si0_hv_partial'),
+            'trafo3w': ('shift_lv_degree', 'max_loading_percent', 'vector_group', 'tap_changer_type', 'tap_step_degree', 'vk0_hv_percent', 'vk0_mv_percent',
                         'vk0_lv_percent', 'vkr0_hv_percent', 'vkr0_mv_percent', 'vkr0_lv_percent'),
             'load': limits, 'gen': limits, 'sgen': limits, 'ext_grid': limits, 'storage': limits,
             'shunt': (), 'motor': (), 'ward': (), 'xward': (), 'impedance': (),
@@ -2072,10 +2079,12 @@ def pandapower_net_to_json(net):
                     value = _scalar(r[c]) if c in df.columns else None
                     if isinstance(value, float) and not math.isfinite(value):
                         continue
-                    if value is not None and value != '':
+                    if value is not None and value != '' and not (c == 'tap_changer_type' and value not in ('Ratio', 'Ideal', 'Symmetrical')):
                         extra[c] = ('true' if value else 'false') if isinstance(value, bool) else value
                 if 'in_service' in df.columns and _scalar(r['in_service']) is not None and not bool(r['in_service']):
                     extra['in_service'] = 'false'
+                # attributes of the diagram that pandapower has no column for (powerfactory_import.py)
+                extra.update((getattr(net, 'electrisim_attributes', None) or {}).get(table, {}).get(int(idx), {}))
                 if 'scaling' in df.columns and _scalar(r['scaling']) == 0:
                     extra['scaling'] = 0
                 extra.update({k: v for k, v in costs.get((table, int(idx)), {}).items() if v is not None})
@@ -2558,6 +2567,35 @@ def import_pandapower():
         error_details = traceback.format_exc()
         print(f"Error in import_pandapower: {error_details}")
         return jsonify({'error': str(e), 'details': error_details}), 400
+
+
+@app.route('/import-powerfactory', methods=['POST'])
+def import_powerfactory():
+    """A DGS file of PowerFactory as the diagram data insertComponentsForData expects, with a report for the user."""
+    payload = request.get_json(force=True, silent=True)
+    text = payload.get('content', '') if isinstance(payload, dict) else ''
+    if not isinstance(text, str) or not text.strip():
+        return jsonify({'error': 'The file is empty.'}), 400
+
+    import powerfactory_import
+    try:
+        net = powerfactory_import.read(text)
+        model = json.loads(pandapower_net_to_json(net))
+        model['_object']['electrisim_import_report'] = powerfactory_import.report(net)
+        if getattr(net, 'electrisim_layout', None):
+            model['_object']['_import_layout'] = net.electrisim_layout
+        body = json.dumps(model).encode('utf-8')
+        headers = {'Content-Type': 'application/json'}
+        if 'gzip' in request.headers.get('Accept-Encoding', '') and len(body) > 1024:
+            body = _gzip(body)
+            headers['Content-Encoding'] = 'gzip'
+        return body, 200, headers
+    except powerfactory_import.NotReadable as problem:
+        return jsonify({'error': str(problem)}), 400
+    except Exception as e:
+        import traceback
+        print(f'Error in import_powerfactory: {traceback.format_exc()}')
+        return jsonify({'error': f'The file could not be read ({type(e).__name__}: {e}).'}), 400
 
 
 def _infer_opendss_voltage_bases(dss, dss_text=''):

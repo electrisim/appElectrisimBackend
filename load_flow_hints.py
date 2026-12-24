@@ -27,17 +27,15 @@ _PRODUCERS = ('sgen', 'asymmetric_sgen')
 
 
 def leave_out_lone_buses(net, unsupplied):
-    """Switch off the buses of ``unsupplied`` that no element is connected to; returns their indices."""
+    """Switch off the buses of ``unsupplied`` that no element in service is connected to; returns their indices."""
     used = set()
     for table, columns in _BUS_COLUMNS.items():
         frame = net.get(table)
         if frame is not None and len(frame):
+            if 'in_service' in frame.columns:
+                frame = frame[frame['in_service'].astype(bool)]
             for column in columns:
                 used.update(frame[column].tolist())
-    switches = net.get('switch')
-    if switches is not None and len(switches):
-        used.update(switches['bus'].tolist())
-        used.update(switches.loc[switches['et'] == 'b', 'element'].tolist())
     lone = [bus for bus in unsupplied if bus not in used]
     if lone:
         net.bus.loc[lone, 'in_service'] = False

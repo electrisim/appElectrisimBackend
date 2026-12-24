@@ -5553,7 +5553,9 @@ def create_other_elements(in_data,net,x, Busbars):
                 # Only use default if tap_max != tap_min (indicating tap control is intended)
                 tap_max_val = safe_int(in_data[x].get('tap_max'), 0)
                 tap_min_val = safe_int(in_data[x].get('tap_min'), 0)
-                if tap_max_val != tap_min_val and tap_max_val != 0:
+                # a phase shifter turns the voltage and does not change it: there 0 % is meant
+                shifts_phase = in_data[x].get('tap_changer_type') == 'Ideal' or safe_float(in_data[x].get('tap_step_degree'), 0.0) not in (None, 0.0)
+                if tap_max_val != tap_min_val and tap_max_val != 0 and not shifts_phase:
                     tap_step_value = 1.5  # Standard default for distribution transformers
                 else:
                     tap_step_value = 0.0  # No tap control
@@ -8254,7 +8256,7 @@ def _electrisim_leave_out_lone_buses(net, unsupplied):
         shown = ', '.join(f"'{n}'" for n in names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
         if not hasattr(net, 'warnings') or net.warnings is None:
             net.warnings = []
-        net.warnings.append(f"Nothing is connected to busbar {shown}: left out of the calculation." if len(names) == 1
+        net.warnings.append(f"Nothing in service is connected to busbar {shown}: left out of the calculation." if len(names) == 1
                             else f"Nothing is connected to the busbars {shown}: left out of the calculation.")
     return [bus for bus in unsupplied if bus not in set(lone)]
 

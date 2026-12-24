@@ -474,6 +474,12 @@ def _opendss_trafo_vector_group(element_data):
         _opendss_warn(
             f"Transformer '{element_data.get('userFriendlyName') or element_data.get('name')}': its phase shift of "
             f"{shift:g} degrees is not part of the OpenDSS calculation; the power flow in a ring can differ.")
+    turned = _opendss_float(element_data.get('tap_step_degree'), 0.0) * (
+        _opendss_float(element_data.get('tap_pos'), 0.0) - _opendss_float(element_data.get('tap_neutral'), 0.0))
+    if abs(turned) > 1e-6:
+        _opendss_warn(
+            f"Transformer '{element_data.get('userFriendlyName') or element_data.get('name')}': the {turned:g} degrees of its "
+            "phase-shifting tap are not part of the OpenDSS calculation; the power flow in a ring can differ.")
     if has_vg:
         return 'YNyn' if wye else vg.strip()
     return 'YNyn' if wye else 'Dyn'

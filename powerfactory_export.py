@@ -319,6 +319,8 @@ class Export:
                 if ideal:
                     fields['dphitap(r)'] = tap['deg']
             typ = self.type_of('TypTr2', f'{s:g} MVA {fields["utrn_h(r)"]:g}/{fields["utrn_l(r)"]:g} kV', fields)
+            if _get(t, 'vk_percent') < 0:
+                self.note('Some transformers have a negative impedance (equivalents of test networks). PowerFactory may refuse such types; use a common impedance (ElmZpu) for them.')
             ctrl = control.get(int(i))
             lo, hi = (float(ctrl[2]), float(ctrl[3])) if ctrl else (0.99, 1.01)
             e = self.element('ElmTr2', t, {

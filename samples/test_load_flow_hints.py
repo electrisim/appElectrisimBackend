@@ -66,6 +66,10 @@ def main():
     net['le'] = dict(net['ld'], name='le', id='le', bus='e')
     answer = solve(net)
     assert answer.get('error') and 'hint' not in answer['diagnostic'] and 'Isolated buses' in answer['exception'], answer
+    # ... unless all that is on it is out of service (a part without supply in an imported network)
+    net['le']['in_service'] = 'false'
+    answer = solve(net)
+    assert not answer.get('error') and {b['name']: b['vm_pu'] for b in answer['busbars'] if b['name'] != 'e'} == expected, answer
     print('test_load_flow_hints OK')
 
 
