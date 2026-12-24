@@ -18,6 +18,7 @@ warnings.filterwarnings('ignore')
 
 import numpy as np
 import pandapower as pp
+import pandas as pd
 import pandapower.networks as nw
 
 import pandapower_speed as fast
@@ -116,6 +117,34 @@ def test_same_tables():
     print(f'same tables for {done} elements, {share:.1%} on the fast path')
 
 
+def use_pandapower():
+    """pandapower's own functions again, until the next fast.install()."""
+    originals = {name: fast._original[name] for name in ('_set_entries', '_set_value_if_not_nan')}
+    import pandapower.create as package
+    import importlib
+    import pkgutil
+    for m in pkgutil.iter_modules(package.__path__):
+        module = importlib.import_module(f'pandapower.create.{m.name}')
+        for name, function in originals.items():
+            if hasattr(module, name):
+                setattr(module, name, function)
+
+
+def test_same_networks():
+    """Whole networks: the fast path leaves some columns as they will be once an element is complete."""
+    cases = [(name, create, ()) for name, create in networks()] + [(name, build, (payload,)) for name, payload in fixture_payloads()]
+    for name, create, arguments in cases:
+        fast.install()
+        quick = quiet(create, *arguments)
+        use_pandapower()
+        reference = quiet(create, *arguments)
+        for table, expected in reference.items():
+            if isinstance(expected, pd.DataFrame):
+                pd.testing.assert_frame_equal(quick[table], expected, check_exact=True, obj=f'{name}: {table}')
+    fast.install()
+    print(f'same networks: {len(cases)}')
+
+
 def test_same_start_voltage():
     """init="auto" starts from the same voltage: pandapower's own function sees the same options."""
     from pandapower import run
@@ -161,15 +190,7 @@ def test_faster():
         return min(times)
 
     quick = best(build)
-    originals = {name: fast._original[name] for name in ('_set_entries', '_set_value_if_not_nan')}
-    import pandapower.create as package
-    import importlib
-    import pkgutil
-    for m in pkgutil.iter_modules(package.__path__):
-        module = importlib.import_module(f'pandapower.create.{m.name}')
-        for name, function in originals.items():
-            if hasattr(module, name):
-                setattr(module, name, function)
+    use_pandapower()
     slow = best(build)
     fast.install()
     print(f'900 MW wind farm: {slow * 1000:.0f} ms with pandapower, {quick * 1000:.0f} ms with the fast path')
@@ -178,6 +199,7 @@ def test_faster():
 
 if __name__ == '__main__':
     test_same_tables()
+    test_same_networks()
     test_same_start_voltage()
     test_faster()
     print('test_pandapower_speed OK')

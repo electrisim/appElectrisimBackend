@@ -8,8 +8,9 @@ of the 2224-bus GB network, and more than half of the time of an ordinary study.
 
 ``install()`` replaces private helpers of pandapower. In ``pandapower.create``:
 
-* ``_set_entries`` appends the row to numpy arrays, one per column, and puts them back in one step;
-* ``_set_value_if_not_nan`` skips the dtype conversion when the column already has that dtype.
+* ``_set_entries`` appends the row to the numpy blocks of the table (all columns of one dtype together), or column by
+  column where one changes its dtype, and puts them back in one step;
+* ``_set_value_if_not_nan`` writes a number into the new row directly when the column already has that dtype.
 
 In ``pandapower.run``:
 
@@ -23,11 +24,15 @@ pandapower is not one this was checked with. ``verify=True`` runs both on every 
 the tables differ in a value, a dtype, the column order or the index; samples/test_pandapower_speed.py
 does that for the networks of the test fixtures and of pandapower.
 """
+import ast
 import importlib
+import inspect
 import pkgutil
+import sys
 
 import numpy as np
 import pandas as pd
+from pandas.api.types import infer_dtype
 
 _FLOAT = np.dtype('float64')
 _BOOL = np.dtype('bool')
@@ -142,10 +147,127 @@ def _row_appended(df, index, entries):
     return arrays
 
 
-def _fast_set_entries(net, table, index, preserve_dtypes=True, entries=None):
+_MISSING = object()
+_filled_later = {}
+
+
+def _columns_filled_later(frame, table):
+    """{column: value} of the boolean columns that a create function of pandapower fills in any case right after it
+    has added the row (``_set_value_if_not_nan(net, index, value, "oltc", "trafo", dtype=bool_, default_val=False)``),
+    or without a default from an argument that is a boolean. ``frame``: the running create function.
+
+    An empty cell would turn such a column into objects for a moment and back, a third of the time of a transformer.
+    Read from the source of the function: only calls that no condition can skip count.
+    """
+    code = frame.f_code
+    found = _filled_later.get(code)
+    if found is None:
+        found = _filled_later[code] = {}
+        try:
+            lines, first = inspect.getsourcelines(code)
+            body = ast.parse(''.join(lines)).body[0].body
+        except (OSError, TypeError, SyntaxError, IndexError):
+            body = []
+        added = False
+        for statement in body:
+            call = statement.value if isinstance(statement, ast.Expr) else None
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                if added and any(isinstance(node, ast.Return) for node in ast.walk(statement)):
+                    break
+                continue
+            if call.func.id == '_set_entries':
+                added = True
+            elif added and call.func.id == '_set_value_if_not_nan' and len(call.args) >= 5:
+                names = call.args[3:5]
+                given = {k.arg: k.value for k in call.keywords}
+                default = given.get('default_val')
+                if all(isinstance(n, ast.Constant) for n in names) and getattr(given.get('dtype'), 'id', '') == 'bool_':
+                    if isinstance(default, ast.Constant) and isinstance(default.value, bool):
+                        found[(names[1].value, names[0].value)] = default.value
+                    elif default is None and isinstance(call.args[2], ast.Name):
+                        found[(names[1].value, names[0].value)] = call.args[2].id
+    values = {}
+    for (name, column), value in found.items():
+        if name == table:
+            if isinstance(value, str):
+                value = frame.f_locals.get(value)
+                if not isinstance(value, bool):
+                    continue
+            values[column] = value
+    return values
+
+
+def _blocks_with_row(df, index, entries, later):
+    """The blocks of the table (its columns of one dtype together) with the new row; None when a column would change its
+    dtype, or when pandapower has to do it (as in _row_appended). ``later``: see _columns_filled_later."""
+    old = df.index
+    if type(old) is not pd.Index or old.dtype.kind != 'i' or not _is_int(index) or not df.columns.is_unique:
+        return None
+    labels = old.to_numpy()
+    n = len(labels)
+    if not n or (labels == index).any():
+        return None
+    names = df.columns.tolist()
+    if next(iter(entries), None) not in names:
+        return None
+    blocks = []
+    for block in df._mgr.blocks:
+        values = block.values
+        positions = block.mgr_locs.as_array.tolist()
+        if values.ndim == 1:
+            name = names[positions[0]]
+            grown = _appended(values, entries.get(name), name in entries)
+            if grown is None:
+                return None
+            blocks.append(block.make_block_same_class(grown))
+            continue
+        dtype = values.dtype
+        row = [entries.get(names[position], _MISSING) for position in positions]
+        if dtype == _FLOAT:
+            for i, value in enumerate(row):
+                if value is _MISSING or value is None:
+                    row[i] = np.nan
+                elif not _is_number(value):
+                    return None
+        elif dtype == _OBJECT:
+            for i, value in enumerate(row):
+                if value is _MISSING:
+                    row[i] = np.nan
+                elif not (value is None or isinstance(value, (str, bool, np.bool_)) or _is_number(value)):
+                    return None
+        elif dtype == _BOOL:
+            for i, value in enumerate(row):
+                if value is _MISSING:
+                    row[i] = value = later.get(names[positions[i]])
+                if not isinstance(value, (bool, np.bool_)):
+                    return None
+        elif dtype.kind not in 'iu' or not all(value is not _MISSING and _is_whole(value) for value in row):
+            return None
+        grown = np.empty((len(positions), n + 1), dtype=dtype)
+        grown[:, :n] = values
+        for i, value in enumerate(row):     # one by one: a list of mixed objects would become an array of strings
+            grown[i, n] = value
+        blocks.append(block.make_block_same_class(grown))
+    labels = np.append(labels, index).astype(old.dtype, copy=False)
+    return blocks, pd.Index(labels, dtype=old.dtype, name=old.name)
+
+
+def _fast_set_entries(net, table, index, preserve_dtypes=True, entries=None, frame=None):
     if entries is None:
         return
     df = net[table]
+    grown = None
+    if preserve_dtypes and type(df) is pd.DataFrame:
+        grown = _blocks_with_row(df, index, entries, _columns_filled_later(frame or sys._getframe(1), table))
+    if grown is not None:
+        counts['fast'] += 1
+        columns = df.columns
+        df._mgr = type(df._mgr)(tuple(grown[0]), [columns, grown[1]], verify_integrity=False)
+        df._clear_item_cache()
+        for name, value in entries.items():
+            if name not in columns:
+                df.at[index, name] = value
+        return
     arrays = _row_appended(df, index, entries) if preserve_dtypes and type(df) is pd.DataFrame else None
     if arrays is None:
         counts['original'] += 1
@@ -165,12 +287,58 @@ def _fast_set_entries(net, table, index, preserve_dtypes=True, entries=None):
             df.at[index, name] = value
 
 
+def is_string_array(values):
+    return len(values) == 0 or infer_dtype(values, skipna=False) == 'string'
+
+
+def _cell_written(df, index, column, value, dtype, default_val):
+    """Writes a plain value into a column that has the wanted dtype already, as df.at does. False: not done."""
+    manager = df._mgr
+    position = df.columns.get_loc(column)
+    if not isinstance(position, int):
+        return False
+    block = manager.blocks[manager.blknos[position]]
+    values = block.values
+    if values.ndim != 2:
+        return False
+    text = dtype is str and values.dtype == _OBJECT
+    if not text and values.dtype != dtype:
+        return False
+    if text:
+        # pandapower converts the whole column to strings each time; the rows before are strings already
+        if not isinstance(value, str):
+            return False
+    elif value is None or (isinstance(value, float) and value != value):
+        value = default_val
+        if value is None or (isinstance(value, float) and value != value):
+            return True         # nothing given, no default: the cell stays as it is
+    if values.dtype == _FLOAT:
+        if not _is_number(value):
+            return False
+    elif values.dtype == _BOOL:
+        if not isinstance(value, (bool, np.bool_)):
+            return False
+    elif values.dtype != _OBJECT or not isinstance(value, str):
+        return False
+    labels = df.index.to_numpy()
+    if not len(labels) or labels[-1] != index:      # pandapower fills the row it has just added
+        return False
+    cells = values[manager.blklocs[position]]
+    if text and not is_string_array(cells[:-1]):
+        return False
+    cells[len(labels) - 1] = value
+    df._clear_item_cache()
+    return True
+
+
 def _fast_set_value_if_not_nan(net, index, value, column, element_type, dtype=np.float64, default_val=np.nan):
     utils = _original['module']
     df = net[element_type]
     column_exists = column in df.columns
     # Most optional parameters are not given and have no column either
     if not column_exists and (value is None or value is np.nan):
+        return
+    if column_exists and type(df) is pd.DataFrame and _cell_written(df, index, column, value, dtype, default_val):
         return
     if utils._not_nan(value):
         if not column_exists:
@@ -220,8 +388,18 @@ def _checked(name, fast):
         before = net[table]
         reference = {table: before.copy(deep=True)}
         original(reference, *args, **kwargs)
-        fast(net, *args, **kwargs)
+        later = {}
+        if position == 0:
+            frame = sys._getframe(1)
+            later = {c: d for c, d in _columns_filled_later(frame, table).items() if c not in kwargs.get('entries', {})}
+            fast(net, *args, **kwargs, frame=frame)
+        else:
+            fast(net, *args, **kwargs)
         assert net[table] is before, f'{name}({table}): the table was replaced'
+        for column, default in later.items():       # as they are once the create function has filled them
+            if column in reference[table].columns and before[column].dtype == _BOOL:
+                assert before[column].iloc[-1] == default
+                reference[table][column] = reference[table][column].fillna(default).astype(bool)
         pd.testing.assert_frame_equal(
             net[table], reference[table], check_exact=True, check_index_type='exact',
             check_column_type='exact', check_freq=False, obj=f'{name}({table})')
@@ -238,7 +416,9 @@ def _supported():
         return False
     probe = pd.DataFrame({'a': [1.0]})
     if not hasattr(probe, '_clear_item_cache') or not hasattr(pd.DataFrame, '_from_arrays') \
-            or not hasattr(getattr(probe._mgr, 'blocks', [None])[0], 'mgr_locs'):
+            or not hasattr(getattr(probe._mgr, 'blocks', [None])[0], 'mgr_locs') \
+            or not hasattr(probe._mgr.blocks[0], 'make_block_same_class') or not hasattr(probe._mgr, 'blklocs') \
+            or pd.options.mode.copy_on_write:
         return False
     import pandapower
     return pandapower.__version__.startswith('3.3.')
