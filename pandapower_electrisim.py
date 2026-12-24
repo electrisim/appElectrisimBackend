@@ -39,6 +39,7 @@ from converter_sc_electrisim import (
 )
 import pandapower_speed
 import pandapower_fixes
+import load_flow_hints
 import sc_zero_sequence_zbus
 import zero_sequence_dialog
 import protection_study
@@ -8245,6 +8246,19 @@ def _electrisim_auto_island_slack(net, in_data=None):
     )
 
 
+def _electrisim_leave_out_lone_buses(net, unsupplied):
+    """The unsupplied buses that matter: those without any element are switched off, with a warning."""
+    lone = load_flow_hints.leave_out_lone_buses(net, unsupplied)
+    if lone:
+        names = [r.get('name') or r.get('id') for r in resolve_element_refs(net, 'bus', lone)]
+        shown = ', '.join(f"'{n}'" for n in names[:5]) + (f' and {len(names) - 5} more' if len(names) > 5 else '')
+        if not hasattr(net, 'warnings') or net.warnings is None:
+            net.warnings = []
+        net.warnings.append(f"Nothing is connected to busbar {shown}: left out of the calculation." if len(names) == 1
+                            else f"Nothing is connected to the busbars {shown}: left out of the calculation.")
+    return [bus for bus in unsupplied if bus not in set(lone)]
+
+
 def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=False, in_data=None, Busbars=None,
               run_control_trafo2w=False, run_control_trafo3w=False, run_control_shunt=False, reuse_model=False):
             not_ready = _network_not_ready_error(net, "Power flow")
@@ -8273,6 +8287,7 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 _electrisim_auto_island_slack(net, in_data)
                 # Check for isolated buses before running power flow
                 isolated_buses = pp.topology.unsupplied_buses(net)
+                isolated_buses = _electrisim_leave_out_lone_buses(net, isolated_buses)
                 if len(isolated_buses) > 0:
                     isolated_refs = resolve_element_refs(net, 'bus', isolated_buses)
                     isolated_names = [r.get('name') or r.get('id') or str(r.get('index')) for r in isolated_refs]
@@ -9127,6 +9142,19 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                     import traceback
                     diagnostic_response["diagnostic"]["diagnostic_traceback"] = traceback.format_exc()
                 
+                # What the network could carry, and what is at its limit there
+                if "converge" in str(e) and not {"no_external_grid", "disconnected_elements", "isolated_buses"} & set(
+                        diagnostic_response["diagnostic"]):
+                    try:
+                        hint = load_flow_hints.explain_no_convergence(net, lambda t, i: get_element_ref(net, t, i))
+                    except Exception as hint_error:
+                        print(f"[pandapower] No explanation for the failed load flow: {hint_error}")
+                        hint = None
+                    if hint:
+                        diagnostic_response["diagnostic"]["hint"] = hint
+                        diagnostic_response["diagnostic"].pop("overload", None)
+                        diagnostic_response["message"] = f"{hint['title']} {hint['text']}"
+
                 # If no specific diagnostic was found, include the original exception
                 if not diagnostic_response["diagnostic"]:
                    diagnostic_response["diagnostic"]["general_error"] = str(e)
@@ -10951,7 +10979,7 @@ def shortcircuit(net, in_data, in_data_full=None, export_python=False, Busbars=N
   
     #print(net.line[net.line.isna().any(axis=1)])
     
-    isolated_buses = top.unsupplied_buses(net)
+    isolated_buses = _electrisim_leave_out_lone_buses(net, top.unsupplied_buses(net))
     if len(isolated_buses) > 0:
         isolated_refs = resolve_element_refs(net, 'bus', isolated_buses)
         isolated_names = [r.get('name') or r.get('id') or str(r.get('index')) for r in isolated_refs]
@@ -12190,7 +12218,7 @@ def optimalPowerFlow(net, opf_params):
         not_ready = network_not_ready_message(net, 'Optimal power flow')
         if not_ready:
             return {"error": True, "message": not_ready, "exception": not_ready, "diagnostic": {}}
-        isolated_buses = top.unsupplied_buses(net)
+        isolated_buses = _electrisim_leave_out_lone_buses(net, top.unsupplied_buses(net))
         if len(isolated_buses) > 0:
             _iso_names = [str((getattr(net, 'user_friendly_names', None) or {}).get(
                 str(net.bus.at[b, 'name']), net.bus.at[b, 'name'])) for b in sorted(isolated_buses)]
@@ -18788,7 +18816,7 @@ def protection_coordination(net, prot_params, in_data):
         not_ready = network_not_ready_message(net, 'Protection coordination', needs='source')
         if not_ready:
             return json.dumps({'error': True, 'message': not_ready, 'scenarios': [], 'devices': []})
-        isolated_buses = top.unsupplied_buses(net)
+        isolated_buses = _electrisim_leave_out_lone_buses(net, top.unsupplied_buses(net))
         if len(isolated_buses) > 0:
             _iso_names = [str((getattr(net, 'user_friendly_names', None) or {}).get(
                 str(net.bus.at[b, 'name']), net.bus.at[b, 'name'])) for b in sorted(isolated_buses)]
