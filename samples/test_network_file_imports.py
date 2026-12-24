@@ -193,6 +193,20 @@ for text, part in (('hello', 'no PSS/E'), ('1, 100.0, 33\na\nb\nc\nd\n', 'change
         check(f'says why: {part}', part in str(error), error)
 
 print('MATPOWER')
+TINY = """function mpc = case_tiny
+mpc.version = '2';
+mpc.baseMVA = 10;
+mpc.bus = [
+	1	3	0	0	0	0	1	1	0	12.66	1	1	1;
+	2	1	0	0	0	0	1	1	0	12.66	1	1.1	0.9;
+	3	1	2	1.6	0	0	1	1	0	12.66	1	1.1	0.9;
+];
+mpc.gen = [ 1 0 0 10 -10 1 100 1 10 0 ];
+mpc.branch = [
+	1	2	0	6e-10	0	0	0	0	0	0	1	-360	360;
+	2	3	0.0075	0.01	0	0	0	0	0	0	1	-360	360;
+];
+"""
 CASE = """function mpc = case_test
 %CASE_TEST  Four busbars, 50% of it nonsense
 mpc.version = '2';
@@ -237,6 +251,8 @@ grid.shunt(2, 0.15j)
 grid.shunt(3, 0.01)
 balanced('matrices, taps, a phase shift, and the conversions at the end of the file', net, grid, {2: -0.9 - 0.3j, 3: 0.4, 4: 0.3 + 1j * (net.res_gen.q_mvar.at[1] - 0.1)}, base=10.0, tolerance=1e-6, but=(1,))
 check('a tap of 1 is a line, any other a transformer', len(net.line) == 3 and len(net.trafo) == 2)
+tiny = solve(mp.read(TINY))
+check('a line of 1e-8 ohm is a connection: no solver converges with such an admittance', len(tiny.switch) == 1 and len(tiny.line) == 1 and tiny.res_bus.vm_pu.iloc[2] < 1.0, tiny.line)
 check('names with a % and a quote', net.bus.name.tolist() == ['Main (1)', '50% point', "Farm's", 'Main (4)'], net.bus.name.tolist())
 check('equal limits do not stop a generator from holding its voltage, as in runpf', len(net.gen) == 3 and abs(net.res_bus.vm_pu.at[3] - 1.0) < 1e-9)
 check('costs', net.poly_cost[['element', 'cp2_eur_per_mw2', 'cp1_eur_per_mw', 'cp0_eur']].values.tolist() == [[0, 0.1, 20.0, 5.0], [1, 0.0, 30.0, 0.0]], net.poly_cost)

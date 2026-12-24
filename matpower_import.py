@@ -233,7 +233,7 @@ def tables(case):
 
 
 class MatpowerImport(BusBranch):
-    zero_impedance = 0.0
+    zero_impedance = 1e-6      # below it (1e-8 ohm in case16am) the admittance drowns every mismatch in rounding errors: a connection
     equal_limits_fix_q = False              # runpf lets such a generator hold its voltage
 
     def __init__(self, case):
