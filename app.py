@@ -1850,9 +1850,10 @@ def pandapower_net_to_json(net):
     import numpy as np
 
     # a large network without coordinates gets some that make a map-like drawing
+    computed_coordinates = False
     try:
         import network_coordinates
-        network_coordinates.fill_large(net)
+        computed_coordinates = network_coordinates.fill_large(net)
     except Exception as error:
         print(f'Import: no coordinates computed: {error}')
 
@@ -2527,6 +2528,8 @@ def pandapower_net_to_json(net):
             },
         }
     }
+    if computed_coordinates:
+        model['_object']['_geo_computed'] = True
 
     return json.dumps(model)
 

@@ -1056,5 +1056,5 @@ def report(net):
         difference, bus = check
         same = difference < 0.002
         result['check'] = {'ok': bool(same), 'text': f'Compared with the load flow results in the file: the voltages {"agree" if same else "differ"}, the largest difference is '
-                           f'{difference:.5f} pu (busbar {bus}).' + ('' if same else ' Automatic tap changers, station controllers or the load options may be the reason; see the notes.')}
+                           + (f'{difference:.5f} pu (busbar {bus}).' if difference >= 1e-5 else 'below 0.00001 pu.') + ('' if same else ' Automatic tap changers, station controllers or the load options may be the reason; see the notes.')}
     return result
