@@ -30,6 +30,8 @@ PANDAPOWER = {'typ': 'PowerFlowPandaPower Parameters', 'frequency': '50', 'algor
               'calculate_voltage_angles': 'auto', 'ext_grid_model': 'sk_max', 'max_iteration': '100', 'tolerance_mva': '1e-6',
               'exportPython': False, 'user_email': 't@e.com'}
 
+SHORT_CIRCUIT = {'typ': 'ShortCircuitOpenDss Parameters', 'frequency': '50', 'fault_type': '3ph', 'user_email': 't@e.com'}
+
 
 def element(typ, name, **values):
     return {'typ': typ, 'name': name, 'id': name, 'userFriendlyName': name, 'in_service': 'true', **values}
@@ -96,6 +98,12 @@ def main():
     for table, name in (('lines', 'l1'), ('transformers', 't')):
         a, b = loading(study, table, name), loading(reference, table, name)
         assert abs(a - b) < 0.1, (name, a, b)
+
+    # The fault current behind parallel cables: as with the same cables drawn one by one (it was up to 40 % too low)
+    drawn = network()
+    drawn['l1b'] = dict(drawn['l1'], name='l1b', id='l1b')
+    faults = [{b['name']: b['ikss_ka'] for b in run(SHORT_CIRCUIT, n)['busbars']} for n in (network(line_parallel='2'), drawn, network())]
+    assert abs(faults[0]['c'] - faults[1]['c']) < 1e-3 and faults[0]['c'] > 1.1 * faults[2]['c'], faults
 
     net = network()
     net['ld']['scaling'] = '0.5'
