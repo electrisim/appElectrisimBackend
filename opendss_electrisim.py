@@ -5,6 +5,8 @@ import json
 import re
 import threading
 
+import opendss_controls
+import opendss_day
 from storage_q_capability import (
     resolve_storage_pq,
     interp_storage_pq_limits,
@@ -1365,7 +1367,13 @@ def _opendss_solve_snapshot_plan(dss_mod, execute_dss_command, plan, generators_
     vminpu = plan.get('gen_vminpu')
     if vminpu is not None and generators_dict:
         _opendss_set_all_generator_vminpu(execute_dss_command, generators_dict, vminpu)
-    execute_dss_command('solve')
+    try:
+        execute_dss_command('solve')
+    except Exception as error:
+        if 'Control Iterations' not in str(error):
+            raise
+        _opendss_warn('A controller (tap changer or capacitor) keeps switching to and fro; the result is one of its states. '
+                      'Widen its band or set ON and OFF further apart.')
     if _opendss_statcoms and pv_context is not None and dss_mod.Solution.Converged() and _opendss_limit_statcoms(
             execute_dss_command, _opendss_generator_kvar(dss_mod, _opendss_statcoms)):
         execute_dss_command('solve')
@@ -2430,24 +2438,21 @@ def create_other_elements(in_data, dss, BusbarsDictVoltage, BusbarsDictConnectio
     # Seventh pass: create OpenDSS control elements after their controlled equipment exists.
     # These are not electrical terminals, so their canvas attachment is a reference rather
     # than a bus connection.
+    controls = None
     for x in in_data:
         try:
             element_data = in_data[x]
             element_type = element_data.get('typ', '')
             element_name = _sanitize_opendss_name(element_data.get('name', ''))
             element_id = element_data.get('id', '')
-            if element_type.startswith('RegControl'):
-                create_regcontrol_element(
-                    dss, element_data, element_name, element_id, TransformersDict,
-                    TransformersDictId, BusbarsDictConnectionToName, execute_dss_command, in_data)
-            elif element_type.startswith('CapControl'):
-                create_capcontrol_element(
-                    dss, element_data, element_name, element_id, CapacitorsDict,
-                    CapacitorsDictId, BusbarsDictConnectionToName, execute_dss_command, in_data)
-            elif element_type.startswith('StorageController'):
-                create_storagecontroller_element(
-                    dss, element_data, element_name, element_id, StoragesDict,
-                    StoragesDictId, execute_dss_command)
+            if opendss_controls.is_control(element_data):
+                if controls is None:
+                    controls = opendss_controls.Controls(
+                        dss, in_data, execute_dss_command or dss.Text.Command, _opendss_warn, _resolve_controlled_element,
+                        _sanitize_opendss_name, LinesDict, TransformersDict, Transformers3WDict, CapacitorsDict, StoragesDict)
+                    (execute_dss_command or dss.Text.Command)('set MaxControlIter=100')
+                {'R': controls.reg_control, 'C': controls.cap_control, 'S': controls.storage_controller}[element_type[0]](
+                    element_name, element_data)
             elif element_type.startswith('WindTurbineController'):
                 # Pref applied to linked Wind Turbine on the frontend for snapshot studies.
                 pass
@@ -4482,22 +4487,12 @@ def _element_typ_is_der(typ):
     return any(t.startswith(p) for p in _DER_TYP_PREFIXES)
 
 
-def _in_data_needs_time_control(in_data):
-    """Return True if the model contains controls that need queued control actions."""
-    for x in in_data:
-        try:
-            element_data = in_data[x]
-            typ = str(element_data.get('typ', ''))
-            if typ.startswith(('RegControl', 'CapControl', 'StorageController')):
-                return True
-            if not _element_typ_is_der(element_data.get('typ', '')):
-                continue
-            mode = str(element_data.get('inv_control_mode', 'NONE')).upper()
-            if mode in _INVCONTROL_TIME_MODES:
-                return True
-        except Exception:
-            continue
-    return False
+def _opendss_control_mode(in_data, wanted):
+    """The ControlMode to solve with (opendss_controls.control_mode)."""
+    inverter_controls = any(
+        isinstance(e, dict) and _element_typ_is_der(e.get('typ', ''))
+        and str(e.get('inv_control_mode', 'NONE')).upper() in _INVCONTROL_TIME_MODES for e in in_data.values())
+    return opendss_controls.control_mode(in_data, wanted, inverter_controls)
 
 
 def _resolve_controlled_element(reference, elements, buses=None):
@@ -4516,107 +4511,6 @@ def _resolve_controlled_element(reference, elements, buses=None):
             if str(element_name).lower() == reference.lower():
                 return element_name
     return None
-
-
-def _dss_bool(value, default=True):
-    if value is None or value == '':
-        return default
-    return str(value).strip().lower() not in ('false', 'no', '0', 'off')
-
-
-def create_regcontrol_element(dss, element_data, element_name, element_id, TransformersDict,
-                              TransformersDictId, BusbarsDictConnectionToName,
-                              execute_dss_command=None, all_elements=None):
-    """Create an OpenDSS RegControl attached to an existing Transformer."""
-    if execute_dss_command is None:
-        execute_dss_command = dss.Text.Command
-    transformer_ref = element_data.get('transformer') or element_data.get('element') or element_data.get('bus')
-    transformer = _resolve_controlled_element(
-        transformer_ref, TransformersDict, BusbarsDictConnectionToName)
-    if not transformer and all_elements:
-        for candidate in (all_elements.values() if hasattr(all_elements, 'values') else all_elements):
-            if str(candidate.get('typ', '')).startswith(('Transformer', 'Two Winding')) and str(transformer_ref) in (
-                str(candidate.get('busFrom', '')), str(candidate.get('busTo', '')), str(candidate.get('bus', ''))
-            ):
-                transformer = _resolve_controlled_element(candidate.get('name'), TransformersDict)
-                break
-    if not transformer:
-        print(f'[OpenDSS] RegControl {element_name} skipped: transformer not found ({transformer_ref})')
-        return
-    winding = int(float(element_data.get('winding', 2) or 2))
-    vreg = float(element_data.get('vreg', 120) or 120)
-    band = float(element_data.get('band', 3) or 3)
-    ptratio = float(element_data.get('ptratio', 60) or 60)
-    ctprim = float(element_data.get('ctprim', 300) or 300)
-    delay = float(element_data.get('delaying', element_data.get('delay', 15)) or 0)
-    enabled = 'yes' if _dss_bool(element_data.get('enabled'), True) else 'no'
-    execute_dss_command(
-        f'New RegControl.{element_name} Transformer={transformer} Winding={winding} '
-        f'VReg={vreg} Band={band} PTRatio={ptratio} CTPrim={ctprim} Delay={delay} Enabled={enabled}')
-
-
-def create_capcontrol_element(dss, element_data, element_name, element_id, CapacitorsDict,
-                              CapacitorsDictId, BusbarsDictConnectionToName,
-                              execute_dss_command=None, all_elements=None):
-    """Create an OpenDSS CapControl attached to an existing Capacitor."""
-    if execute_dss_command is None:
-        execute_dss_command = dss.Text.Command
-    capacitor_ref = element_data.get('capacitor') or element_data.get('element') or element_data.get('bus')
-    capacitor = _resolve_controlled_element(
-        capacitor_ref, CapacitorsDict, BusbarsDictConnectionToName)
-    if not capacitor and all_elements:
-        for candidate in (all_elements.values() if hasattr(all_elements, 'values') else all_elements):
-            if str(candidate.get('typ', '')).startswith('Capacitor') and str(capacitor_ref) == str(candidate.get('bus', '')):
-                capacitor = _resolve_controlled_element(candidate.get('name'), CapacitorsDict)
-                break
-    if not capacitor:
-        print(f'[OpenDSS] CapControl {element_name} skipped: capacitor not found ({capacitor_ref})')
-        return
-    control_type = str(element_data.get('control_type', element_data.get('type', 'Voltage')) or 'Voltage').capitalize()
-    if control_type.lower() == 'kvar':
-        control_type = 'kvar'
-    on_setting = float(element_data.get('on_setting', element_data.get('onsetting', 115)) or 0)
-    off_setting = float(element_data.get('off_setting', element_data.get('offsetting', 125)) or 0)
-    ct_ratio = float(element_data.get('ctratio', 1) or 1)
-    pt_ratio = float(element_data.get('ptratio', 1) or 1)
-    delay = float(element_data.get('delay', 15) or 0)
-    enabled = 'yes' if _dss_bool(element_data.get('enabled'), True) else 'no'
-    execute_dss_command(
-        f'New CapControl.{element_name} Capacitor={capacitor} Type={control_type} '
-        f'ONSetting={on_setting} OFFSetting={off_setting} CTRatio={ct_ratio} '
-        f'PTRatio={pt_ratio} Delay={delay} Enabled={enabled}')
-
-
-def create_storagecontroller_element(dss, element_data, element_name, element_id, StoragesDict,
-                                     StoragesDictId, execute_dss_command=None):
-    """Create an OpenDSS StorageController and put controlled storage in EXTERNAL mode."""
-    if execute_dss_command is None:
-        execute_dss_command = dss.Text.Command
-    storage_ref = element_data.get('element') or element_data.get('storage') or ''
-    references = storage_ref if isinstance(storage_ref, (list, tuple)) else str(storage_ref).replace(';', ',').split(',')
-    storage_names = [
-        _resolve_controlled_element(reference, StoragesDict)
-        for reference in references
-        if str(reference).strip()
-    ]
-    storage_names = [name for name in storage_names if name]
-    if not storage_names:
-        print(f'[OpenDSS] StorageController {element_name} skipped: storage not found ({storage_ref})')
-        return
-    mode = str(element_data.get('mode', 'PeakShave') or 'PeakShave')
-    kw_target = float(element_data.get('kwtarget', element_data.get('kWTarget', 0)) or 0)
-    reserve = float(element_data.get('pct_reserve', element_data.get('reserve', 20)) or 0)
-    enabled = 'yes' if _dss_bool(element_data.get('enabled'), True) else 'no'
-    storage_target = (
-        f'Element=Storage.{storage_names[0]}'
-        if len(storage_names) == 1
-        else f'ElementList=[{" ".join("Storage." + name for name in storage_names)}]'
-    )
-    execute_dss_command(
-        f'New StorageController.{element_name} {storage_target} Mode={mode} '
-        f'kWTarget={kw_target} %Reserve={reserve} Enabled={enabled}')
-    for storage_name in storage_names:
-        execute_dss_command(f'Storage.{storage_name}.DispMode=EXTERNAL')
 
 
 def _resolve_voltvar_curve(element_data):
@@ -5823,13 +5717,23 @@ def _capture_monte_carlo_sample(BusbarsDictConnectionToName, LinesDict, LinesDic
     return buses, lines
 
 
-def _build_monte_carlo_result(mode, number, random_distribution, bus_samples, line_samples, converged_count):
-    """Aggregate captured Monte Carlo samples into the frontend response schema."""
+def _build_monte_carlo_result(mode, number, random_distribution, bus_samples, line_samples, converged_count, labels=None):
+    """Aggregate captured Monte Carlo samples into the frontend response schema.
+
+    ``labels``: name on the diagram per technical name. Shares are in percent of the samples.
+    """
+    labels = labels or {}
+
+    def share(values, beyond):
+        return 100.0 * sum(map(beyond, values)) / len(values)
+
     bus_stats = []
     for bus_id, entry in bus_samples.items():
         values = entry['values']
         bus_stats.append({
-            'id': bus_id, 'name': entry['name'], 'vmin': min(values), 'vmean': sum(values) / len(values),
+            'id': bus_id, 'name': labels.get(_sanitize_opendss_name(bus_id)) or entry['name'],
+            'pct_below': share(values, lambda v: v < 0.95), 'pct_above': share(values, lambda v: v > 1.05),
+            'vmin': min(values), 'vmean': sum(values) / len(values),
             'vmax': max(values), 'p5': _monte_carlo_percentile(values, 5),
             'p50': _monte_carlo_percentile(values, 50), 'p95': _monte_carlo_percentile(values, 95),
         })
@@ -5837,7 +5741,8 @@ def _build_monte_carlo_result(mode, number, random_distribution, bus_samples, li
     for line_id, entry in line_samples.items():
         values = entry['values']
         line_stats.append({
-            'id': entry['id'], 'name': entry['name'], 'loading_mean': sum(values) / len(values),
+            'id': entry['id'], 'name': labels.get(_sanitize_opendss_name(entry['name'])) or entry['name'],
+            'pct_overloaded': share(values, lambda v: v > 100), 'loading_mean': sum(values) / len(values),
             'loading_max': max(values), 'p95': _monte_carlo_percentile(values, 95),
         })
     histogram_buses = [
@@ -5933,6 +5838,8 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     # so collecting sample-level statistics requires one native M1/M2/M3 solve per sample.
     mode = str(mode or 'Snapshot')
     monte_carlo_mode = mode.upper() in ('M1', 'M2', 'M3')
+    day_mode = mode.lower() == 'daily'
+    day_result = None
     try:
         monte_carlo_number = max(1, int(monte_carlo_number or 100))
     except (TypeError, ValueError):
@@ -5948,12 +5855,12 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     f = frequency
     
     # Auto-enable Time control when Storage uses InvControl (Volt-VAR, Watt-PF, etc.)
-    effective_controlmode = controlmode
-    if _in_data_needs_time_control(in_data):
-        if str(controlmode).lower() == 'static':
-            effective_controlmode = 'Time'
-            print("[OpenDSS] InvControl detected - upgrading ControlMode Static -> Time")
-    
+    effective_controlmode = _opendss_control_mode(in_data, controlmode)
+    if (str(effective_controlmode).lower() == 'time' and str(mode).lower() in ('snapshot', 'snap', '')
+            and any(opendss_controls.is_control(e) for e in in_data.values())):
+        _opendss_warn('Control mode Time: a snapshot ends before the delay of tap changers, capacitor and storage controllers, '
+                      'so they do nothing. Choose Static to see their effect.')
+
     # Pre-scan in_data for the first External Grid to embed its Vsource parameters
     # directly into "New Circuit". This avoids relying on "Edit Vsource.source" which
     # can silently fail in some opendssdirect versions, leaving zero voltage everywhere.
@@ -5985,7 +5892,8 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
         # exported script cannot be run on its own.
         execute_dss_command(f'set DefaultBaseFrequency={f}')
         execute_dss_command(_new_circuit_command(ext_scan))
-        execute_dss_command(f'set Mode={mode}')
+        # A day starts from a solved snapshot (opendss_day.py)
+        execute_dss_command(f"set Mode={'Snapshot' if day_mode else mode}")
         execute_dss_command(f"set Algorithm={plan['algorithm']}")
         execute_dss_command(f'set LoadModel={loadmodel}')
         execute_dss_command(f'set ControlMode={effective_controlmode}')
@@ -6109,6 +6017,34 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
      StoragesDict, StoragesDictId, PVSystemsDict, PVSystemsDictId, ExternalGridsDict, ExternalGridsDictId,
      circuit_source_element_name) = element_dicts
 
+    storage_controlled = any(opendss_controls.is_control(e) and str(e['typ']).startswith('StorageController')
+                             and opendss_controls.enabled(e) for e in in_data.values())
+    if day_mode and _opendss_circuit_converged(dss):
+        parameters = next((e for e in in_data.values() if isinstance(e, dict) and 'Parameters' in str(e.get('typ') or '')), {})
+        sources = {key: ('source' if key == circuit_source_element_name else value) for key, value in ExternalGridsDict.items()}
+        try:
+            day_result = opendss_day.Day(
+                dss, in_data,
+                {'loads': LoadsDict, 'load_ids': LoadsDictId, 'generators': GeneratorsDict, 'generator_ids': GeneratorsDictId,
+                 'pvsystems': PVSystemsDict, 'pvsystem_ids': PVSystemsDictId, 'storages': StoragesDict, 'storage_ids': StoragesDictId,
+                 'sources': sources, 'source_ids': ExternalGridsDictId, 'lines': LinesDict, 'line_ids': LinesDictId,
+                 'trafos': TransformersDict, 'trafo_ids': TransformersDictId, 'trafos3w': Transformers3WDict,
+                 'trafo3w_ids': Transformers3WDictId},
+                {key: name for key, name in BusbarsDictConnectionToName.items()},
+                {'sanitize': _sanitize_opendss_name, 'power': _opendss_ckt_pq_mw, 'current': _opendss_terminal_i_ka,
+                 'load_parts': _opendss_load_parts, 'warn': _opendss_warn,
+                 'voltage': lambda d, bus: _opendss_read_bus_vm_pu(d, bus, BusbarsDictVoltage)},
+                parameters.get('dayLoadProfile')).run(execute_dss_command)
+            _opendss_warn('The values on the diagram are those of the last hour of the day (24:00); the window shows all 24 hours.')
+        except Exception as e:
+            print(f'[OpenDSS] Daily run failed: {type(e).__name__}: {e}')
+            _opendss_warn(f'The day could not be calculated ({e}); the result is the snapshot.')
+    elif monte_carlo_mode:
+        _opendss_warn('The values on the diagram are those of the last sample; the window shows the statistics of all of them.')
+    elif mode.lower() in ('yearly', 'dutycycle'):
+        _opendss_warn(f'{mode} mode: the elements of the diagram have no load shapes for it, so the result is the snapshot. '
+                      'Daily calculates 24 hours, and Time Series Simulation any profile.')
+
     if not monte_carlo_mode:
         if not _opendss_circuit_converged(dss):
             iters = 0
@@ -6175,11 +6111,11 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
             eid = _elem.get('id')
             if not eid:
                 continue
-            mode = str(_elem.get('inv_control_mode', 'NONE')).upper()
+            inverter_mode = str(_elem.get('inv_control_mode', 'NONE')).upper()
             if typ.startswith('Storage'):
-                storage_inv_mode_by_id[str(eid)] = mode
+                storage_inv_mode_by_id[str(eid)] = inverter_mode
             elif typ.startswith('PVSystem'):
-                pv_inv_mode_by_id[str(eid)] = mode
+                pv_inv_mode_by_id[str(eid)] = inverter_mode
         except Exception:
             pass
     
@@ -6563,6 +6499,7 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                 pass
             if (
                 p_set_mw is not None and p_set_mw > 0.001
+                and not monte_carlo_mode and not day_result      # there the load is meant to vary
                 and is_enabled and abs(p_mw) < 0.9 * abs(p_set_mw)
             ):
                 vm_txt = f'{vm_pu:.3f} pu' if vm_pu is not None else 'low'
@@ -7130,7 +7067,8 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
 
                             storage_note = ''
                             req = None
-                            for _dname, _dreq in _opendss_storage_dispatch.items():
+                            # what a StorageController or the hour of a day does is not a missed set point
+                            for _dname, _dreq in ({} if day_result or storage_controlled else _opendss_storage_dispatch).items():
                                 if str(_dname).lower() == str(storage_name).lower() or str(_dname).lower() == str(key).lower():
                                     req = _dreq
                                     break
@@ -7331,10 +7269,14 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
         result['externalgrids'] = externalGridsList
     if _opendss_warnings:
         result['warnings'] = list(_opendss_warnings)
+    if day_result:
+        result['time_series'] = day_result
     if monte_carlo_mode:
         result['monte_carlo'] = _build_monte_carlo_result(
             mode.upper(), monte_carlo_number, monte_carlo_random, monte_carlo_bus_samples,
-            monte_carlo_line_samples, monte_carlo_converged_count)
+            monte_carlo_line_samples, monte_carlo_converged_count,
+            {_sanitize_opendss_name(e.get(key) or ''): str(e['userFriendlyName']) for e in in_data.values()
+             if isinstance(e, dict) and e.get('userFriendlyName') for key in ('name', 'id')})
 
     # Add OpenDSS commands to result if export was requested
     if export_commands and opendss_commands:
@@ -7493,9 +7435,7 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
                 break
 
     f = frequency
-    effective_controlmode = controlmode
-    if _in_data_needs_time_control(in_data) and str(controlmode).lower() == 'static':
-        effective_controlmode = 'Time'
+    effective_controlmode = _opendss_control_mode(in_data, controlmode)
     ext_scan = _prescan_external_grid(in_data)
     try:
         shift_conns = _opendss_vector_groups_break_loops(in_data)
@@ -8153,7 +8093,7 @@ def _dg_build_and_solve(in_data, frequency, controlmode='Time'):
          circuit_source_element_name) = element_dicts
         execute_dss_command('set Mode=Snapshot')
         execute_dss_command('set Algorithm=Normal')
-        ctrl = 'Time' if (_in_data_needs_time_control(work) or str(controlmode).lower() == 'time') else str(controlmode or 'Static')
+        ctrl = _opendss_control_mode(work, str(controlmode or 'Static'))
         execute_dss_command(f'set ControlMode={ctrl}')
         execute_dss_command('set MaxIterations=100')
         execute_dss_command('set tolerance=0.0001')
