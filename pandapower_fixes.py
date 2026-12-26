@@ -10,12 +10,20 @@ consumed instead of supplied, and bus 81 comes out at 0.983 pu. With the sign it
 Voltage-dependent loads. With several loads at a busbar, pandapower (3.3.2) takes the plain average of their constant-impedance and
 constant-current shares, whatever their power, and applies it to all that is connected there, generation included. A load
 of 20 MW with constant power and one of 4 MW with constant impedance then behave like 24 MW with 50 % impedance.
+
+Options of the optimal power flow. ``runopp`` takes ``trafo_model`` and ``trafo_loading`` without a word, but always calculates with
+"t" and "current".
+
+Short circuit with DC lines. ``calc_sc`` turns them into generators without short-circuit data and stops with "'DataFrame' object has
+no attribute 'vn_kv'". A DC line does not feed a fault with synchronous current, so it is left out.
 """
 import numpy as np
 import pandapower.build_branch
 import pandapower.build_bus
 import pandapower.pd2ppc
 import pandapower.powerflow
+import pandapower.run
+import pandapower.shortcircuit
 import pandapower.timeseries.ts_runpp
 
 
@@ -70,3 +78,45 @@ def weight_load_shares(build_bus, *users):
 
 
 weight_load_shares(pandapower.build_bus, pandapower.pd2ppc, pandapower.powerflow, pandapower.timeseries.ts_runpp)
+
+
+def use_transformer_options_in_opf(run):
+    """trafo_model ("t", "pi") and trafo_loading ("current", "power") of runopp and rundcopp count."""
+    original = run._optimal_powerflow
+    if getattr(original, 'uses_options', False):
+        return
+
+    def optimal_powerflow(net, verbose, suppress_warnings, **kwargs):
+        for option, allowed in (('trafo_model', ('t', 'pi')), ('trafo_loading', ('current', 'power'))):
+            value = kwargs.pop(option, None)
+            if value in allowed:
+                net['_options'][option] = value
+        return original(net, verbose, suppress_warnings, **kwargs)
+
+    optimal_powerflow.uses_options = True
+    run._optimal_powerflow = optimal_powerflow
+
+
+use_transformer_options_in_opf(pandapower.run)
+
+
+def leave_dc_lines_out_of_short_circuit(shortcircuit):
+    original = shortcircuit.calc_sc
+    if getattr(original, 'without_dc_lines', False):
+        return
+
+    def calc_sc(net, *args, **kwargs):
+        lines = net['dcline']
+        if not len(lines):
+            return original(net, *args, **kwargs)
+        net['dcline'] = lines.iloc[:0]
+        try:
+            return original(net, *args, **kwargs)
+        finally:
+            net['dcline'] = lines
+
+    calc_sc.without_dc_lines = True
+    shortcircuit.calc_sc = calc_sc
+
+
+leave_dc_lines_out_of_short_circuit(pandapower.shortcircuit)

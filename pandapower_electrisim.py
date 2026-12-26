@@ -38,6 +38,8 @@ from converter_sc_electrisim import (
     sgen_k_export_lines,
 )
 import pandapower_speed
+from types import SimpleNamespace
+import facts_dc
 import pandapower_fixes
 import load_flow_hints
 import sc_zero_sequence_zbus
@@ -4941,7 +4943,11 @@ def _drop_dc_islands_without_converter(net):
         mask = net.line_dc['from_bus_dc'].isin(orphan) | net.line_dc['to_bus_dc'].isin(orphan)
         net.line_dc.drop(net.line_dc.index[mask], inplace=True)
     net.bus_dc.drop(orphan, inplace=True)
-    print(f"Note: DC buses not linked to the AC grid by a VSC were left out of the study: {', '.join(names)}")
+    known = getattr(net, 'user_friendly_names', None) or {}
+    if not getattr(net, 'warnings', None):
+        net.warnings = []
+    net.warnings.append(f"DC busbar {', '.join(known.get(n) or n for n in names)} has no converter (VSC) to the AC network and was left out, "
+                        "with everything connected to it.")
     return names
 
 
@@ -5097,7 +5103,7 @@ def create_other_elements(in_data,net,x, Busbars):
                     net.warnings = []
                 net.warnings.append(
                     f"Line '{line_label}' joins two DC buses and was calculated as a DC line "
-                    "(resistance only). Use the DC Line element to make this explicit.")
+                    "(length and resistance R; X and C are not used).")
                 continue
 
             # A line with no impedance makes the network equations singular; pandapower then
@@ -6090,11 +6096,13 @@ def create_other_elements(in_data,net,x, Busbars):
             pp.create_svc(net, bus=bus_idx, name=in_data[x]['name'], id=in_data[x]['id'], x_l_ohm=safe_float(in_data[x].get('x_l_ohm'), 0.0), x_cvar_ohm=safe_float(in_data[x].get('x_cvar_ohm'), 0.0), set_vm_pu=safe_float(in_data[x].get('set_vm_pu'), 1.0), thyristor_firing_angle_degree=safe_float(in_data[x].get('thyristor_firing_angle_degree'), 0.0), controllable=_electrisim_boolish(in_data[x].get('controllable') if in_data[x].get('controllable') not in ('', None) else True, True), min_angle_degree=safe_float(in_data[x].get('min_angle_degree'), 90.0), max_angle_degree=safe_float(in_data[x].get('max_angle_degree'), 180.0), in_service=in_service)
          
         if (in_data[x]['typ'].startswith("TCSC")):
-            from_bus_idx = Busbars.get(in_data[x]['busFrom'])
-            to_bus_idx = Busbars.get(in_data[x]['busTo'])
-            if from_bus_idx is None:
-                continue
-            if to_bus_idx is None:
+            from_bus_idx = Busbars.get(in_data[x].get('busFrom'))
+            to_bus_idx = Busbars.get(in_data[x].get('busTo'))
+            if from_bus_idx is None or to_bus_idx is None:
+                if not getattr(net, 'warnings', None):
+                    net.warnings = []
+                net.warnings.append(f"TCSC '{in_data[x].get('userFriendlyName') or in_data[x]['name']}' is not connected to a "
+                                    "busbar at both sides and was left out of the study.")
                 continue
             # Get in_service parameter (default to True if not specified)
             in_service = True
@@ -6475,6 +6483,17 @@ def create_other_elements(in_data,net,x, Busbars):
                 if 'id' not in net.vsc.columns:
                     net.vsc['id'] = ''
                 net.vsc.at[vsc_b2b_idx, 'id'] = in_data[x].get('id', '')
+            elif Busbars.get(in_data[x].get('busFrom')) is not None and Busbars.get(in_data[x].get('busTo')) is not None and not (
+                    {in_data[x]['busFrom'], in_data[x]['busTo']} & (getattr(net, 'dc_bus_names', None) or set())):
+                facts_dc.create_back_to_back(
+                    net, pp, in_data[x], Busbars[in_data[x]['busFrom']], Busbars[in_data[x]['busTo']],
+                    {'r_ohm': safe_float(in_data[x].get('r_ohm', 0.01)), 'x_ohm': safe_float(in_data[x].get('x_ohm', 0.1)),
+                     'r_dc_ohm': safe_float(in_data[x].get('r_dc_ohm', 0.01)),
+                     'control_mode_ac': in_data[x].get('control_mode_ac') or 'vm_pu',
+                     'control_value_ac': safe_float(in_data[x].get('control_value_ac', 1.0)),
+                     'control_mode_dc': in_data[x].get('control_mode_dc') or 'p_mw',
+                     'control_value_dc': safe_float(in_data[x].get('control_value_dc', 0.0))},
+                    _electrisim_boolish(in_data[x].get('in_service'), True))
             else:
                 # Try full B2B VSC mode with bus_dc_plus/bus_dc_minus
                 if not hasattr(pp, 'create_b2b_vsc'):
@@ -6485,10 +6504,16 @@ def create_other_elements(in_data,net,x, Busbars):
                 bus_dc_minus_idx = Busbars.get(in_data[x].get('bus_dc_minus', ''))
                 
                 if bus_idx is None:
-                    print(f"Warning: B2B VSC '{element_name}' skipped - AC bus not connected. Connect B2B VSC to both an AC bus and a DC bus.")
+                    if not getattr(net, 'warnings', None):
+                        net.warnings = []
+                    net.warnings.append(f"B2B VSC '{element_name}' is not connected at both sides and was left out of the study. "
+                                        "It goes between two AC busbars, or between an AC and a DC busbar.")
                     continue
                 if bus_dc_plus_idx is None or bus_dc_minus_idx is None:
-                    print(f"Warning: B2B VSC '{element_name}' skipped - DC buses not connected. For simple HVDC, connect B2B VSC to both an AC bus and a DC bus.")
+                    if not getattr(net, 'warnings', None):
+                        net.warnings = []
+                    net.warnings.append(f"B2B VSC '{element_name}' is not connected at both sides and was left out of the study. "
+                                        "It goes between two AC busbars, or between an AC and a DC busbar.")
                     continue
                     
                 # Get in_service parameter
@@ -6561,6 +6586,14 @@ def create_other_elements(in_data,net,x, Busbars):
                     # Get line parameters
                     length_km = safe_float(in_data[x].get('length_km', 100.0))  # Default 100km for HVDC
                     r_ohm_per_km = safe_float(in_data[x].get('r_ohm_per_km', 0.01))  # Default DC cable resistance
+                    if 'length_km' not in in_data[x] or 'r_ohm_per_km' not in in_data[x]:
+                        # the dialog of the DC Line describes a link between two AC busbars
+                        if not getattr(net, 'warnings', None):
+                            net.warnings = []
+                        net.warnings.append(
+                            f"DC Line '{element_name}' joins two DC busbars. It has no length and no resistance of its own there, so "
+                            f"{length_km:g} km with {r_ohm_per_km:g} ohm/km were used. Draw a Line between the DC busbars instead "
+                            "to enter the real cable.")
                     
                     # Try to create a standard type for DC line if it doesn't exist
                     std_type_name = "HVDC_Cable_320kV"
@@ -6621,6 +6654,7 @@ def create_other_elements(in_data,net,x, Busbars):
                                vm_from_pu=safe_float(in_data[x].get('vm_from_pu', 1.0)), 
                                vm_to_pu=safe_float(in_data[x].get('vm_to_pu', 1.0)), 
                                in_service=in_service,
+                               id=in_data[x].get('id', ''),
                                **_dcl_opf)
             
             # Store user-friendly name for DC Line
@@ -6633,6 +6667,14 @@ def create_other_elements(in_data,net,x, Busbars):
 
     _electrisim_resolve_power_station_trafos(net, TrafoDict)
     _electrisim_finalize_pending_line_flow_shunts(net)
+    # readable names for messages about elements that have none yet
+    names = getattr(net, 'user_friendly_names', None) or {}
+    for element in in_data.values():
+        if isinstance(element, dict) and element.get('name') and element.get('userFriendlyName'):
+            names.setdefault(element['name'], element['userFriendlyName'])
+    net.user_friendly_names = names
+    facts_dc.check_and_prepare(net)
+    facts_dc.set_aside_switched_off_converters(net)
     _drop_dc_islands_without_converter(net)
     apply_sgen_q_capability_curves(net, in_data)
     apply_sgen_q_setpoint_from_curve(net, in_data)
@@ -8330,6 +8372,7 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                     isolated_names = [r.get('name') or r.get('id') or str(r.get('index')) for r in isolated_refs]
                     raise ValueError(
                         f"Isolated buses found: {', '.join(isolated_names)}. Check your network connectivity."
+                        + facts_dc.converter_hint(net, isolated_buses)
                     )
                 
                 # DiscreteTapControl + DiscreteShuntController (per-family flags from UI)
@@ -8667,20 +8710,23 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                             ssc_desc = " SSC data: " + "; ".join(bits) + "."
                         ssc_diag = _electrisim_diagnose_ssc_failure(net, calculate_voltage_angles)
                         raise RuntimeError(
-                            "Load flow with the STATCOM (SSC) did not converge with Newton-Raphson. "
+                            f"Load flow with {facts_dc.devices_text(net)} did not converge with Newton-Raphson. "
                             "FACTS devices stay on Newton-Raphson. "
                             "Attempts: " + " | ".join(pf_attempt_log) + "." + ssc_desc +
                             (" " + ssc_diag if ssc_diag else "")
                         ) from pf_last_error
                     raise pf_last_error
 
+                def _solve_again():
+                    electrisim_runpp(
+                        net, calculate_voltage_angles=calculate_voltage_angles,
+                        run_control=successful_run_control, **successful_kwargs, **pf_kwargs,
+                        **(ctrl_kwargs if successful_run_control else {}))
+
                 if getattr(net, '_electrisim_ssc_equiv', None):
-                    _electrisim_ssc_enforce_limits(
-                        net,
-                        lambda: electrisim_runpp(
-                            net, calculate_voltage_angles=calculate_voltage_angles,
-                            run_control=successful_run_control, **successful_kwargs, **pf_kwargs,
-                            **(ctrl_kwargs if successful_run_control else {})))
+                    _electrisim_ssc_enforce_limits(net, _solve_again)
+                facts_dc.hold_firing_angle_limits(net, _solve_again)
+                facts_dc.warn_dc_without_voltage(net)
 
                 if diagram_shunt_steps:
                     shunt_step_moved = False
@@ -9694,11 +9740,14 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 switchesList = list()
                 
                 class VSCOut(object):
-                    def __init__(self, name: str, id: str, p_mw: float, vm_pu: float):          
+                    def __init__(self, name: str, id: str, p_mw: float, vm_pu: float, q_mvar=None, p_dc_mw=None, vm_dc_pu=None):          
                         self.name = name
                         self.id = id
                         self.p_mw = p_mw
+                        self.q_mvar = q_mvar
                         self.vm_pu = vm_pu
+                        self.p_dc_mw = p_dc_mw
+                        self.vm_dc_pu = vm_dc_pu
                        
                 class VSCsOut(object):
                     def __init__(self, vscs: List[VSCOut]):
@@ -10232,7 +10281,7 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 #TCSC   
                 try:
                     for index, row in net.res_tcsc.iterrows():    
-                            tcsc = TCSCOut(name=net.tcsc._get_value(index, 'name'), id = net.tcsc._get_value(index, 'id'), thyristor_firing_angle_degree=row['thyristor_firing_angle_degree'], x_ohm=row['x_ohm'], p_from_mw=row['p_from_mw'], q_from_mvar=row['q_from_mvar'], p_to_mw=row['p_to_mw'], q_to_mvar=row['q_to_mvar'], p_l_mw=row['p_l_mw'], q_l_mvar=row['q_l_mvar'], vm_from_pu=row['vm_from_pu'], va_from_degree=row['va_from_degree'], vm_to_pu=row['vm_to_pu'], va_to_degree=row['va_to_degree']  )        
+                            tcsc = TCSCOut(name=net.tcsc._get_value(index, 'name'), id = net.tcsc._get_value(index, 'id'), thyristor_firing_angle_degree=row['thyristor_firing_angle_degree'], x_ohm=row['x_ohm'], p_from_mw=row['p_from_mw'], q_from_mvar=row['q_from_mvar'], p_to_mw=row['p_to_mw'], q_to_mvar=row['q_to_mvar'], p_l_mw=row['pl_mw'], q_l_mvar=row['ql_mvar'], vm_from_pu=row['vm_from_pu'], va_from_degree=row['va_from_degree'], vm_to_pu=row['vm_to_pu'], va_to_degree=row['va_to_degree']  )        
                             TCSCsList.append(tcsc) 
                             tcscs = TCSCsOut(tcscs = TCSCsList) 
                     result = {**result, **tcscs.__dict__} 
@@ -10277,11 +10326,13 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 #DC Bus
                 # pandapower names the DC bus tables bus_dc / res_bus_dc.
                 if(hasattr(net, 'res_bus_dc') and not net.res_bus_dc.empty):
-                    for index, row in net.res_bus_dc.iterrows():    
+                    own_links = {parts.get('link') for parts in (getattr(net, '_electrisim_back_to_back', None) or {}).values()}
+                    for index, row in net.res_bus_dc.drop(index=[i for i in own_links if i in net.res_bus_dc.index]).iterrows():    
                         dcbus = DcBusOut(name=net.bus_dc._get_value(index, 'name'), id=_dc_elem_id(net.bus_dc, index), vm_pu=row['vm_pu'], p_mw=row['p_mw'])        
                         dcbusesList.append(dcbus) 
                         dcbuses = DcBusesOut(dcbuses = dcbusesList) 
-                    result = {**result, **dcbuses.__dict__}
+                    if dcbusesList:
+                        result = {**result, **dcbuses.__dict__}
                 
                 #Load DC
                 if(hasattr(net, 'res_load_dc') and not net.res_load_dc.empty):
@@ -10293,8 +10344,9 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 
                 #Source DC
                 if(hasattr(net, 'res_source_dc') and not net.res_source_dc.empty):
+                    source_dc_mw = facts_dc.source_power(net)
                     for index, row in net.res_source_dc.iterrows():    
-                        sourcedc = SourceDcOut(name=net.source_dc._get_value(index, 'name'), id=_dc_elem_id(net.source_dc, index), vm_pu=net.source_dc._get_value(index, 'vm_pu'), p_mw=row['p_dc_mw'])        
+                        sourcedc = SourceDcOut(name=net.source_dc._get_value(index, 'name'), id=_dc_elem_id(net.source_dc, index), vm_pu=net.source_dc._get_value(index, 'vm_pu'), p_mw=source_dc_mw.get(index))        
                         sourcesdcList.append(sourcedc) 
                         sourcesdc = SourcesDcOut(sourcesdc = sourcesdcList) 
                     result = {**result, **sourcesdc.__dict__}
@@ -10318,14 +10370,21 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                     result = {**result, **switches.__dict__}
                 
                 #VSC
+                b2b_rows, b2b_converters, b2b_links = facts_dc.back_to_back_results(net)
+                if b2b_rows:
+                    result['b2bvscs'] = b2b_rows
                 if(hasattr(net, 'res_vsc') and not net.res_vsc.empty):
                     for index, row in net.res_vsc.iterrows():
+                        if index in b2b_converters:
+                            continue
                         vsc_name = net.vsc.at[index, 'name'] if 'name' in net.vsc.columns else f'VSC_{index}'
                         vsc_id = net.vsc.at[index, 'id'] if 'id' in net.vsc.columns else str(index)
-                        vsc = VSCOut(name=vsc_name, id=vsc_id, p_mw=row['p_mw'], vm_pu=row.get('vm_pu', 0.0))        
+                        vsc = VSCOut(name=vsc_name, id=vsc_id, p_mw=row['p_mw'], vm_pu=row.get('vm_pu', 0.0), q_mvar=row.get('q_mvar'),
+                                     p_dc_mw=row.get('p_dc_mw'), vm_dc_pu=row.get('vm_dc_pu'))        
                         vscsList.append(vsc) 
-                        vscs = VSCsOut(vscs = vscsList) 
-                    result = {**result, **vscs.__dict__}
+                
+                if vscsList or facts_dc.switched_off_converters(net):
+                    result['vscs'] = vscsList + facts_dc.switched_off_converters(net)
                 
                 #B2B VSC
                 if(hasattr(net, 'res_b2b_vsc') and not net.res_b2b_vsc.empty):
@@ -10342,10 +10401,10 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                     pass
                 else:                    
                         for index, row in net.res_dcline.iterrows():    
-                            dcline = ImpedanceOut(name=net.dcline._get_value(index, 'name'), id = net.dcline._get_value(index, 'id'), p_from_mw=row['p_from_mw'], q_from_mvar=row['q_from_mvar'], p_to_mw=row['p_to_mw'], q_to_mvar=row['q_to_mvar'], pl_mw=row['pl_mw'], vm_from_pu=row['vm_from_pu'], va_from_degree=row['va_from_degree'], vm_to_pu=row['vm_to_pu'], va_to_degree=row['va_to_degree'] )        
+                            dcline = SimpleNamespace(name=net.dcline._get_value(index, 'name'), id = net.dcline._get_value(index, 'id'), p_from_mw=row['p_from_mw'], q_from_mvar=row['q_from_mvar'], p_to_mw=row['p_to_mw'], q_to_mvar=row['q_to_mvar'], pl_mw=row['pl_mw'], vm_from_pu=row['vm_from_pu'], va_from_degree=row['va_from_degree'], vm_to_pu=row['vm_to_pu'], va_to_degree=row['va_to_degree'] )        
                             dclinesList.append(dcline) 
-                            dclines = ImpedancesOut(dclines = dclinesList) 
-                        result = {**result, **dclines.__dict__}         
+                            
+                        result = {**result, 'dclines': dclinesList}         
                 
                 # DC Grid Line (line_dc element - pp.create_line_dc)
                 # This is part of DC grid modeling (bus_dc + line_dc + vsc)
@@ -10542,6 +10601,7 @@ def analyze_shortcircuit_input_data(in_data, case=None):
 
 def _drop_dc_grid_for_sc(net):
     """pandapower's IEC short circuit ignores the DC grid but crashes on 1ph faults when it is present."""
+    facts_dc.warn_converters_without_fault_current(net)
     for table in ("vsc", "line_dc", "load_dc", "source_dc", "bus_dc"):
         if table in net and len(net[table]):
             net[table].drop(net[table].index, inplace=True)
@@ -12210,7 +12270,6 @@ def optimalPowerFlow(net, opf_params):
         delta = float(opf_params.get('delta', 1e-8))
         trafo_model = opf_params.get('trafo_model', 't')
         trafo_loading = opf_params.get('trafo_loading', 'current')
-        ac_line_model = opf_params.get('ac_line_model', 'pi')
         numba = opf_params.get('numba', True)
         suppress_warnings = opf_params.get('suppress_warnings', True)
         cost_function = opf_params.get('cost_function', 'none')
@@ -12255,6 +12314,9 @@ def optimalPowerFlow(net, opf_params):
         not_ready = network_not_ready_message(net, 'Optimal power flow')
         if not_ready:
             return {"error": True, "message": not_ready, "exception": not_ready, "diagnostic": {}}
+        no_model = facts_dc.opf_obstacle(net)
+        if no_model:
+            return _jsonify_safe({'error': no_model})
         isolated_buses = _electrisim_leave_out_lone_buses(net, top.unsupplied_buses(net))
         if len(isolated_buses) > 0:
             _iso_names = [str((getattr(net, 'user_friendly_names', None) or {}).get(
@@ -12619,7 +12681,6 @@ def optimalPowerFlow(net, opf_params):
                     delta=delta,
                     trafo_model=trafo_model,
                     trafo_loading=trafo_loading,
-                    ac_line_model=ac_line_model,
                     calculate_voltage_angles=angles,
                     init=use_init,
                     numba=use_numba,
@@ -12955,6 +13016,28 @@ def optimalPowerFlow(net, opf_params):
             except Exception as e:
                 continue
         
+        def _loading_limit(table, index):
+            """The limit the OPF had to keep, None without one."""
+            limit = safe_float(table.at[index, 'max_loading_percent'], float('nan')) if 'max_loading_percent' in table.columns else float('nan')
+            return limit if limit == limit and 0 < limit < 1e6 else None
+
+        for line, index in zip(linesList, net.res_line.index):
+            line.max_loading_percent = _loading_limit(net.line, index)
+
+        # Transformers: the same columns as in the load flow, with the limit
+        transformersList, transformers3wList = [], []
+        for table, kind, sides, rows in (('trafo', 'Transformer', ('hv', 'lv'), transformersList),
+                                         ('trafo3w', 'Three-winding transformer', ('hv', 'mv', 'lv'), transformers3wList)):
+            data, results = net[table], net[f'res_{table}']
+            for index, row in results.iterrows():
+                name = data.at[index, 'name']
+                known = getattr(net, 'user_friendly_names', {}).get(name, name)
+                rows.append({'name': get_display_name(known, name, kind, index),
+                             'id': data.at[index, 'id'] if 'id' in data.columns else str(index),
+                             'loading_percent': row['loading_percent'], 'max_loading_percent': _loading_limit(data, index),
+                             **{f'{q}_{side}_{unit}': row[f'{q}_{side}_{unit}'] for side in sides for q, unit in (('p', 'mw'), ('q', 'mvar'), ('i', 'ka'))},
+                             'pl_mw': row['pl_mw'], 'ql_mvar': row['ql_mvar']})
+
         # Process generator results with OPF-specific data
         for index, row in net.res_gen.iterrows():
             try:
@@ -13255,6 +13338,8 @@ def optimalPowerFlow(net, opf_params):
         response_data = {
             'busbars': [busbar.__dict__ for busbar in busbarList],
             'lines': [line.__dict__ for line in linesList],
+            'transformers': transformersList,
+            'transformers3W': transformers3wList,
             'generators': [gen.__dict__ for gen in generatorsList],
             'externalgrids': [ext_grid.__dict__ for ext_grid in externalgridsList],
             'storages': [s.__dict__ for s in storagesList],
@@ -13279,6 +13364,10 @@ def optimalPowerFlow(net, opf_params):
                 "OPF converged only without transformer phase shifts (e.g. Dyn5 = 150\u00b0). No loop in this "
                 "network closes over a phase shift, so powers, currents and voltage magnitudes are unaffected; "
                 "bus voltage angles are shown without the transformer shifts.")
+
+        notes = [w for w in (getattr(net, 'warnings', None) or []) if w not in response_data.get('warnings', [])]
+        if notes:
+            response_data['warnings'] = notes + response_data.get('warnings', [])
 
         # Label for UI: study currency from OPF payload (coefficient column names stay EUR-style in pandapower).
         response_data['cost_currency'] = str(opf_params.get('cost_currency') or 'EUR')

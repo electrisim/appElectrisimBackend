@@ -129,6 +129,8 @@ def _coerce_export_flag(value):
     return False
 
 
+import bus_service
+import strict_json
 import pandapower_electrisim
 import warm_loadflow
 import grid_code_pq_electrisim
@@ -198,7 +200,29 @@ def _element_typ(item):
 
 def _gzip(data):
     """Level 5 packs a study's numbers four times faster than the default (9) into nearly the same size."""
-    return gzip.compress(data, compresslevel=5)
+    return gzip.compress(strict_json.strict(data), compresslevel=5)
+
+
+def _is_json(response):
+    """Studies often return their JSON as a plain string, which Flask labels text/html."""
+    if response.direct_passthrough or 'Content-Encoding' in response.headers:
+        return False
+    return response.mimetype in ('application/json', 'application/x-ndjson') or (
+        response.mimetype == 'text/html' and not response.is_streamed and response.get_data()[:1] in (b'{', b'['))
+
+
+@app.after_request
+def _strict_json(response):
+    """No NaN in any answer; what leaves compressed was cleaned in _gzip."""
+    if _is_json(response):
+        if response.is_streamed:
+            response.response = strict_json.strict_lines(response.response)
+        else:
+            data = response.get_data()
+            clean = strict_json.strict(data)
+            if clean is not data:
+                response.set_data(clean)
+    return response
 
 
 @app.after_request
@@ -278,6 +302,7 @@ def simulation():
         except Exception:
             _console('payload (unprintable)')
        
+        bus_service.switch_off_with_busbars(in_data)
         Busbars = {}
 
         # Cable current rating (ampacity) per IEC 60287 / CIGRE TB 880 - no network needed
@@ -641,14 +666,13 @@ def simulation():
                 opf_params = {
                     'opf_type': in_data[x]['opf_type'],
                     'frequency': _parse_frequency(in_data[x]['frequency']),
-                    'ac_algorithm': in_data[x]['ac_algorithm'],
-                    'dc_algorithm': in_data[x]['dc_algorithm'],
+                    'ac_algorithm': in_data[x].get('ac_algorithm') or 'pypower',
+                    'dc_algorithm': in_data[x].get('dc_algorithm') or 'pypower',
                     'calculate_voltage_angles': in_data[x]['calculate_voltage_angles'],
                     'init': in_data[x]['init'],
                     'delta': in_data[x]['delta'],
-                    'trafo_model': in_data[x]['trafo_model'],
-                    'trafo_loading': in_data[x]['trafo_loading'],
-                    'ac_line_model': in_data[x]['ac_line_model'],
+                    'trafo_model': in_data[x].get('trafo_model') or 't',
+                    'trafo_loading': in_data[x].get('trafo_loading') or 'current',
                     'numba': in_data[x]['numba'],
                     'suppress_warnings': in_data[x]['suppress_warnings'],
                     'cost_function': in_data[x]['cost_function'],

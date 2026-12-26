@@ -760,6 +760,18 @@ def _opendss_shunt_rp_ohms(bus_voltage_kv, p_mw):
     return (v_volts ** 2) / p_watts
 
 
+def _opendss_activate(dss_mod, *names):
+    """Make the first element that exists the active one. OpenDSS only answers -1 to an unknown name and keeps the
+    element before active, whose power was then reported as that of the missing one."""
+    for name in names:
+        try:
+            if dss_mod.Circuit.SetActiveElement(name) >= 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _opendss_apply_shunt_rating(execute_dss_command, spec, p_mw, q_mvar):
     """Update an existing Reactor/Capacitor to the nominal P/Q at 1.0 pu."""
     reactor_name = spec.get('reactor_name')
@@ -1924,9 +1936,14 @@ def _without_dc_elements(in_data):
     kept = {}
     dropped = _opendss_dc_left_out
     dropped.clear()
+    dc_buses = {elem.get('name') for elem in in_data.values()
+                if isinstance(elem, dict) and str(elem.get('typ', '')).startswith('DC Bus')}
     for key, elem in in_data.items():
         typ = elem.get('typ', '') if isinstance(elem, dict) else ''
-        if isinstance(typ, str) and typ.startswith(_DC_ONLY_PREFIXES):
+        if isinstance(typ, str) and typ.startswith('DC Bus'):
+            continue        # says nothing that its converters, loads and cables do not
+        dc_cable = typ == 'Line' and (elem.get('busFrom') in dc_buses or elem.get('busTo') in dc_buses)
+        if isinstance(typ, str) and typ.startswith(_DC_ONLY_PREFIXES) or dc_cable:
             dropped.append(elem.get('userFriendlyName') or elem.get('name') or typ)
             continue
         kept[key] = _opendss_merge_parallel(elem) if isinstance(elem, dict) else elem
@@ -4308,12 +4325,12 @@ def create_shunt_reactor_element(dss, element_data, element_name, element_id, Bu
             reactor_name = f"ShuntReactor_{element_name}"
             dss_class = 'Reactor' if q_kvar >= 0 else 'Capacitor'
 
+            # Step 0 (or Q = 0): there, but switched off, so that a controller can bring it in. Without any kvar the
+            # impedance would be infinite. Losses alone stay in, with 1 kvar.
+            switched_off = abs(q_kvar) < 1.0 and p_mw <= 0
             if abs(q_kvar) < 1.0:
-                print(f"[OpenDSS] Skipping Reactor {reactor_name}: kvar={q_kvar:.6f} is too small (would produce NaN impedance)")
-                ShuntsDict[element_name] = reactor_name
-                ShuntsDictId[element_name] = element_id
-                created_elements.add(element_name)
-                return
+                q_kvar = 1.0 if q_fallback >= 0 else -1.0
+                dss_class = 'Reactor' if q_kvar >= 0 else 'Capacitor'
 
             if q_kvar >= 0:
                 cmd_parts = [f"New Reactor.{reactor_name} Bus1={bus_name} Phases=3 kV={bus_voltage} kvar={q_kvar:.0f}"]
@@ -4335,7 +4352,7 @@ def create_shunt_reactor_element(dss, element_data, element_name, element_id, Bu
             elif in_service in [0, None]:
                 is_in_service = False
             
-            if not is_in_service:
+            if not is_in_service or switched_off:
                 cmd = f'{dss_class}.{reactor_name}.enabled=no'
                 _opendss_send(dss, cmd, execute_dss_command)
 
@@ -6306,17 +6323,16 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                 # Add with default values - use name/id as stored
                 frontend_bus_id = matched_bus_id
                 frontend_bus_name = matched_bus_name
-                _fb_kv = float(BusbarsDictVoltage.get(matched_bus_id, 0) or 0)
                 busbar = BusbarOut(
                     name=frontend_bus_name,
                     id=frontend_bus_id,
-                    vm_pu=1.0,
+                    vm_pu=None,   # unknown: it used to be reported as 1.0
                     va_degree=0.0,
                     p_mw=None,
                     q_mvar=None,
                     pf=None,
                     q_p=None,
-                    vm_kv=_fb_kv if _fb_kv > 0 else None,
+                    vm_kv=None,
                 )
                 busbarList.append(busbar)
                 
@@ -6354,6 +6370,12 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                 
             except Exception as e2:
                 continue
+
+    # Busbars that OpenDSS does not know, because nothing in service is connected: they are dead, not forgotten
+    reported = {str(b.name) for b in busbarList}
+    for bus_id, bus_name in BusbarsDictConnectionToName.items():
+        if str(bus_name) not in reported:
+            busbarList.append(BusbarOut(name=bus_name, id=bus_id, vm_pu=0.0, va_degree=0.0, p_mw=0.0, q_mvar=0.0, vm_kv=0.0))
     
     # Process line results - iterate through ALL lines we created (not just OpenDSS's active ones)
     # This ensures we get results for disabled lines too (with zero values)
@@ -6361,10 +6383,10 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     for key, line_name in LinesDict.items():
         try:
             # Set the active element
-            dss.Circuit.SetActiveElement(f"Line.{line_name}")
+            found = _opendss_activate(dss, f"Line.{line_name}")
             
             # Check if the line is enabled
-            is_enabled = dss.CktElement.Enabled()
+            is_enabled = found and dss.CktElement.Enabled()
             
             if is_enabled:
                 powers = dss.CktElement.Powers()
@@ -6467,10 +6489,10 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     for key, load_name in LoadsDict.items():
         try:
             # Set the active element
-            dss.Circuit.SetActiveElement(f"Load.{load_name}")
+            found = _opendss_activate(dss, f"Load.{load_name}")
             
             # Check if the load is enabled
-            is_enabled = dss.CktElement.Enabled()
+            is_enabled = found and dss.CktElement.Enabled()
             
             if is_enabled:
                 p_mw = q_mvar = 0.0
@@ -6558,11 +6580,11 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     for key, gen_name in GeneratorsDict.items():
         try:
             # Set this Generator as the active circuit element (static generators are created as Generator, not PVSystem)
-            dss.Circuit.SetActiveElement(f"Generator.{gen_name}")
+            found = _opendss_activate(dss, f"Generator.{gen_name}")
             
             # Check if the generator is enabled
             by_source = _opendss_generators_by_source.get(gen_name)
-            is_enabled = dss.CktElement.Enabled() or by_source is not None
+            is_enabled = (found and dss.CktElement.Enabled()) or by_source is not None
             
             if is_enabled:
                 # Get generator powers (solution values; Model 1 = constant P,Q so these match setpoint)
@@ -6653,10 +6675,10 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     for key, trafo_name in TransformersDict.items():
         try:
             # Set the active element
-            dss.Circuit.SetActiveElement(f"Transformer.{trafo_name}")
+            found = _opendss_activate(dss, f"Transformer.{trafo_name}")
             
             # Check if the transformer is enabled
-            is_enabled = dss.CktElement.Enabled()
+            is_enabled = found and dss.CktElement.Enabled()
             
             if is_enabled:
                 # Get powers (in kW and kvar) for transformer
@@ -6847,8 +6869,8 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
     # Process 3-winding transformer results
     for key, trafo_name in Transformers3WDict.items():
         try:
-            dss.Circuit.SetActiveElement(f"Transformer.{trafo_name}")
-            is_enabled = dss.CktElement.Enabled()
+            found = _opendss_activate(dss, f"Transformer.{trafo_name}")
+            is_enabled = found and dss.CktElement.Enabled()
             p_hv_mw = q_hv_mvar = p_mv_mw = q_mv_mvar = p_lv_mw = q_lv_mvar = 0.0
             i_hv_ka = i_mv_ka = i_lv_ka = 0.0
             loading_percent = 0.0
@@ -6960,30 +6982,10 @@ def _powerflow_impl(in_data, frequency, mode, algorithm, loadmodel, max_iteratio
                 # value is OpenDSS element name (ShuntReactor_xxx for Reactor element)
                 dss_elem_name = value
                 try:
-                    # Shunt reactors are modeled as Reactor element; try Reactor first, then legacy Generator
-                    try:
-                        dss.Circuit.SetActiveElement(f"Reactor.{dss_elem_name}")
-                    except Exception:
-                        try:
-                            dss.Circuit.SetActiveElement(f"Reactor.{dss_elem_name.lower()}")
-                        except Exception:
-                            try:
-                                dss.Circuit.SetActiveElement(f"Generator.{dss_elem_name}")
-                            except Exception:
-                                try:
-                                    dss.Circuit.SetActiveElement(f"Generator.{dss_elem_name.lower()}")
-                                except Exception:
-                                    try:
-                                        dss.Circuit.SetActiveElement(f"Load.{dss_elem_name}")
-                                    except Exception:
-                                        pass
-                    
-                    # Get element info
-                    element_name = dss.CktElement.Name()
-                    
-                    # Get powers
-                    powers = dss.CktElement.Powers()
-                    
+                    # with negative Q it is a Capacitor; at step 0 and out of service it is there, but switched off
+                    found = _opendss_activate(dss, f"Reactor.{dss_elem_name}", f"Capacitor.{dss_elem_name}")
+                    powers = dss.CktElement.Powers() if found and dss.CktElement.Enabled() else []
+
                     # Reactors can be single-phase or three-phase
                     if len(powers) >= 6:
                         # Three-phase reactor
@@ -7364,6 +7366,9 @@ def harmonic_analysis(in_data, frequency, mode, algorithm, loadmodel, max_iterat
     """
     import harmonic_operating_point as hop
 
+    # Harmonics belong to one operating point. The dialog used to offer Daily, which gave those of midnight (no sun, small
+    # loads), and Yearly and Dutycycle, which gave the snapshot but without its fallbacks for difficult networks.
+    mode = 'Snapshot'
     in_data = _without_dc_elements(in_data)
     harmonic_orders = hop.parse_harmonic_orders(harmonics)
     study_warnings = []
