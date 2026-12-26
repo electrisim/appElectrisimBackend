@@ -251,7 +251,9 @@ class BusBranch(Builder):
             ends, volts, angle = ends[::-1], volts[::-1], -angle
         angle = self._angle(angle)
         y = self._magnetising(t, kv['1'])
-        inside = y.real >= 0 and y.imag <= 0        # else it is the charging of a line in a test network
+        # Else it is the charging of a line in a test network. pandapower has the no-load admittance in the middle of the
+        # impedance; where that makes a difference, it stays at winding 1 like in the file.
+        inside = y.real >= 0 and y.imag <= 0 and abs(y * z) < 1e-4
         hours = round(angle / 30.0)
         odd = hours % 2 and abs(angle - 30.0 * hours) < 1e-3
         vk = math.copysign(abs(z), z.imag if z.imag else 1.0) * rated / self.s * 100.0

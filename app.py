@@ -138,6 +138,7 @@ import opender_electrisim
 import arcflash_electrisim
 import andes_electrisim
 import motor_starting_electrisim
+import bess_sizing_study
 import json
 
 from flask import Flask, request, jsonify, make_response, Response, stream_with_context
@@ -445,6 +446,23 @@ def simulation():
             response.headers['Content-Type'] = 'application/json'
             return response
 
+        # Export of the diagram as a PSS/E or MATPOWER case
+        network_export_params = in_data.get('network_export_params')
+        if isinstance(network_export_params, dict) and network_export_params.get('typ') == 'NetworkExport':
+            import bus_branch_export
+            print(f"=== EXPORT ({network_export_params.get('format')}) REQUESTED BY USER: {network_export_params.get('user_email', 'unknown@user.com')} ===")
+            try:
+                out = bus_branch_export.export(network_export_params, in_data)
+            except Exception as ex:
+                if not isinstance(ex, ValueError):
+                    import traceback
+                    traceback.print_exc()
+                out = {'error': str(ex)}
+            response = make_response(_gzip(json.dumps(out).encode('utf-8')))
+            response.headers['Content-Encoding'] = 'gzip'
+            response.headers['Content-Type'] = 'application/json'
+            return response
+
         # BESS preliminary design study
         bess_prelim_params = in_data.get('bess_preliminary_params')
         if isinstance(bess_prelim_params, dict) and bess_prelim_params.get('typ') == 'BessPreliminaryPandaPower':
@@ -564,7 +582,7 @@ def simulation():
                     scenario_params['targetQ'] = scenario_q
                     
                     # Run BESS sizing calculation for this scenario
-                    scenario_result_json = pandapower_electrisim.bess_sizing(net, scenario_params)
+                    scenario_result_json = bess_sizing_study.bess_sizing(net, scenario_params)
                     scenario_result = json.loads(scenario_result_json)
                     
                     # Add scenario name to result
@@ -590,7 +608,7 @@ def simulation():
                 pandapower_electrisim.create_other_elements(in_data, net, None, Busbars)
                 
                 # Run BESS sizing calculation
-                response_data = pandapower_electrisim.bess_sizing(net, bess_params)
+                response_data = bess_sizing_study.bess_sizing(net, bess_params)
             
             # Check if client accepts gzip compression
             accept_encoding = request.headers.get('Accept-Encoding', '')

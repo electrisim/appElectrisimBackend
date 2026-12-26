@@ -222,7 +222,8 @@ def tables(case):
         if shift or tap not in (0.0, 1.0) or (not alike and charging <= 0) or (tap and charging <= 0):
             ratio = tap or 1.0
             row = Row(**common, cw=1, cz=1, cm=1, r1_2=b.num('BR_R'), x1_2=b.num('BR_X'), sbase1_2=case['baseMVA'], windv1=ratio, windv2=1.0, ang1=shift, wdg1rate1=b.num('RATE_A'))
-            if charging < 0:                        # a magnetising admittance; the charging of a line stays at both ends
+            # a magnetising admittance; a large one stays at both ends, like the charging of a line
+            if charging < 0 and abs(charging * complex(b.num('BR_R'), b.num('BR_X'))) < 1e-4:
                 row['mag2'] = charging / ratio ** 2
             else:
                 row.update(charge1=charging / 2 / ratio ** 2, charge2=charging / 2)
