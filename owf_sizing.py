@@ -538,7 +538,8 @@ def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_tu
          'circuits_per_station': n, 'n_circuits': n_all, 'transformers_per_circuit': k, 'circuits': circuits,
          'cables': {'sea': sea, 'landfall': fall, 'land': land, 'grid': grid_cable}, 'n_grid': n_grid, 'trafo_off': off, 'trafo_on': on,
          'reactor_off_mvar': q_off, 'reactor_on_mvar': reactor, 'statcom_mvar': statcom, 'loading_pct': 100 * top['loading'],
-         'charging_mvar': charging, 'circuit_capacity_mw': capacity, 'filter_mvar': fixed['filter_mvar'] if fixed else 0.0}
+         'charging_mvar': charging, 'circuit_capacity_mw': capacity, 'filter_mvar': fixed['filter_mvar'] if fixed else 0.0,
+         'filter_reactor_mvar': fixed['filter_reactor_mvar'] if fixed else 0.0}
     o['loss_mw'] = {key: [float(x) for x in np.broadcast_to(v, 5)] for key, v in loss.items()}
     o['aux'] = None
     if ctx['aux']['mode'] != 'none':
@@ -615,8 +616,10 @@ def price_option(ctx, layout, o):
         capex['statcoms'] = n * (costs['statcom_fixed'] + costs['statcom_per_mvar'] * o['statcom_mvar'])
     if o['filter_mvar']:
         capex['harmonic_filter'] = costs['filter_fixed'] + costs['filter_per_mvar'] * o['filter_mvar']
+    if o['filter_reactor_mvar']:
+        capex['filter_reactor'] = reactor(o['filter_reactor_mvar'])
     bays_e = 2 * n + (n if o['reactor_off_mvar'] else 0) + (n if o['reactor_on_mvar'] else 0) + (n if o['statcom_mvar'] else 0) + nk
-    bays_g = (0 if o['direct'] else n) + 2 * o['n_grid'] + (1 if o['filter_mvar'] else 0)
+    bays_g = (0 if o['direct'] else n) + 2 * o['n_grid'] + (1 if o['filter_mvar'] else 0) + (1 if o['filter_reactor_mvar'] else 0)
     ids = {s['id'] for s in layout['stations']}
     bays_a = sum(1 for s in layout['sections'] if not s['normally_open'] and s['to'] in ids) + nk * (2 if o['aux'] else 1)       # a ring has two
     o['bays'] = {'export': bays_e, 'grid': bays_g, 'array': bays_a}
@@ -627,7 +630,7 @@ def price_option(ctx, layout, o):
     capex['onshore_substation'] = costs['onshore_station_fixed'] + costs['onshore_station_per_mw'] * ctx['installed_mw']
     o['capex'] = capex
     o['capex_total'] = sum(capex.values())
-    shunts = n * REACTOR_LOSS * (o['reactor_off_mvar'] + o['reactor_on_mvar']) + n * STATCOM_LOSS * o['statcom_mvar']
+    shunts = REACTOR_LOSS * (n * (o['reactor_off_mvar'] + o['reactor_on_mvar']) + o['filter_reactor_mvar']) + n * STATCOM_LOSS * o['statcom_mvar']
     o['loss_mwh']['compensation'] = 8760.0 * shunts
     o['loss_mwh_total'] = sum(o['loss_mwh'].values())
     o['pv_losses'] = eco.value(o['loss_mwh_total'])
@@ -656,7 +659,7 @@ def to_design(ctx, layout, option, q_share=1.0):
             'turbine': {**ctx['turbine'], 'wind': ctx['weather'], 'q_curve': plant_q_curve(ctx['turbine'])}, 'turbines': ctx['turbines'], 'trafo_wt': ctx['trafo_wt'], 'layout': layout,
             'q_share': q_share, **{k: option[k] for k in (
                 'array_kv', 'export_kv', 'direct', 'circuits', 'cables', 'n_grid', 'trafo_off', 'trafo_on', 'reactor_off_mvar',
-                'reactor_on_mvar', 'statcom_mvar', 'filter_mvar')}}
+                'reactor_on_mvar', 'statcom_mvar', 'filter_mvar', 'filter_reactor_mvar')}}
 
 
 def reactive_need(plant, requirement, pn, share):

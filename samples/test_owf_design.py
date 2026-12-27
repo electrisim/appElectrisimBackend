@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Offshore wind farm design (owf_design_electrisim.py): input checks, site geometry, equipment data, sizing and complete designs.
 
-Run: python samples/test_owf_design.py [part ...]     parts: input geometry library dynamic interlink split count cancel small again ring direct sites us60 two
+Run: python samples/test_owf_design.py [part ...]     parts: input geometry library rvc dynamic interlink split count cancel small again ring direct sites us60 two
 Without arguments: the fast parts and 'small'. The complete designs need OptiWindNet (see array_cables_electrisim.worker_python)
 and are skipped without it; each takes one to three minutes, so run them side by side.
 """
@@ -95,6 +95,16 @@ def part_geometry():
     corridor = np.array([[0, -200], [200, -200], [200, 5000], [9800, 5000], [9800, -200], [10000, -200], [10000, 5400], [0, 5400]], float)
     path, notes = geo.route((100, 0), (9900, 0), corridors=[corridor])
     check('route follows a corridor', geo.length(path) > 18000, f'{geo.length(path):.0f} m')
+    # two offshore substations, each with its own line; the lines are in the "wrong" order
+    raw = request(10)
+    site = raw['site']
+    end = site.get('landfall') or site['onshore_substation']
+    p = [(site['turbines'][k]['lat'] + 0.01, site['turbines'][k]['lng'] + 0.01) for k in (0, -1)]
+    site['substations'] = [{'id': f's{k}', 'name': f'OSS {k}', 'lat': a, 'lng': b} for k, (a, b) in enumerate(p)]
+    bend = [[(p[k][0] + end['lat']) / 2, end['lng'] + (0.2 if k else -0.2)] for k in (0, 1)]
+    site['corridors'] = [{'kind': 'line', 'use': 'sea', 'station': f's{k}', 'coords': [list(p[k]), bend[k], [end['lat'], end['lng']]]} for k in (1, 0)]
+    routes = owf.site_plan(owf.clean(raw))[0][1]
+    check('every substation follows its own line', all(np.hypot(*(np.array(r['coords'][1]) - bend[k])) < 1e-4 for k, r in enumerate(routes)))
     path, _ = geo.route((0, 0), (10000, 0), line=[(9000, 3000), (1000, 3000)])
     check('drawn route is followed from the near end', len(path) == 4 and path[1][0] == 1000)
     turbines = [(x, y) for x in range(0, 9000, 1500) for y in range(0, 9000, 1500)]
@@ -305,6 +315,16 @@ def design(name, raw, **expected):
                and not any(a['export_kv'] == r['kv'] and a['stations'] == r['stations'] and a['circuits'] == r['needed'] for a in out['alternatives'])
                and not any(k.startswith(f'{r["kv"]:g} kV, {r["needed"]} circuit(s)') and 'shared evenly' in k for k in out['rejected'])]
     check(f'{name}: the calculated number of cables is among the options', not missing, ', '.join(missing))
+    v = checks['rvc']
+    check(f'{name}: rapid voltage changes', {'cable', 'trafo_off', 'trafo_wt', 'farm'} <= {r['key'] for r in v.get('rows', [])} and len(v['curves']) >= 2, v['text'][:150])
+    e = checks['energisation']
+    row = next(r for r in v['rows'] if r['key'] == 'cable')
+    check(f'{name}: the cable exchanges the same reactive power in both checks', abs(row['delta_q_mvar'] - e['net_mvar']) < 0.05 * e['charging_mvar'] + 1, f'{row["delta_q_mvar"]:.1f} and {e["net_mvar"]:.1f} Mvar')
+    if d['filter_mvar']:
+        both = [x for x in v['rows'] if x['key'] in ('filter', 'filter_reactor')]
+        check(f'{name}: the filter has a shunt reactor for its reactive power', abs(d['filter_reactor_mvar'] - d['filter_mvar']) <= 2.5 and len(both) == 2 and abs(both[0]['max_pct']) < 0.1 < abs(both[1]['max_pct']),
+              f'{d["filter_mvar"]:g} and {d["filter_reactor_mvar"]:g} Mvar, {both[0]["max_pct"]:.2f} and {both[1]["max_pct"]:.2f} %')
+        check(f'{name}: the reactor is in the costs, the quantities and the network', out['capex'].get('filter_reactor', 0) > 0 and any('Shunt reactor of the harmonic filter' in q[1] for q in out['quantities']) and 'owf_filter_reactor' in names)
     chosen = [r for r in out['alternatives'] if r.get('chosen')]
     check(f'{name}: one option chosen', len(chosen) == 1 and len(out['alternatives']) >= 1)
     for key, value in expected.items():
@@ -447,8 +467,28 @@ def part_two():
     check('two: interlink is in the costs', ('interlinks' in out['capex']) == bool(link['chosen']))
 
 
+def part_rvc():
+    """Rapid voltage change: inrush against a hand calculation, the time-dependent limits, and the limits of the user."""
+    import owf_voltage_change as rvc
+    case = {'r_s': 0.009, 'x_s': 0.09, 'r_1': 0.001, 'x_1': 0.0, 'x_air': 0.28, 'flux': 0.5, 'controlled': False}
+    hard, soft, strong, sixty = rvc.inrush([case, {**case, 'controlled': True}, {**case, 'r_s': 0.0009, 'x_s': 0.009}, case], 50)[:3] + rvc.inrush([case], 60)
+    # flux 1 + 1 + remanence, less the knee, over the air-core and the grid reactance
+    hand = (2.5 - rvc.KNEE) / (0.28 + 0.09)
+    check('rvc: peak of the inrush current by hand', abs(hard['i_peak'] / hand - 1) < 0.06, f'{hard["i_peak"]:.2f} and {hand:.2f} pu')
+    dip = lambda x: 100 * (1 - x['u'].min())
+    check('rvc: controlled switching and a strong grid give a small dip', dip(soft) < 2 < dip(strong) < 3.5 < dip(hard), f'{dip(soft):.1f}, {dip(strong):.1f}, {dip(hard):.1f} %')
+    check('rvc: the inrush decays', abs(hard['u'][-1] - 1) < 0.02 and abs(dip(sixty) - dip(hard)) < 1.5)
+    name, down, up = rvc.LIMITS['p28_infrequent']
+    check('rvc: limits over time', list(rvc.permitted(down, 3, np.array([0.05, 0.1, 0.5, 2.0, 2.1]))) == [10, 10, 6, 6, 3] and list(rvc.permitted(up, 3, np.array([0.5, 1.0]))) == [6, 3])
+    ctx = owf.clean(request(24, grid_code={'rvc_limits': 'own', 'rvc_max_pct': 4, 'voltage_step_pct': 2.5}))
+    lim = rvc.limits(ctx)
+    check('rvc: own limits', lim['dip'] == ((2.0, 4),) and lim['steady'] == 2.5)
+    refuses('unknown limits', lambda r: r.setdefault('grid_code', {}).update(rvc_limits='other'), 'rapid voltage change')
+    check('rvc: reactor of the filter in steps of 5 Mvar', __import__('owf_checks').filter_reactor({'filter_compensation': 1.0}, 158) == 160 and __import__('owf_checks').filter_reactor({'filter_compensation': 0.0}, 158) == 0)
+
+
 PARTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith('part_')}
-FAST = ('input', 'geometry', 'library', 'dynamic', 'interlink', 'split', 'count', 'cancel', 'small', 'again')
+FAST = ('input', 'geometry', 'library', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'cancel', 'small', 'again')
 
 if __name__ == '__main__':
     for part in sys.argv[1:] or FAST:

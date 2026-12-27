@@ -325,9 +325,8 @@ def energisation(ctx, layout, o):
     step = 100.0 * net_q / s_min
     share = 100.0 * (o['reactor_on_mvar'] + o['reactor_off_mvar']) / q if q > 0 else 0.0
     v_end = v_open * (1 + rise)
-    ok = abs(step) <= ctx['step_limit_pct'] and v_end <= VOLTAGE_RANGE[1]
-    text = (f'Energising one export circuit with its reactors exchanges {net_q:+.0f} Mvar with the grid: a step of {step:+.2f} % at the connection point '
-            f'at minimum short-circuit power (limit {ctx["step_limit_pct"]:g} %), {v_end:.3f} pu at the open offshore end.')
+    ok = v_end <= VOLTAGE_RANGE[1]             # the voltage at the connection point is part of the rapid voltage changes
+    text = f'Energising one export circuit with its reactors exchanges {net_q:+.0f} Mvar with the grid and gives {v_end:.3f} pu at the open offshore end.'
     if share > 50:
         text += (f' The reactors compensate {share:.0f} % of the charging, so the breaker current can miss its zero crossings for some cycles; '
                  'plan a closing sequence or pre-insertion resistors and check it in an EMT study.')
@@ -345,6 +344,11 @@ def grid_strength(ctx, layout, o):
     elif scr < 5:
         text += ' Check the converter controls with the Weak Grid Connection study on the diagram.'
     return {'status': status, 'text': text, 'scr': scr}
+
+
+def rapid_voltage_change(ctx, layout, o):
+    import owf_voltage_change
+    return owf_voltage_change.rapid_voltage_change(ctx, layout, o)
 
 
 # ------------------------------------------------------------------------------- fault ride-through
@@ -508,7 +512,7 @@ def availability(ctx, layout, o, say, stopped):
 # ------------------------------------------------------------------------------- all together
 
 NAMES = {'pq': 'P-Q capability', 'uq': 'U-Q capability', 'load_flow': 'load flow', 'ampacity': 'cable and transformer loading',
-         'short_circuit': 'short circuit', 'energisation': 'energising an export circuit', 'grid_strength': 'grid strength',
+         'short_circuit': 'short circuit', 'energisation': 'energising an export circuit', 'rvc': 'rapid voltage change', 'grid_strength': 'grid strength',
          'stability': 'fault ride-through', 'harmonics': 'harmonics', 'availability': 'export availability'}
 
 
@@ -517,6 +521,47 @@ def _short(result):
     text = result['text']
     end = text.find('. ')
     return text if end < 0 else text[:end + 1]
+
+
+def filter_reactor(ctx, mvar):
+    """Shunt reactor that takes up the reactive power of the harmonic filter, in steps of 5 Mvar."""
+    return round(ctx['filter_compensation'] * mvar / 5) * 5.0
+
+
+def _with_reactor(ctx, layout, o, first, guarded, say, stopped):
+    """The harmonic study once more with the shunt reactor of the filter and the compensation that belongs to it in the network.
+
+    They move the resonances, so the filter is sized for them; repeated until the filter stays the same. Returns the finding of the first
+    study (what happens without a filter) with the filter and its effect from the last one."""
+    out = first
+    for _ in range(MAX_ROUNDS):
+        if stopped():
+            return None
+        say('Harmonics: the filter again, with its shunt reactor in the network')
+        given = o['filter_mvar']
+        o['filter_mvar'] = 0.0                  # the study brings the filter itself
+        found = guarded('The harmonic study', harmonics)
+        o['filter_mvar'] = given
+        new = found.get('filter')
+        if not new:                             # nothing exceeds its limit any more, or the study failed: the first finding stands
+            break
+        later = {r['order']: r for r in found['orders']}
+        out = {**first, 'filter': new, 'fails_with_filter': found['fails_with_filter'], 'thd': found['thd'],
+               'orders': [{**r, **{k: later[r['order']][k] for k in ('filter_owf_pct', 'filter_combined_pct', 'filter_status') if r['order'] in later}} for r in first['orders']]}
+        same = abs(new['mvar'] - given) < 0.02 * given
+        o['filter_mvar'] = float(new['mvar'])
+        if same:
+            break
+        o['filter_reactor_mvar'] = filter_reactor(ctx, o['filter_mvar'])
+        if sizing.size_reactive(ctx, layout, o, stopped) is None:
+            return None
+    head = first['text'].split(' Proposed filter: ')[0]
+    generic = first['text'].find(' Generic data: ')
+    left = out['fails_with_filter']
+    out['text'] = (f'{head} Filter in the design: {out["filter"]["summary"]}, with a shunt reactor of {o["filter_reactor_mvar"]:g} Mvar for its reactive power. '
+                   + ('It clears every order' if not left else f'Orders {", ".join(map(str, left[:12]))} remain above a limit')
+                   + ', calculated with the reactor in service and out of service.' + (first['text'][generic:] if generic >= 0 else ''))
+    return out
 
 
 def verify(ctx, layout, o, say, stopped, last=True):
@@ -546,10 +591,14 @@ def verify(ctx, layout, o, say, stopped, last=True):
                 harmonic['text'] += f' This design has a filter of {given:g} Mvar.' if given else ' This design has no filter.'
         elif found and ctx['filter'] == 'auto' and 2 * len(harmonic['fails_with_filter']) <= len(harmonic['fails']):
             o['filter_mvar'] = float(found['mvar'])
-            o['reactor_on_mvar'] += o['filter_mvar'] / o['n_circuits']         # start of the sizing: the reactors take the filter up
-            say(f'Harmonic filter {o["filter_mvar"]:g} Mvar added: sizing the compensation again')
+            o['filter_reactor_mvar'] = filter_reactor(ctx, o['filter_mvar'])
+            say(f'Harmonic filter of {o["filter_mvar"]:g} Mvar added with a shunt reactor of {o["filter_reactor_mvar"]:g} Mvar: sizing the compensation again')
             if sizing.size_reactive(ctx, layout, o, stopped) is None:
                 return None
+            again = _with_reactor(ctx, layout, o, harmonic, guarded, say, stopped) if o['filter_reactor_mvar'] else harmonic
+            if again is None:
+                return None
+            harmonic = again
             harmonic['filter_added'] = True
             if not harmonic['fails_with_filter'] and harmonic.get('own_data'):
                 harmonic['status'] = 'pass'
@@ -577,7 +626,7 @@ def verify(ctx, layout, o, say, stopped, last=True):
     steps = [('load_flow', 'Load flow of the full network', load_flow), ('ampacity', 'Cable ratings (IEC 60287)', ampacity)]
     if want['short_circuit']:
         steps.append(('short_circuit', 'Short circuit (IEC 60909)', short_circuit))
-    steps += [('energisation', 'Energisation of an export circuit', energisation), ('grid_strength', 'Strength of the grid', grid_strength)]
+    steps += [('energisation', 'Energisation of an export circuit', energisation), ('rvc', 'Rapid voltage changes by switching and outages', rapid_voltage_change), ('grid_strength', 'Strength of the grid', grid_strength)]
     if want['stability']:
         steps.append(('stability', 'Fault ride-through', fault_ride_through))
     for key, name, call in steps:

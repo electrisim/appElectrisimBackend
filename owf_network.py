@@ -170,6 +170,8 @@ def build(design, full=True, statcoms=True, state=None, drawing=False):
     if d.get('filter_mvar'):
         pl.add('Capacitor0', 'owf_filter', f'Harmonic filter {d["filter_mvar"]:g} Mvar', 'filter', bus=station, q_mvar=d['filter_mvar'],
                loss_factor=0.003, vn_kv=kv_g, step=1, max_step=1, in_service=True)
+    if d.get('filter_reactor_mvar'):          # takes up the capacitive reactive power of the filter, switched with it
+        pl.reactor('owf_filter_reactor', f'Shunt reactor of the harmonic filter {d["filter_reactor_mvar"]:g} Mvar', station, d['filter_reactor_mvar'], kv_g, 'filter_reactor')
     section_bus = {}
     for ci, c in enumerate(d['circuits']):
         n, h = ci + 1, {'circuit': ci, 'oss': c['oss']}
@@ -280,7 +282,7 @@ def _double_busbars(pl, d, station):
         turn = {}
         for x in pl.items:
             role = pl.hints[x['name']]['role']
-            if role in ('grid', 'second_bus', 'filter'):
+            if role in ('grid', 'second_bus', 'filter', 'filter_reactor'):
                 continue
             for end in ends:
                 if x.get(end) == a:
@@ -398,7 +400,7 @@ class Plant:
             t = net.trafo.loc[i]
             dv = float(net.res_bus.vm_pu.at[t.lv_bus]) - 1.0
             step = t.tap_step_percent / 100.0
-            if abs(dv) <= 0.65 * step:
+            if math.isnan(dv) or abs(dv) <= 0.65 * step:            # nan: switched off
                 continue
             new = min(max(t.tap_pos + (round(dv / step) or math.copysign(1, dv)), t.tap_min), t.tap_max)
             if new != t.tap_pos:
