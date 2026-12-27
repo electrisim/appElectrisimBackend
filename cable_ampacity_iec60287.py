@@ -1152,15 +1152,34 @@ def _solve(m, target_fn, target):
     g0, r0 = g(0.0)
     if g0 >= 0:
         raise AmpacityError('The limit is already reached without current (dielectric losses / ambient too high)')
+    def bracket(I):
+        """g(I), or None when the conductor heats up without end: far above the rating of a small cable every degree adds
+        more losses than the ground carries away."""
+        try:
+            value, _ = g(I)
+        except (OverflowError, ZeroDivisionError, ValueError):
+            value = math.nan
+        if math.isfinite(value) and abs(value) < 1e5:
+            return value
+        cache['guess'] = r0['temps']
+        return None
+
     lo, glo = 0.0, g0
     hi = 500.0
-    ghi, _ = g(hi)
-    while ghi < 0:
-        lo, glo = hi, ghi
-        hi *= 2.0
-        if hi > 1e6:
-            raise AmpacityError('No convergence: rating above 1 MA')
-        ghi, _ = g(hi)
+    ghi = bracket(hi)
+    for _ in range(200):
+        if ghi is not None and ghi >= 0:
+            break
+        if ghi is None:
+            hi = (lo + hi) / 2.0        # runaway: the rating lies below
+        else:
+            lo, glo = hi, ghi
+            hi *= 2.0
+            if hi > 1e6:
+                raise AmpacityError('No convergence: rating above 1 MA')
+        ghi = bracket(hi)
+    else:
+        raise AmpacityError('No convergence: check the resistance of the conductor and the losses of the screen')
     # Illinois false position on x = I^2 (temperature rise is almost linear in I^2)
     xlo, xhi = lo * lo, hi * hi
     side = 0

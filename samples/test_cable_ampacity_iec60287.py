@@ -103,6 +103,17 @@ def test_builder():
     check('error' in r, f"builder: flat spaced without spacing gives an error ({r.get('error')})")
 
 
+def test_small_cables():
+    """The search began at 500 A, where a small conductor heats up without end: NaN instead of a rating."""
+    def rate(**kw):
+        return json.loads(ca.cable_ampacity_study({'mode': 'builder', 'cable_inputs': dict(CASE0_DIMENSIONS, voltage_kv=0.6, **kw)}))
+    ratings = [rate(area_mm2=a, d_conductor_mm=d).get('current_A') for a, d in ((1.5, 1.4), (4, 2.3), (16, 4.8), (50, 8.1), (240, 18.1))]
+    check(all(ratings) and ratings == sorted(ratings) and 20 < ratings[0] < 60 and 90 < ratings[2] < 160,
+          f"small cables: {[round(x or 0) for x in ratings]} A for 1.5, 4, 16, 50, 240 mm2")
+    ratio = rate(area_mm2=16, d_conductor_mm=4.8, r20_ohm_per_km=4.6).get('current_A') / rate(area_mm2=16, d_conductor_mm=4.8, r20_ohm_per_km=1.15).get('current_A')
+    check(abs(ratio - 0.5) < 0.01, f'four times the resistance: half the current ({ratio:.3f})')
+
+
 def test_parallel_circuits():
     def rate(cid, **ins):
         st = tb.get_case_study(cid)
@@ -234,6 +245,7 @@ if __name__ == '__main__':
     test_tb880()
     test_sanity()
     test_builder()
+    test_small_cables()
     test_parallel_circuits()
     test_landfall()
     test_route()

@@ -25,6 +25,7 @@ import pandas as pd
 import pandapower as pp
 
 import pandapower_electrisim as pp_el
+import parallel_sweep
 from storage_q_capability import interp_storage_pq_limits
 
 
@@ -1627,11 +1628,22 @@ def _pq_remember_q_hint(ctx, direction, tap_bound, x):
         pass
 
 
+def _pq_search_tolerance(ctx, direction, use_park, q_cap):
+    """Resolution of the Q search: Mvar with a park setpoint, else as a fraction of what the search moves. The fraction moves
+    the units and the local STATCOMs together, so both count. With the units alone a plant whose turbines give no Q had a
+    tolerance larger than the whole search, and one diverged load flow ended it at Q = 0."""
+    dq = max(abs(float(ctx['q_step_mw'])), 1e-6)
+    if use_park:
+        return dq
+    side = 2 if direction == 'max' else 3
+    moved = abs(float(q_cap or 0.0)) + sum(abs(float(s[side])) for s in ctx.get('local_statcoms') or [])
+    return dq / max(moved or 1.0, 1e-9)
+
+
 def _pq_bisect_q(work, ctx, p_val, direction, use_park, tap_bound, x_fail, q_cap, reason,
                  x_lo=0.0, r_lo=None):
     """Largest feasible |Q| between x_lo and the failed trial, within q_step."""
-    dq = max(abs(float(ctx['q_step_mw'])), 1e-6)
-    tol = dq if use_park else dq / max(abs(float(q_cap or 0.0)) or 1.0, 1e-9)
+    tol = _pq_search_tolerance(ctx, direction, use_park, q_cap)
     x_lo = float(x_lo)
     x_hi = float(x_fail)
     if r_lo is not None and _pq_feasible(r_lo):
@@ -1793,8 +1805,7 @@ def _pq_continue_after_divergence(work, ctx, p_val, direction, use_park, tap_bou
 
 def _pq_continue_steps(work, ctx, p_val, direction, use_park, tap_bound,
                        best_x, best_r, taps, seed, x_cap, q_cap, x_ok, r_ok):
-    dq = max(abs(float(ctx['q_step_mw'])), 1e-6)
-    tol = dq if use_park else dq / max(abs(float(q_cap or 0.0)) or 1.0, 1e-9)
+    tol = _pq_search_tolerance(ctx, direction, use_park, q_cap)
     gap = float(x_cap) - best_x
     # Start with a step about the size of the part that already solved, then grow it after
     # each solved trial and halve it after each diverged one.
@@ -3021,7 +3032,6 @@ def _pq_sweep_voltage(net, ctx, v_pu, u_scale, p_points, i_park, tap_bounds, sig
     ):
         k = float(pmax_pcc) / float(pn)
         v_req = _pq_scale_requirement(v_req, k)
-        requirements[v_key] = v_req
         _pq_emit(
             f'  Grid-code envelope: Pmax at PCC={pmax_pcc:.3f} MW '
             f'(Pn={pn:.3f} MW, scale={k:.4f})',
@@ -3053,6 +3063,7 @@ def _pq_sweep_voltage(net, ctx, v_pu, u_scale, p_points, i_park, tap_bounds, sig
         'summary': summary,
         'tap_health': local['tap_health'],
         'lf_count': local['iLDF'][0],
+        'requirement': v_req,
     }
 
 
@@ -3459,10 +3470,33 @@ def grid_code_pq_capability(net, pq_params, in_data=None):
                 net_v, ctx, v_pu, u_scale, p_points, i_park, tap_bounds, sign_out,
                 requirements, scale_requirement_to_pcc, pn, rc2, rc3, gen_info)
 
+        study_pid = os.getpid()
+
+        def _voltage_part(i, progress):
+            # The levels share no state and return all they find: each starts from the network as it is here
+            if os.getpid() == study_pid:
+                return _run_voltage(voltage_levels[i], deepcopy(net))
+            # In a process of its own the network is a copy already, and the study stops it from outside
+            ctx['progress_cb'] = progress
+            ctx['cancel_event'] = None
+            return _run_voltage(voltage_levels[i], net)
+
         n_v = len(voltage_levels)
-        workers = 1 if n_v < 2 else min(n_v, os.cpu_count() or 2, 4)
+        in_processes = parallel_sweep.available()
+        workers = 1 if n_v < 2 else min(
+            n_v, parallel_sweep.cpu_count() if in_processes else (os.cpu_count() or 2), 4)
         if workers == 1:
             swept = [_run_voltage(v, net) for v in voltage_levels]
+        elif in_processes:
+            _pq_emit(
+                f'  Running {n_v} voltage levels in parallel ({workers} processes)',
+                ctx, progress=True)
+            cancel_event = ctx.get('cancel_event')
+            swept = parallel_sweep.run(
+                _voltage_part, range(n_v), progress=progress_cb, workers=workers,
+                cancelled=cancel_event.is_set if cancel_event is not None else None)
+            if swept is None:
+                raise GridCodePqCancelled('Stopped by user')
         else:
             _pq_emit(
                 f'  Running {n_v} voltage levels in parallel ({workers} workers)',
@@ -3487,6 +3521,8 @@ def grid_code_pq_capability(net, pq_params, in_data=None):
         for item in swept:
             v_key = item['v_key']
             curves[v_key] = item['curve']
+            if requirements and item['requirement']:
+                requirements[v_key] = item['requirement']   # scaled to the point of connection
             compliance[v_key] = item['compliance']
             point_loadflows[v_key] = item['point_loadflows']
             warnings_list.extend(item['warnings'])
