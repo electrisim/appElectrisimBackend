@@ -130,6 +130,7 @@ def main():
     # An outage that islands Bus2 must be explained, not reported as "index out of range".
     island = json.loads(ae.run_tds(_sample_network(outage_params), outage_params))
     assert island.get("error") and "island" in island.get("message", ""), island.get("message")
+    assert "Bus" in island["message"].split("Cut off:")[-1], island["message"]
     print("Islanding outage message OK")
 
     # IEEEST stabilizer: it attaches to the exciter and needs MODE; before the fix it was left

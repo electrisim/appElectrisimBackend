@@ -995,6 +995,8 @@ def _dynamic_start_rebuild(
             for i, addr in enumerate(addrs):
                 col = values[:, i] if values.ndim == 2 else values
                 bidx = ss.Bus.idx.v[i]
+                if str(bidx) in (meta.get("star_buses") or ()):
+                    continue            # inside a three-winding transformer, not a bus of the diagram
                 electrisim_name = bus_name_by_idx.get(str(bidx), str(ss.Bus.name.v[i]))
                 # Prefer electrisim id from bus_map reverse via name
                 eid = electrisim_name

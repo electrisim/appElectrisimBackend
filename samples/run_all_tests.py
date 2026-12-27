@@ -1,19 +1,21 @@
 """Run every ``samples/test_*.py`` smoke test and report a summary.
 
 Each test is a standalone script that exits non-zero on failure, so this runner
-just executes them one after another in a subprocess (isolated state, a hard
-timeout per file) and prints a PASS / FAIL / TIMEOUT line for each.
+just executes them, one after another or several at a time (-j), in a subprocess
+(isolated state, a hard timeout per file) and prints a PASS / FAIL / TIMEOUT line for each.
 
 Usage (from the backend repo root or anywhere):
     python samples/run_all_tests.py                 # run all
     python samples/run_all_tests.py -k ansi grid    # only files whose name contains a term
     python samples/run_all_tests.py --timeout 900   # per-file timeout in seconds (default 600)
+    python samples/run_all_tests.py -j 4            # four files at a time
 
 Exit code is 0 only when every selected test passed.
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import glob
 import os
 import subprocess
@@ -59,6 +61,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-k", "--keywords", nargs="*", default=[], help="only run files whose name contains one of these")
     parser.add_argument("--timeout", type=int, default=600, help="per-file timeout in seconds")
+    parser.add_argument("-j", "--jobs", type=int, default=1, help="number of files to run at the same time")
     args = parser.parse_args()
 
     files = discover(args.keywords)
@@ -67,13 +70,15 @@ def main() -> int:
         return 1
 
     results = []
-    for path in files:
-        name = os.path.basename(path)
-        print(f"-> {name} ...", flush=True)
-        status, elapsed, detail = run_one(path, args.timeout)
-        results.append((name, status, elapsed, detail))
-        suffix = f"  [{detail}]" if detail and status != "PASS" else ""
-        print(f"   {status} in {elapsed:.1f}s{suffix}", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
+        running = {pool.submit(run_one, path, args.timeout): os.path.basename(path) for path in files}
+        for done in concurrent.futures.as_completed(running):
+            name = running[done]
+            status, elapsed, detail = done.result()
+            results.append((name, status, elapsed, detail))
+            suffix = f"  [{detail}]" if detail and status != "PASS" else ""
+            print(f"{status:8} {elapsed:7.1f}s  {name}{suffix}", flush=True)
+    results.sort()
 
     print("\nSummary")
     for name, status, elapsed, _ in results:

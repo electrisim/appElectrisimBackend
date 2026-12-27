@@ -2,6 +2,10 @@
 import os
 import sys
 
+# One thread for matrix operations, set before numpy is loaded: a process whose OpenBLAS has threads must not
+# fork (parallel_sweep.py), and up to a few hundred buses one thread is also the fastest.
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+
 
 class _SafeTextStream:
     """A closed Windows console makes print() raise OSError 22 and abort the request.
@@ -125,6 +129,8 @@ def _coerce_export_flag(value):
     return False
 
 
+import bus_service
+import strict_json
 import pandapower_electrisim
 import warm_loadflow
 import grid_code_pq_electrisim
@@ -134,6 +140,7 @@ import opender_electrisim
 import arcflash_electrisim
 import andes_electrisim
 import motor_starting_electrisim
+import bess_sizing_study
 import json
 
 from flask import Flask, request, jsonify, make_response, Response, stream_with_context
@@ -141,6 +148,7 @@ from flask_cors import CORS, cross_origin #żeby działało trzeba wywołać pol
 import pandapower as pp
 import pandas as pd
 import gzip
+import math
 import io
 import queue
 import threading
@@ -188,6 +196,47 @@ def _element_typ(item):
         return ''
     typ = item.get('typ')
     return typ if isinstance(typ, str) else ''
+
+
+def _gzip(data):
+    """Level 5 packs a study's numbers four times faster than the default (9) into nearly the same size."""
+    return gzip.compress(strict_json.strict(data), compresslevel=5)
+
+
+def _is_json(response):
+    """Studies often return their JSON as a plain string, which Flask labels text/html."""
+    if response.direct_passthrough or 'Content-Encoding' in response.headers:
+        return False
+    return response.mimetype in ('application/json', 'application/x-ndjson') or (
+        response.mimetype == 'text/html' and not response.is_streamed and response.get_data()[:1] in (b'{', b'['))
+
+
+@app.after_request
+def _strict_json(response):
+    """No NaN in any answer; what leaves compressed was cleaned in _gzip."""
+    if _is_json(response):
+        if response.is_streamed:
+            response.response = strict_json.strict_lines(response.response)
+        else:
+            data = response.get_data()
+            clean = strict_json.strict(data)
+            if clean is not data:
+                response.set_data(clean)
+    return response
+
+
+@app.after_request
+def _compress_json(response):
+    """Answers made with jsonify leave compressed too; a year of a time series is 15 MB, packed 1.2 MB."""
+    if (response.status_code == 200 and response.mimetype == 'application/json' and not response.is_streamed
+            and not response.direct_passthrough and 'Content-Encoding' not in response.headers
+            and 'gzip' in request.headers.get('Accept-Encoding', '')):
+        data = response.get_data()
+        if len(data) > 1024:
+            response.set_data(_gzip(data))          # sets Content-Length as well
+            response.headers['Content-Encoding'] = 'gzip'
+            response.headers.add('Vary', 'Accept-Encoding')
+    return response
 
 
 @app.after_request
@@ -253,6 +302,7 @@ def simulation():
         except Exception:
             _console('payload (unprintable)')
        
+        bus_service.switch_off_with_busbars(in_data)
         Busbars = {}
 
         # Cable current rating (ampacity) per IEC 60287 / CIGRE TB 880 - no network needed
@@ -264,7 +314,7 @@ def simulation():
             response_data = cable_ampacity_iec60287.cable_ampacity_study(cable_amp_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -381,7 +431,7 @@ def simulation():
             response_data = opender_electrisim.bess_dispatch_reversal(in_data, bess_rev_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -397,7 +447,7 @@ def simulation():
             response_data = opendss_electrisim.dg_interconnection_screening(in_data, dg_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -416,7 +466,24 @@ def simulation():
                 import traceback            # local to this function: its last lines import it as well
                 traceback.print_exc()
                 out = {'error': str(ex)}
-            response = make_response(gzip.compress(json.dumps(out).encode('utf-8')))
+            response = make_response(_gzip(json.dumps(out).encode('utf-8')))
+            response.headers['Content-Encoding'] = 'gzip'
+            response.headers['Content-Type'] = 'application/json'
+            return response
+
+        # Export of the diagram as a PSS/E or MATPOWER case
+        network_export_params = in_data.get('network_export_params')
+        if isinstance(network_export_params, dict) and network_export_params.get('typ') == 'NetworkExport':
+            import bus_branch_export
+            print(f"=== EXPORT ({network_export_params.get('format')}) REQUESTED BY USER: {network_export_params.get('user_email', 'unknown@user.com')} ===")
+            try:
+                out = bus_branch_export.export(network_export_params, in_data)
+            except Exception as ex:
+                if not isinstance(ex, ValueError):
+                    import traceback
+                    traceback.print_exc()
+                out = {'error': str(ex)}
+            response = make_response(_gzip(json.dumps(out).encode('utf-8')))
             response.headers['Content-Encoding'] = 'gzip'
             response.headers['Content-Type'] = 'application/json'
             return response
@@ -496,7 +563,7 @@ def simulation():
             response_data = bess_preliminary_electrisim.bess_preliminary_study(net, bess_prelim_params, in_data)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -540,7 +607,7 @@ def simulation():
                     scenario_params['targetQ'] = scenario_q
                     
                     # Run BESS sizing calculation for this scenario
-                    scenario_result_json = pandapower_electrisim.bess_sizing(net, scenario_params)
+                    scenario_result_json = bess_sizing_study.bess_sizing(net, scenario_params)
                     scenario_result = json.loads(scenario_result_json)
                     
                     # Add scenario name to result
@@ -566,12 +633,12 @@ def simulation():
                 pandapower_electrisim.create_other_elements(in_data, net, None, Busbars)
                 
                 # Run BESS sizing calculation
-                response_data = pandapower_electrisim.bess_sizing(net, bess_params)
+                response_data = bess_sizing_study.bess_sizing(net, bess_params)
             
             # Check if client accepts gzip compression
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
-                compressed = gzip.compress(response_data.encode('utf-8'))
+                compressed = _gzip(response_data.encode('utf-8'))
                 response = make_response(compressed)
                 response.headers['Content-Encoding'] = 'gzip'
                 response.headers['Content-Type'] = 'application/json'
@@ -599,14 +666,13 @@ def simulation():
                 opf_params = {
                     'opf_type': in_data[x]['opf_type'],
                     'frequency': _parse_frequency(in_data[x]['frequency']),
-                    'ac_algorithm': in_data[x]['ac_algorithm'],
-                    'dc_algorithm': in_data[x]['dc_algorithm'],
+                    'ac_algorithm': in_data[x].get('ac_algorithm') or 'pypower',
+                    'dc_algorithm': in_data[x].get('dc_algorithm') or 'pypower',
                     'calculate_voltage_angles': in_data[x]['calculate_voltage_angles'],
                     'init': in_data[x]['init'],
                     'delta': in_data[x]['delta'],
-                    'trafo_model': in_data[x]['trafo_model'],
-                    'trafo_loading': in_data[x]['trafo_loading'],
-                    'ac_line_model': in_data[x]['ac_line_model'],
+                    'trafo_model': in_data[x].get('trafo_model') or 't',
+                    'trafo_loading': in_data[x].get('trafo_loading') or 'current',
                     'numba': in_data[x]['numba'],
                     'suppress_warnings': in_data[x]['suppress_warnings'],
                     'cost_function': in_data[x]['cost_function'],
@@ -672,7 +738,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -782,7 +848,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -888,7 +954,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -994,7 +1060,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1021,7 +1087,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1044,7 +1110,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1064,7 +1130,7 @@ def simulation():
                 )
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1083,7 +1149,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1110,7 +1176,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1125,7 +1191,7 @@ def simulation():
                 response_data = andes_electrisim.run_tds(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1139,7 +1205,7 @@ def simulation():
                 response_data = andes_electrisim.run_eig(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1168,7 +1234,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1183,7 +1249,7 @@ def simulation():
                 response_data = opendss_electrisim.dg_interconnection_screening(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1253,7 +1319,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1360,7 +1426,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1379,7 +1445,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1399,7 +1465,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1480,7 +1546,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1496,7 +1562,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1564,7 +1630,7 @@ def simulation():
                 response_data = export_availability_electrisim.export_availability_study(in_data, x)
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1580,7 +1646,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1596,7 +1662,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1616,6 +1682,7 @@ def simulation():
                     'min_vm_pu': in_data[x].get('min_vm_pu', '0.95'),
                     'max_vm_pu': in_data[x].get('max_vm_pu', '1.05'),
                     'max_loading_percent': in_data[x].get('max_loading_percent', '100'),
+                    'compact': in_data[x].get('compact', 'false'),
                 }
                 
                 # Create network at the system frequency chosen in the dialog (line charging
@@ -1631,7 +1698,7 @@ def simulation():
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:  # Only compress if > 1KB
                     # Compress response
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1677,7 +1744,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
@@ -1823,6 +1890,16 @@ def pandapower_net_to_json(net):
     """
     import json
     import numpy as np
+
+    from import_common import shunts_of_impedances
+    shunts_of_impedances(net)
+    # a large network without coordinates gets some that make a map-like drawing
+    computed_coordinates = False
+    try:
+        import network_coordinates
+        computed_coordinates = network_coordinates.fill_large(net)
+    except Exception as error:
+        print(f'Import: no coordinates computed: {error}')
 
     def dataframe_to_list(df):
         """Convert a pandapower DataFrame to a list of lists for the frontend"""
@@ -2012,9 +2089,60 @@ def pandapower_net_to_json(net):
         nm = net.trafo.at[idx, 'name'] if 'name' in net.trafo.columns else None
         return f'Trafo_{idx}' if _is_blank_name(nm) else str(nm)
 
+    def import_element_rows():
+        """What the fixed columns of the element tables have no place for, per element in table order.
+
+        {table: [[name, {diagram attribute: value}], ...]}. In table order because names repeat: the
+        diagram takes its cells in the same order. Left out so far, and so silently changed on import:
+        elements switched off, a scaling of 0, limits and costs for the optimal power flow, and the
+        phase shift of the LV winding.
+        """
+        limits = ('min_p_mw', 'max_p_mw', 'min_q_mvar', 'max_q_mvar', 'controllable')
+        columns = {
+            'bus': ('min_vm_pu', 'max_vm_pu'), 'line': ('max_loading_percent',), 'trafo': ('max_loading_percent', 'tap_changer_type', 'mag0_percent', 'mag0_rx', 'si0_hv_partial'),
+            'trafo3w': ('shift_lv_degree', 'max_loading_percent', 'vector_group', 'tap_changer_type', 'tap_step_degree', 'vk0_hv_percent', 'vk0_mv_percent',
+                        'vk0_lv_percent', 'vkr0_hv_percent', 'vkr0_mv_percent', 'vkr0_lv_percent'),
+            'load': limits, 'gen': limits, 'sgen': limits, 'ext_grid': limits, 'storage': limits,
+            'shunt': (), 'motor': (), 'ward': (), 'xward': (), 'impedance': (),
+        }
+        costs = {}
+        if 'poly_cost' in net and len(net.poly_cost):
+            for _, c in net.poly_cost.iterrows():
+                costs[(str(c['et']), int(c['element']))] = {
+                    'opf_marginal_cost_eur_per_mwh': _scalar(c.get('cp1_eur_per_mw')),
+                    'opf_cp2_eur_per_mw2': _scalar(c.get('cp2_eur_per_mw2')),
+                }
+        out = {}
+        for table, wanted in columns.items():
+            df = net[table] if table in net else None
+            if df is None or df.empty:
+                continue
+            rows = []
+            for idx, r in df.iterrows():
+                extra = {}
+                for c in wanted:
+                    value = _scalar(r[c]) if c in df.columns else None
+                    if isinstance(value, float) and not math.isfinite(value):
+                        continue
+                    if value is not None and value != '' and not (c == 'tap_changer_type' and value not in ('Ratio', 'Ideal', 'Symmetrical')):
+                        extra[c] = ('true' if value else 'false') if isinstance(value, bool) else value
+                if 'in_service' in df.columns and _scalar(r['in_service']) is not None and not bool(r['in_service']):
+                    extra['in_service'] = 'false'
+                # attributes of the diagram that pandapower has no column for (powerfactory_import.py)
+                extra.update((getattr(net, 'electrisim_attributes', None) or {}).get(table, {}).get(int(idx), {}))
+                if 'scaling' in df.columns and _scalar(r['scaling']) == 0:
+                    extra['scaling'] = 0
+                extra.update({k: v for k, v in costs.get((table, int(idx)), {}).items() if v is not None})
+                name = bus_export_name.get(int(idx)) if table == 'bus' else _scalar(r.get('name'))
+                rows.append([None if _is_blank_name(name) else str(name), extra])
+            if any(extra for _, extra in rows):
+                out[table] = rows
+        return out
+
     def build_electrisim_import_sidecar():
         """Extra SC / breaker fields keyed by element name for frontend import."""
-        sidecar = {'switch': {}, 'gen': {}, 'sgen': {}, 'storage': {}, 'trafo': {}}
+        sidecar = {'switch': {}, 'gen': {}, 'sgen': {}, 'storage': {}, 'trafo': {},
+                   'rows': import_element_rows(), 'f_hz': _scalar(getattr(net, 'f_hz', None))}
         if hasattr(net, 'switch') and net.switch is not None and not net.switch.empty:
             for idx, r in net.switch.iterrows():
                 nm = r.get('name', f'Switch_{idx}')
@@ -2444,6 +2572,8 @@ def pandapower_net_to_json(net):
             },
         }
     }
+    if computed_coordinates:
+        model['_object']['_geo_computed'] = True
 
     return json.dumps(model)
 
@@ -2484,6 +2614,44 @@ def import_pandapower():
         error_details = traceback.format_exc()
         print(f"Error in import_pandapower: {error_details}")
         return jsonify({'error': str(e), 'details': error_details}), 400
+
+
+_NETWORK_FILES = {'powerfactory': 'powerfactory_import', 'psse': 'psse_import', 'matpower': 'matpower_import', 'pandapower-json': 'pandapower_json_import'}
+
+
+@app.route('/import-powerfactory', methods=['POST'])        # the name while there was only this one
+@app.route('/import-network', methods=['POST'])
+def import_network():
+    """A network file of another program (``format``, see _NETWORK_FILES) as the diagram data insertComponentsForData expects,
+    with a report for the user."""
+    import importlib
+    from import_common import NotReadable, report
+
+    payload = request.get_json(force=True, silent=True)
+    payload = payload if isinstance(payload, dict) else {}
+    text, kind = payload.get('content', ''), str(payload.get('format') or 'powerfactory').lower()
+    if not isinstance(text, str) or not text.strip():
+        return jsonify({'error': 'The file is empty.'}), 400
+    if kind not in _NETWORK_FILES:
+        return jsonify({'error': f'Unknown file format "{kind[:40]}".'}), 400
+    try:
+        net = importlib.import_module(_NETWORK_FILES[kind]).read(text)
+        model = json.loads(pandapower_net_to_json(net))
+        model['_object']['electrisim_import_report'] = report(net)
+        if getattr(net, 'electrisim_layout', None):
+            model['_object']['_import_layout'] = net.electrisim_layout
+        body = json.dumps(model).encode('utf-8')
+        headers = {'Content-Type': 'application/json'}
+        if 'gzip' in request.headers.get('Accept-Encoding', '') and len(body) > 1024:
+            body = _gzip(body)
+            headers['Content-Encoding'] = 'gzip'
+        return body, 200, headers
+    except NotReadable as problem:
+        return jsonify({'error': str(problem)}), 400
+    except Exception as e:
+        import traceback
+        print(f'Error in import_network ({kind}): {traceback.format_exc()}')
+        return jsonify({'error': f'The file could not be read ({type(e).__name__}: {e}).'}), 400
 
 
 def _infer_opendss_voltage_bases(dss, dss_text=''):
@@ -2640,6 +2808,9 @@ def import_opendss():
             
             # Now load it in OpenDSS
             dss.Text.Command("Clear")
+            # OpenDSS keeps the last base frequency for good, also over "Clear": after a 50 Hz study a file
+            # that names none would be read at 50 Hz. 60 Hz is what OpenDSS itself assumes.
+            dss.Text.Command("Set DefaultBaseFrequency=60")
             dss.Text.Command(f"Redirect \"{temp_path}\"")
 
             # Assign per-bus kV bases (HV + LV) before reading bus nominal voltages
@@ -2651,6 +2822,32 @@ def import_opendss():
 
             # Build a complete model JSON with all OpenDSS elements
             import math
+            notes = []          # what the diagram cannot show, told to the user after the import
+            if not dss.Solution.Converged():
+                notes.append('OpenDSS itself does not find a solution for this file, so tap positions are as in the file.')
+
+            def _prop(element_class, name, prop, default=None):
+                """A property of an element as OpenDSS prints it, or the default."""
+                try:
+                    dss.Circuit.SetActiveElement(f'{element_class}.{name}')
+                    value = dss.Properties.Value(prop)
+                except Exception:
+                    return default
+                return default if value in (None, '') else value
+
+            def _prop_float(element_class, name, prop, default=0.0):
+                value = _prop(element_class, name, prop, default)
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    first = re.search(r'-?\d[-+\d.eE]*', str(value))     # "[ 41.99]": a property with steps
+                    try:
+                        return float(first.group(0)) if first else default
+                    except ValueError:
+                        return default
+
+            def _enabled(element_class, name):
+                return str(_prop(element_class, name, 'enabled', 'yes')).strip().lower() not in ('no', 'false', '0')
             bus_names = dss.Circuit.AllBusNames()
             equip_vn = _bus_voltages_from_equipment(dss, bus_names)
             buses = []
@@ -2661,7 +2858,7 @@ def import_opendss():
                 vn_kv_ll = float(kv_base) * math.sqrt(3) if kv_base is not None else 0.0
                 if bname in equip_vn:
                     vn_kv_ll = equip_vn[bname]
-                buses.append([bname, vn_kv_ll, "b", True])
+                buses.append([bname, round(vn_kv_ll, 6), "b", True])
 
             # Lines
             line_names = dss.Lines.AllNames()
@@ -2683,10 +2880,15 @@ def import_opendss():
                     except ValueError:
                         # Skip lines whose buses are not found
                         continue
-                    length_km = float(length)
-                    r_ohm_per_km = float(r1)
-                    x_ohm_per_km = float(x1)
-                    c_nf_per_km = float(c1)
+                    # Impedances are per length unit of the line: none, mi, kft, km, m, ft, in, cm, mm
+                    km = {1: 1.609344, 2: 0.3048, 4: 1e-3, 5: 3.048e-4, 6: 2.54e-5, 7: 1e-5, 8: 1e-6}.get(
+                        int(dss.Lines.Units()), 1.0)
+                    length_km = float(length) * km
+                    r_ohm_per_km = float(r1) / km
+                    x_ohm_per_km = float(x1) / km
+                    c_nf_per_km = float(c1) / km
+                    zero = [float(dss.Lines.R0()) / km, float(dss.Lines.X0()) / km, float(dss.Lines.C0()) / km]
+                    rating_a = float(dss.Lines.NormAmps() or 0.0)
                     line_row = [
                         lname,           # name
                         "",              # std_type
@@ -2697,11 +2899,12 @@ def import_opendss():
                         x_ohm_per_km,
                         c_nf_per_km,
                         0.0,             # g_us_per_km
-                        1.0,             # max_i_ka (placeholder)
+                        rating_a / 1000.0 if rating_a > 0 else 1.0,   # max_i_ka
                         1.0,             # df
                         1,               # parallel
                         "ol",            # type
-                        True             # in_service
+                        _enabled('Line', lname),   # in_service
+                        *zero,           # r0_ohm_per_km, x0_ohm_per_km, c0_nf_per_km
                     ]
                     lines.append(line_row)
 
@@ -2731,33 +2934,92 @@ def import_opendss():
                     _trafo_vecgrp_cache[tname] = info
 
             def _opendss_vecgrp_to_iec(tname):
-                """Map OpenDSS conns/leadlag/ANG1 to IEC vector group."""
+                """IEC vector group from the winding connections and LeadLag.
+
+                The LV side of a delta-wye pair lags by 30 degrees (clock 1) unless LeadLag is Lead or Euro
+                (clock 11). A group that a converter wrote into a comment only counts when it says the same: it
+                may know more about the neutral points, but OpenDSS calculates with the statement.
+                """
                 info = _trafo_vecgrp_cache.get(tname, {})
-                if info.get('vecgrp'):
-                    return info['vecgrp']
-                conns = info.get('conns', ['wye', 'wye'])
-                ang1 = info.get('ang1', 0.0)
-                leadlag = info.get('leadlag', 'lead')
-                hv_conn = conns[0] if len(conns) > 0 else 'wye'
-                lv_conn = conns[1] if len(conns) > 1 else 'wye'
-                # Map to IEC vector groups
-                if hv_conn == 'wye' and lv_conn == 'wye':
-                    return 'YNyn0' if abs(ang1) < 1 else ('YNyn6' if ang1 > 0 else 'YNyn0')
-                if hv_conn == 'wye' and lv_conn == 'delta':
-                    if abs(ang1 + 30) < 1 or leadlag == 'lead':
-                        return 'YNd1'
-                    if abs(ang1 - 30) < 1 or leadlag == 'lag':
-                        return 'YNd11'
-                    return 'YNd1'
-                if hv_conn == 'delta' and lv_conn == 'wye':
-                    if abs(ang1 + 30) < 1 or leadlag == 'lead':
-                        return 'Dyn11'
-                    if abs(ang1 - 30) < 1 or leadlag == 'lag':
-                        return 'Dyn1'
-                    return 'Dyn11'
-                if hv_conn == 'delta' and lv_conn == 'delta':
-                    return 'Dd0' if abs(ang1) < 1 else 'Dd6'
-                return 'Dyn11'
+                group = _vecgrp_of_statement(tname, info)
+                comment = info.get('vecgrp') or ''
+
+                def bare(g):
+                    return re.sub('n', '', g.lower())
+                return comment if comment and bare(comment) == bare(group) else group
+
+            def _vecgrp_of_statement(tname, info):
+                conns = []
+                for winding in (1, 2):
+                    dss.Transformers.Name(tname)
+                    dss.Transformers.Wdg(winding)
+                    conns.append((float(dss.Transformers.kV()), bool(dss.Transformers.IsDelta())))
+                (_, hv_delta), (_, lv_delta) = sorted(conns, key=lambda c: -c[0])
+                if hv_delta == lv_delta:
+                    if hv_delta:
+                        return 'Dd0'
+                    return 'YNyn6' if info.get('ang1', 0.0) > 1 else 'YNyn0'
+                lead = str(_prop('Transformer', tname, 'LeadLag', 'Lag')).strip().lower()[:2] in ('le', 'eu')
+                return ('D' if hv_delta else 'YN') + ('d' if lv_delta else 'yn') + ('11' if lead else '1')
+
+            def _winding(tname, winding):
+                """(kV, kVA, tap, step in percent, bus) of one winding."""
+                buses_of = (dss.Circuit.SetActiveElement(f'Transformer.{tname}'), dss.CktElement.BusNames())[1]
+                dss.Transformers.Name(tname)
+                dss.Transformers.Wdg(winding)
+                steps = max(int(dss.Transformers.NumTaps() or 0), 1)
+                step = 100.0 * (float(dss.Transformers.MaxTap()) - float(dss.Transformers.MinTap())) / steps
+                return (float(dss.Transformers.kV()), float(dss.Transformers.kVA()), float(dss.Transformers.Tap()),
+                        step, buses_of[winding - 1].split('.')[0])
+
+            def _winding_resistances(tname):
+                raw = _prop('Transformer', tname, '%Rs', '')
+                values = raw if isinstance(raw, (list, tuple)) else re.findall(r'[-+\d.eE]+', str(raw))
+                try:
+                    return [float(x) for x in values if x not in (None, '')]
+                except ValueError:
+                    return []
+
+            trafos3w = []
+            groups3w = []       # {vector_group, shift_lv_degree} of each of them
+
+            def _add_three_windings(tname):
+                """A row of trafo3w_cols (pandapower import); False when the windings do not form one."""
+                windings = sorted((_winding(tname, w) + (w,) for w in (1, 2, 3)), key=lambda x: -x[0])
+                try:
+                    at = [bus_names.index(w[4]) for w in windings]
+                except ValueError:
+                    return False
+                if len(set(at)) < 3 or int(_prop_float('Transformer', tname, 'phases', 3)) != 3:
+                    return False        # the two halves of a centre-tapped winding sit on one bus
+                x = {frozenset((1, 2)): 'XHL', frozenset((1, 3)): 'XHT', frozenset((2, 3)): 'XLT'}
+                r = _winding_resistances(tname) or [0.0, 0.0, 0.0]
+                base = _winding(tname, 1)[1]
+                vk, vkr = [], []
+                for i, j in ((0, 1), (1, 2), (0, 2)):      # HV-MV, MV-LV, HV-LV on the smaller of the two ratings
+                    a, b = windings[i], windings[j]
+                    x_pair = _prop_float('Transformer', tname, x[frozenset((a[5], b[5]))]) * min(a[1], b[1]) / base
+                    r_pair = r[a[5] - 1] * min(a[1], b[1]) / a[1] + r[b[5] - 1] * min(a[1], b[1]) / b[1]
+                    vkr.append(r_pair)
+                    vk.append(math.hypot(x_pair, r_pair))
+                sn = [w[1] / 1000.0 for w in windings]
+                delta = []
+                for w in windings:
+                    dss.Transformers.Name(tname)
+                    dss.Transformers.Wdg(w[5])
+                    delta.append(bool(dss.Transformers.IsDelta()))
+                clock = [0 if d == delta[0] else 1 for d in delta]       # LV lags HV by 30 degrees, as above
+                groups3w.append({'vector_group': ('D' if delta[0] else 'YN') + ''.join(
+                    ('d' if d else 'yn') + str(c) for d, c in zip(delta[1:], clock[1:])),
+                    'shift_lv_degree': 30.0 * clock[2]})
+                trafos3w.append([tname, '', *at, *sn, *(w[0] for w in windings), *vk, *vkr,
+                                 _prop_float('Transformer', tname, '%noloadloss') * sn[0] * 10.0,
+                                 _prop_float('Transformer', tname, '%imag'), 30.0 * clock[1], 'hv', 0, 0, 0, 0.0, 0.0,
+                                 0, False,
+                                 _enabled('Transformer', tname)])
+                if any(abs(w[2] - 1.0) > 1e-6 for w in windings):
+                    notes.append(f"Transformer '{tname}': the tap positions of its three windings are not taken over.")
+                return True
 
             # Transformers
             trafo_names = dss.Transformers.AllNames()
@@ -2765,53 +3027,29 @@ def import_opendss():
             if trafo_names:
                 for tname in trafo_names:
                     dss.Circuit.SetActiveElement(f"Transformer.{tname}")
+                    dss.Transformers.Name(tname)
                     num_windings = dss.Transformers.NumWindings()
                     if num_windings == 2:
                         # Get bus names using CktElement interface
                         bus_names_xfmr = dss.CktElement.BusNames()
                         if len(bus_names_xfmr) >= 2:
-                            # Get transformer parameters
-                            dss.Transformers.Wdg(1)
-                            wdg1_kv = float(dss.Transformers.kV())
-                            wdg1_bus = bus_names_xfmr[0].split('.')[0]
-                            dss.Transformers.Wdg(2)
-                            wdg2_kv = float(dss.Transformers.kV())
-                            wdg2_bus = bus_names_xfmr[1].split('.')[0]
-                            sn_mva = dss.Transformers.kVA() / 1000.0  # Convert to MVA
-
-                            if wdg1_kv >= wdg2_kv:
-                                hv_kv, lv_kv = wdg1_kv, wdg2_kv
-                                hv_bus, lv_bus = wdg1_bus, wdg2_bus
-                            else:
-                                hv_kv, lv_kv = wdg2_kv, wdg1_kv
-                                hv_bus, lv_bus = wdg2_bus, wdg1_bus
-
-                            xhl = 6.0
-                            vkr = 1.0
-                            pfe_kw = 0.0
-                            i0_pct = 0.0
-                            try:
-                                dss.Circuit.SetActiveClass('Transformer')
-                                dss.ActiveClass.Name(tname)
-                                xhl = float(dss.Properties.Value('XHL'))
-                                rs_raw = dss.Properties.Value('%Rs')
-                                if isinstance(rs_raw, (list, tuple)):
-                                    vkr = sum(float(x) for x in rs_raw if x not in (None, ''))
-                                else:
-                                    import ast
-                                    parsed = ast.literal_eval(str(rs_raw).strip())
-                                    if isinstance(parsed, (list, tuple)):
-                                        vkr = sum(float(x) for x in parsed)
+                            # Each winding is asked for by name: after SetActiveElement the
+                            # Transformers interface still showed the transformer read before
+                            first, second = _winding(tname, 1), _winding(tname, 2)
+                            (hv_kv, _, hv_tap, hv_step, hv_bus), (lv_kv, _, lv_tap, lv_step, lv_bus) = (
+                                (first, second) if first[0] >= second[0] else (second, first))
+                            sn_mva = first[1] / 1000.0  # Convert to MVA
+                            xhl = _prop_float('Transformer', tname, 'XHL', 6.0)
+                            vkr = sum(_winding_resistances(tname)[:2])
+                            pfe_kw = _prop_float('Transformer', tname, '%noloadloss') * sn_mva * 10.0  # % of kVA -> kW
+                            i0_pct = _prop_float('Transformer', tname, '%imag')
+                            tap_side, tap_step, tap_pos = None, 0.0, 0
+                            for side, tap, step in (('hv', hv_tap, hv_step), ('lv', lv_tap, lv_step)):
+                                if abs(tap - 1.0) > 1e-6 and step > 0:
+                                    if tap_side is None:
+                                        tap_side, tap_step, tap_pos = side, step, round(100.0 * (tap - 1.0) / step, 6)
                                     else:
-                                        vkr = float(parsed)
-                                nll = dss.Properties.Value('%noloadloss')
-                                imag = dss.Properties.Value('%imag')
-                                if nll not in (None, ''):
-                                    pfe_kw = float(nll) * sn_mva * 10.0  # % of kVA -> kW
-                                if imag not in (None, ''):
-                                    i0_pct = float(imag)
-                            except (TypeError, ValueError, SyntaxError):
-                                pass
+                                        lv_kv *= tap     # taps on both sides: the second one in the rated voltage
                             vk_percent = math.sqrt(xhl ** 2 + vkr ** 2)
                             
                             try:
@@ -2825,11 +3063,15 @@ def import_opendss():
                             # [name, std_type, hv_bus, lv_bus, sn_mva, vn_hv_kv, vn_lv_kv, vk_percent, vkr_percent, pfe_kw, i0_percent, shift_degree, ..., vector_group]
                             trafo_row = [
                                 tname, "", hv_idx, lv_idx, sn_mva, hv_kv, lv_kv,
-                                vk_percent, vkr, pfe_kw, i0_pct, 0.0,
-                                None, 0, 0, 0, 0.0, 0.0, 0, False, 1, 1.0, True,
+                                vk_percent, vkr, pfe_kw, i0_pct,
+                                0.0,             # shift_degree: the study adds the clock number of the group itself
+                                tap_side, 0, min(-16, tap_pos) if tap_side else 0, max(16, tap_pos) if tap_side else 0,
+                                tap_step, 0.0, tap_pos, False, 1, 1.0, _enabled('Transformer', tname),
                                 vector_group
                             ]
                             trafos.append(trafo_row)
+                    elif num_windings != 3 or not _add_three_windings(tname):
+                        notes.append(f"Transformer '{tname}' with {num_windings} windings is not drawn.")
 
             # Parse spectrum definitions from DSS text for custom spectra
             import re
@@ -2852,13 +3094,19 @@ def import_opendss():
             # Loads
             load_names = dss.Loads.AllNames()
             loads = []
+            few_phases = []
             if load_names:
                 for lname in load_names:
                     dss.Circuit.SetActiveElement(f"Load.{lname}")
                     bus_names_load = dss.CktElement.BusNames()
                     if bus_names_load:
                         bus = bus_names_load[0].split('.')[0]
+                        if not _enabled('Load', lname):
+                            notes.append(f"Load '{lname}' is disabled in the file and is left out.")
+                            continue
                         dss.Loads.Name(lname)
+                        if int(dss.Loads.Phases()) < 3:
+                            few_phases.append(lname)
                         kw = dss.Loads.kW()
                         kvar = dss.Loads.kvar()
                         
@@ -2913,7 +3161,10 @@ def import_opendss():
                         
                         # [name, bus, p_mw, q_mvar, const_z, const_i, sn_mva, scaling, type, spectrum, spectrum_csv, pctSeriesRL, puXharm, XRharm, conn]
                         load_row = [
-                            lname, bus_idx, kw/1000.0, kvar/1000.0, 0.0, 0.0, None, 1.0, "wye",
+                            lname, bus_idx, kw/1000.0, kvar/1000.0,
+                            100.0 if int(dss.Loads.Model()) == 2 else 0.0,    # model 2: constant impedance
+                            100.0 if int(dss.Loads.Model()) == 5 else 0.0,    # model 5: constant current
+                            None, 1.0, "wye",
                             spectrum, spectrum_csv, pct_series_rl, pu_xharm, xr_harm, conn_load
                         ]
                         loads.append(load_row)
@@ -2975,6 +3226,16 @@ def import_opendss():
                         except (TypeError, ValueError, AttributeError):
                             pass
                         
+                        if idx == 0 and s_sc_max < 1e6:
+                            # The file has the source behind this impedance; Load Flow has an ideal one by default
+                            dss.Circuit.SetActiveBus(bus)
+                            here = dss.Bus.SeqVoltages()[1] * math.sqrt(3) / 1000.0
+                            if bus_vn_ll > 0 and pu > 0 and abs(here / bus_vn_ll - pu) > 0.002:
+                                notes.append(
+                                    f"The source has a short-circuit power of {s_sc_max:,.0f} MVA. In OpenDSS its bus is at "
+                                    f"{here / bus_vn_ll:.3f} p.u. instead of {pu:.3f}. To include this, choose External Grid "
+                                    "Model: Voltage behind S\"k max impedance in Load Flow.")
+
                         # First Vsource is typically the external grid (slack bus)
                         if idx == 0:
                             ext_grid_row = [
@@ -2985,12 +3246,22 @@ def import_opendss():
                         else:
                             # Other Vsources as generators
                             # [name, bus, p_mw, vm_pu, sn_mva, min_q_mvar, max_q_mvar, scaling, slack, in_service, slack_weight, type]
-                            gen_row = [vname, bus_idx, 0.0, pu, 100.0, -50.0, 50.0, 1.0, False, True, 0.0, ""]
+                            # The power it supplies and the voltage at its bus as OpenDSS solved them: a source is
+                            # given by the voltage behind its reactance, a generator by what arrives at the bus
+                            dss.Circuit.SetActiveElement(f"Vsource.{vname}")
+                            p_mw = -float(dss.CktElement.TotalPowers()[0]) / 1000.0
+                            dss.Circuit.SetActiveBus(bus)
+                            here = dss.Bus.SeqVoltages()[1] * math.sqrt(3) / 1000.0
+                            vm_pu = here / bus_vn_ll if bus_vn_ll > 0 and here > 0 else pu
+                            sn_mva = _prop_float('Vsource', vname, 'baseMVA', 100.0) or 100.0
+                            gen_row = [vname, bus_idx, p_mw, vm_pu, max(sn_mva, abs(p_mw)), None, None, 1.0, False,
+                                       _enabled('Vsource', vname), 0.0, ""]
                             generators.append(gen_row)
 
             # Reactors (inductors) - these connect buses and are used in filters
             reactor_names = dss.Reactors.AllNames()
             impedances = []
+            shunts = []
             # Read base MVA from OpenDSS circuit for per-unit conversion
             base_mva = 100.0
             try:
@@ -3018,6 +3289,15 @@ def import_opendss():
                         dss.Reactors.Name(rname)
                         r_ohm = dss.Reactors.R()
                         x_ohm = dss.Reactors.X()
+                        if from_bus == to_bus:
+                            # The other end is grounded: a shunt reactor, not an impedance between buses
+                            if from_bus in bus_names:
+                                kv = _prop_float('Reactor', rname, 'kV') or float(buses[bus_names.index(from_bus)][1])
+                                z2 = float(r_ohm) ** 2 + float(x_ohm) ** 2
+                                if z2 > 0:
+                                    shunts.append([bus_names.index(from_bus), rname, kv ** 2 * float(x_ohm) / z2,
+                                                   kv ** 2 * float(r_ohm) / z2, kv, 1, 1, _enabled('Reactor', rname)])
+                            continue
                         
                         try:
                             from_idx = bus_names.index(from_bus)
@@ -3042,7 +3322,6 @@ def import_opendss():
 
             # Capacitors
             cap_names = dss.Capacitors.AllNames()
-            shunts = []
             if cap_names:
                 for cname in cap_names:
                     dss.Circuit.SetActiveElement(f"Capacitor.{cname}")
@@ -3057,9 +3336,36 @@ def import_opendss():
                         except ValueError:
                             continue
                         
+                        if len(bus_names_cap) > 1 and bus_names_cap[1].split('.')[0] not in ('', bus):
+                            notes.append(f"Series capacitor '{cname}' is not drawn.")
+                            continue
                         # [bus, name, q_mvar, p_mw, vn_kv, step, max_step, in_service]
-                        shunt_row = [bus_idx, cname, kvar_val/1000.0, 0.0, 1.0, 1, 1, True]
-                        shunts.append(shunt_row)
+                        # A capacitor supplies reactive power: negative Q in the load convention of a shunt
+                        cap_kv = float(dss.Capacitors.kV() or 0.0) or float(buses[bus_idx][1])
+                        cap_mvar = float(kvar_val) / 1000.0
+                        # OpenDSS does not work out kvar for a capacitor given in microfarad: take what it supplied
+                        dss.Circuit.SetActiveElement(f"Capacitor.{cname}")
+                        supplied = -float(dss.CktElement.TotalPowers()[1]) / 1000.0
+                        dss.Circuit.SetActiveBus(bus)
+                        at_kv = dss.Bus.SeqVoltages()[1] * math.sqrt(3) / 1000.0
+                        if _prop_float('Capacitor', cname, 'Cuf') > 0 and supplied > 0 and at_kv > 0:
+                            cap_kv = float(buses[bus_idx][1]) or cap_kv
+                            cap_mvar = supplied * (cap_kv / at_kv) ** 2
+                        shunts.append([bus_idx, cname, -cap_mvar, 0.0, cap_kv, 1, 1, _enabled('Capacitor', cname)])
+
+            # Generators: machines with fixed P and Q
+            sgens = []
+            for gname in dss.Generators.AllNames() or []:
+                dss.Circuit.SetActiveElement(f"Generator.{gname}")
+                gen_buses = dss.CktElement.BusNames()
+                if not gen_buses or gen_buses[0].split('.')[0] not in bus_names:
+                    continue
+                dss.Generators.Name(gname)
+                gen_kva = _prop_float('Generator', gname, 'kVA')
+                # [name, bus, p_mw, q_mvar, sn_mva, scaling, in_service, type, current_source]
+                sgens.append([gname, bus_names.index(gen_buses[0].split('.')[0]), float(dss.Generators.kW()) / 1000.0,
+                              float(dss.Generators.kvar()) / 1000.0, gen_kva / 1000.0 if gen_kva > 0 else None, 1.0,
+                              _enabled('Generator', gname), 'wye', False])
 
             # PVSystems (OpenDSS-only; mapped to Electrisim PVSystem cells on import)
             pvsystems = []
@@ -3166,131 +3472,12 @@ def import_opendss():
                         soc_percent, min_e_mwh, max_e_mwh, 1.0, in_service, 'BESS',
                     ])
 
-            def _detect_single_phase_model():
-                if re.search(r'New\s+Circuit\.[^\n\r]*\bphases\s*=\s*1\b', dss_text_to_use, re.IGNORECASE):
-                    return True
-                line_names_sp = dss.Lines.AllNames() or []
-                if not line_names_sp:
-                    return False
-                for lname in line_names_sp:
-                    try:
-                        dss.Lines.Name(lname)
-                        if int(dss.Lines.Phases()) != 1:
-                            return False
-                    except (TypeError, ValueError, AttributeError):
-                        return False
-                return True
-
-            def _build_opendss_1ph_import_tables():
-                """Build ElectriSim OpenDSS-only 1ph element tables for canvas import."""
-                bus_vn = {buses[i][0]: float(buses[i][1] or 0) for i in range(len(buses))}
-                hv_bus_names = {name for name, vn in bus_vn.items() if vn >= 1.0}
-                lv_bus_names = {name for name, vn in bus_vn.items() if 0 < vn < 1.0}
-
-                start_bus_idx = ext_grids[0][1] if ext_grids else 0
-                adj = {}
-                line_by_pair = {}
-                for row in lines:
-                    lname, _, f_idx, t_idx, length_km, r_ohm, x_ohm, c_nf = row[:8]
-                    adj.setdefault(f_idx, []).append(t_idx)
-                    line_by_pair[(f_idx, t_idx)] = row
-
-                ordered_hv_nodes = [start_bus_idx]
-                ordered_lines = []
-                cur = start_bus_idx
-                while cur in adj and adj[cur]:
-                    nxt = adj[cur][0]
-                    pair_row = line_by_pair.get((cur, nxt))
-                    if not pair_row:
-                        break
-                    ordered_lines.append(pair_row)
-                    ordered_hv_nodes.append(nxt)
-                    cur = nxt
-
-                line_1ph = []
-                for row in ordered_lines:
-                    lname, _, f_idx, t_idx, length_km, r_ohm, x_ohm, c_nf = row[:8]
-                    line_1ph.append([
-                        lname,
-                        bus_names[f_idx],
-                        bus_names[t_idx],
-                        float(length_km),
-                        float(r_ohm),
-                        float(x_ohm),
-                        float(c_nf),
-                        True,
-                    ])
-
-                trafo_by_hv = {}
-                trafo_1ph = []
-                for row in trafos:
-                    tname = row[0]
-                    hv_idx, lv_idx = row[2], row[3]
-                    sn_kva = float(row[4]) * 1000.0
-                    vn_hv_kv = float(row[5])
-                    vn_lv_kv = float(row[6])
-                    vk_percent = float(row[7])
-                    vkr_percent = float(row[8])
-                    hv_name = bus_names[hv_idx]
-                    lv_name = bus_names[lv_idx]
-                    if hv_name not in hv_bus_names or lv_name not in lv_bus_names:
-                        continue
-                    trafo_by_hv[hv_name] = lv_name
-                    trafo_1ph.append([
-                        tname, hv_name, lv_name, sn_kva, vn_hv_kv, vn_lv_kv,
-                        vk_percent, vkr_percent, True,
-                    ])
-
-                load_1ph = []
-                for row in loads:
-                    lname, bus_idx, p_mw, q_mvar = row[0], row[1], row[2], row[3]
-                    bus_name = bus_names[bus_idx]
-                    if bus_name not in lv_bus_names:
-                        continue
-                    pf = 1.0
-                    if p_mw and abs(float(p_mw)) > 1e-12:
-                        s = math.hypot(float(p_mw), float(q_mvar or 0))
-                        if s > 0:
-                            pf = abs(float(p_mw)) / s
-                    load_1ph.append([
-                        lname,
-                        bus_name,
-                        float(p_mw) * 1000.0,
-                        float(q_mvar or 0) * 1000.0,
-                        bus_vn.get(bus_name, 0.110),
-                        pf,
-                        'wye',
-                        True,
-                    ])
-
-                source_1ph = []
-                for row in ext_grids:
-                    vname, bus_idx, vm_pu, va_degree = row[0], row[1], row[2], row[3]
-                    s_sc_max = row[6] if len(row) > 6 else 1000000.0
-                    source_1ph.append([
-                        vname,
-                        bus_names[bus_idx],
-                        float(vm_pu),
-                        float(va_degree),
-                        float(s_sc_max),
-                        True,
-                    ])
-
-                node_labels = []
-                for idx, bus_idx in enumerate(ordered_hv_nodes):
-                    node_labels.append([bus_names[bus_idx], idx])
-
-                return {
-                    'line_1ph': line_1ph,
-                    'trafo_1ph': trafo_1ph,
-                    'load_1ph': load_1ph,
-                    'source_1ph': source_1ph,
-                    'feeder_nodes': node_labels,
-                    'trafo_by_hv': trafo_by_hv,
-                }
-
-            single_phase = _detect_single_phase_model()
-            opendss_1ph_bundle = _build_opendss_1ph_import_tables() if single_phase else None
+            # a network of single-phase lines and transformers has elements of its own in the editor
+            import opendss_single_phase
+            single_phase_network = opendss_single_phase.read(dss)
+            single_phase = single_phase_network is not None
+            if single_phase:
+                notes[:] = [n for n in notes if 'windings is not drawn' not in n and 'load(s) on one or two phases' not in n] + single_phase_network.pop('notes')
 
             # Control classes are not exposed consistently by all OpenDSSDirect
             # bindings, so retain their authored properties from the DSS source.
@@ -3320,6 +3507,9 @@ def import_opendss():
                 ('kWTarget', '0'), ('%Reserve', '20'), ('Enabled', 'yes')
             ])
 
+            if few_phases and not single_phase:
+                notes.append(f"{len(few_phases)} load(s) on one or two phases are drawn as balanced three-phase loads: "
+                             + ', '.join(few_phases[:6]) + (' …' if len(few_phases) > 6 else '') + '.')
             # Compose structure similar to example_simple.json
             model = {
                 "_object": {
@@ -3377,35 +3567,13 @@ def import_opendss():
                     "regcontrol": {"_object": _json.dumps({"data": regcontrols})},
                     "capcontrol": {"_object": _json.dumps({"data": capcontrols})},
                     "storagecontroller": {"_object": _json.dumps({"data": storagecontrollers})},
-                    "line_1ph": {
-                        "_object": _json.dumps({
-                            "data": opendss_1ph_bundle['line_1ph'] if opendss_1ph_bundle else []
-                        })
-                    },
-                    "trafo_1ph": {
-                        "_object": _json.dumps({
-                            "data": opendss_1ph_bundle['trafo_1ph'] if opendss_1ph_bundle else []
-                        })
-                    },
-                    "load_1ph": {
-                        "_object": _json.dumps({
-                            "data": opendss_1ph_bundle['load_1ph'] if opendss_1ph_bundle else []
-                        })
-                    },
-                    "source_1ph": {
-                        "_object": _json.dumps({
-                            "data": opendss_1ph_bundle['source_1ph'] if opendss_1ph_bundle else []
-                        })
-                    },
-                    "feeder_nodes": {
-                        "_object": _json.dumps({
-                            "data": opendss_1ph_bundle['feeder_nodes'] if opendss_1ph_bundle else []
-                        })
+                    "network_1ph": {
+                        "_object": _json.dumps(single_phase_network)
                     },
                     # Empty tables for elements not yet extracted
-                    "sgen": {"_object": _json.dumps({"data": []})},
+                    "sgen": {"_object": _json.dumps({"data": sgens})},
                     "asymmetric_sgen": {"_object": _json.dumps({"data": []})},
-                    "trafo3w": {"_object": _json.dumps({"data": []})},
+                    "trafo3w": {"_object": _json.dumps({"data": trafos3w})},
                     "asymmetric_load": {"_object": _json.dumps({"data": []})},
                     "ward": {"_object": _json.dumps({"data": []})},
                     "xward": {"_object": _json.dumps({"data": []})},
@@ -3417,7 +3585,13 @@ def import_opendss():
                     },
                     "svc": {"_object": _json.dumps({"data": []})},
                     "tcsc": {"_object": _json.dumps({"data": []})},
-                    "dcline": {"_object": _json.dumps({"data": []})}
+                    "dcline": {"_object": _json.dumps({"data": []})},
+                    # The frequency the network was read at, for the studies of the diagram
+                    "electrisim_import_sidecar": {
+                        "_object": _json.dumps({
+                            "f_hz": float(dss.Solution.Frequency()), "notes": notes,
+                            "rows": {"trafo": [[row[0], {"vector_group": row[23]}] for row in trafos],
+                                     "trafo3w": [[row[0], extra] for row, extra in zip(trafos3w, groups3w)]}})}
                 }
             }
 
