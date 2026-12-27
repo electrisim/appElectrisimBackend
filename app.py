@@ -1469,7 +1469,7 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
