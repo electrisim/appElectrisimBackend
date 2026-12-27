@@ -369,7 +369,7 @@ class _Stability:
                 worst = (off, fast.friendly(network.net, 'bus', b))
         if worst[0] > 0.03:
             self.notes.append(f'The stability study starts from another voltage than the load flow, by {100 * worst[0]:.0f} % at '
-                              f'{worst[1]}: it leaves out three-winding transformers and static generators without a dynamic '
+                              f'{worst[1]}: it leaves out DC lines, asymmetric loads and static generators without a dynamic '
                               'model. Read its result with care.')
         return out
 

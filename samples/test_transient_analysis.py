@@ -59,17 +59,17 @@ def machine_network():
     }
 
 
-def run(data, events, **params):
-    data = {'p': {'typ': 'TransientAnalysisPandaPower Parameters', 'frequency': str(int(F)), 'events': events, 'mode': 'both',
+def run(data, events, key='p', **params):
+    data = {key: {'typ': 'TransientAnalysisPandaPower Parameters', 'frequency': str(int(F)), 'events': events, 'mode': 'both',
                   **params}, **data}
 
     def build():
         net = pp.create_empty_network(f_hz=F)
-        pe.create_other_elements(data, net, 'p', pe.create_busbars(data, net))
+        pe.create_other_elements(data, net, key, pe.create_busbars(data, net))
         return net
 
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        out = json.loads(study.transient_analysis(data, 'p', build))
+        out = json.loads(study.transient_analysis(data, key, build))
     assert 'error' not in out or params.get('expect_error'), out.get('error')
     return out
 
@@ -143,6 +143,21 @@ def test_line_fault_and_trip():
     assert out['stability']['summary']['in_step'], out['stability']['summary']
     print(f'  ok  fault at 30 % of a line, both ends or one end tripped: within {near:.3f} and {one:.3f} p.u.; '
           f"rotor angle up to {before['spread_max_deg']:.0f} degrees")
+
+
+def test_line_fault_with_the_keys_of_the_editor():
+    # the editor numbers the elements ("0", "1", ...); the divided line adds elements with text keys
+    data = {str(i): el for i, el in enumerate(machine_network().values(), start=1)}
+    events = [{'kind': 'fault', 'target': 'ln1', 'position_percent': 50, 'fault_type': 'abcg', 't_ms': 100},
+              {'kind': 'open', 'target': 'ln1', 'side': 'both', 't_ms': 200}]
+    numbered = run(data, events, key='0', mode='slow', tf_s=2)['stability']
+    assert not numbered.get('error') and numbered['summary']['in_step'], numbered.get('error') or numbered['summary']
+    named = run(machine_network(), events, mode='slow', tf_s=2)['stability']
+    a, b = (s['summary']['spread_max_deg'] for s in (numbered, named))
+    assert abs(a - b) < 0.01, (a, b)
+    out = run(data, [{**events[0], 'fault_type': 'ag'}, events[1]], key='0', t_end_ms=300, dt_us=100, tf_s=2)
+    assert not out['stability'].get('error') and out['plots'], out['stability'].get('error')
+    print(f'  ok  fault along a line with numbered elements: rotor angle up to {a:.0f} degrees, as with named ones')
 
 
 def test_generator_trip():

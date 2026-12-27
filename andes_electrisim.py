@@ -460,8 +460,14 @@ def _z_base_ohm(vn_kv: float, sn_mva: float) -> float:
     return (vn_kv ** 2) / sn_mva
 
 
+def _element_order(key: Any):
+    """Numbered keys first, by number, then the text keys: the two cannot be compared with each other."""
+    text = str(key)
+    return (0, int(text), "") if text.isdecimal() else (1, 0, text)
+
+
 def _iter_elements(in_data: Dict[str, Any]):
-    for key in sorted(in_data.keys(), key=lambda k: int(k) if str(k).isdigit() else str(k)):
+    for key in sorted(in_data.keys(), key=_element_order):
         el = in_data[key]
         if not isinstance(el, dict):
             continue
@@ -1319,8 +1325,8 @@ def build_system(
     statcom_map: Dict[str, Dict[str, Any]] = {}
     statcom_count = 0
     held_buses = {b for b in list(ss.PV.bus.v) + list(ss.Slack.bus.v)}
-    # Buses that reach a Slack through the branches ANDES has (three-winding transformers and DC
-    # lines are skipped, so part of a diagram can end up as an island without a reference).
+    # Buses that reach a Slack through the branches ANDES has (DC lines are
+    # skipped, so part of a diagram can end up as an island without a reference).
     adjacency: Dict[Any, set] = {}
     for b1, b2, ub in zip(ss.Line.bus1.v, ss.Line.bus2.v, ss.Line.u.v):
         if ub:
@@ -1363,7 +1369,7 @@ def build_system(
             continue
         if bus not in reach:
             warnings.append(f"STATCOM '{ufname}': its bus is not connected to the External Grid in the dynamic model "
-                            "(three-winding transformers and DC lines are not modelled in ANDES), so the STATCOM "
+                            "(DC lines are not modelled in ANDES), so the STATCOM "
                             "is left out.")
             continue
         n_ssc = len(statcom_map) + 1
