@@ -18,13 +18,14 @@ STEPS = (
     ('ampacity', 'Cable ratings against the highest currents'),
     ('short_circuit', 'Short circuit (IEC 60909)'),
     ('energisation', 'Energisation of an export circuit'),
+    ('rvc', 'Rapid voltage changes by switching and outages'),
     ('grid_strength', 'Strength of the grid'),
     ('stability', 'Fault ride-through'),
     ('availability', 'Reliability of the export system'),
     ('cost', 'Losses, energy and lifetime cost'),
 )
-ALWAYS = ('routes', 'count', 'array', 'options', 'reactive', 'load_flow', 'ampacity', 'energisation', 'grid_strength', 'cost')
-CHECKS = ('harmonics', 'pq', 'uq', 'load_flow', 'ampacity', 'short_circuit', 'energisation', 'grid_strength', 'stability')
+ALWAYS = ('routes', 'count', 'array', 'options', 'reactive', 'load_flow', 'ampacity', 'energisation', 'rvc', 'grid_strength', 'cost')
+CHECKS = ('harmonics', 'pq', 'uq', 'load_flow', 'ampacity', 'short_circuit', 'energisation', 'rvc', 'grid_strength', 'stability')
 
 
 class Report:

@@ -187,7 +187,7 @@ def _load_over_time(raw, wind):
 
 
 FIXED = {'export_kv': (60, 420), 'circuits_per_station': (1, 8), 'transformers_per_circuit': (1, 4), 'trafo_off_mva': (5, 2000), 'trafo_on_mva': (5, 2000),
-         'n_grid': (1, 8), 'reactor_off_mvar': (0, 1000), 'reactor_on_mvar': (0, 1000), 'statcom_mvar': (0, 2000), 'filter_mvar': (0, 2000), 'q_share_pct': (0, 100)}
+         'n_grid': (1, 8), 'reactor_off_mvar': (0, 1000), 'reactor_on_mvar': (0, 1000), 'statcom_mvar': (0, 2000), 'filter_mvar': (0, 2000), 'filter_reactor_mvar': (0, 2000), 'q_share_pct': (0, 100)}
 
 
 def _fixed(raw):
@@ -253,7 +253,8 @@ def clean(raw):
                 raise InputError(f'The points of cable corridor {i} must be [latitude, longitude] pairs.')
             points.append([_number(p[0], 'Latitude', -84, 84), _number(p[1], 'Longitude', -180, 180)])
         corridors.append({'name': str(c.get('name') or f'Corridor {i}')[:80], 'line': line, 'coords': points,
-                          'use': c.get('use') if c.get('use') in ('sea', 'land', 'grid') else 'any'})
+                          'use': c.get('use') if c.get('use') in ('sea', 'land', 'grid') else 'any',
+                          'station': str(c.get('station') or '')[:120]})
     installed = p_mw * len(turbines)
     pq, uq, corners = _requirement(code)
     env = {k: _number(_dict(raw, 'environment').get(k), k.replace('_', ' '), 0.01 if 'temp' not in k else -5, 200, default=v)
@@ -287,6 +288,10 @@ def clean(raw):
         'frt': {'residual_pu': _number(_dict(code, 'frt').get('residual_pu'), 'Residual voltage of the fault', 0, 0.9, default=0),
                 'duration_s': _number(_dict(code, 'frt').get('duration_s'), 'Fault duration (s)', 0.02, 1, default=0.15),
                 'curve': str(_dict(code, 'frt').get('curve') or '0,0\n0.15,0\n1.5,0.85\n3,0.9')[:500]},
+        'rvc': {'limits': _choices(code.get('rvc_limits'), ('p28_infrequent', 'p28_very_infrequent', 'own'), ['p28_infrequent'], 'Limits of the rapid voltage change')[0],
+                'max_pct': _number(code.get('rvc_max_pct'), 'Largest rapid voltage change (%)', 0.5, 20, default=5),
+                'remanence_pu': _number(code.get('rvc_remanence_pu'), 'Remanent flux (pu)', 0, 0.9, default=0.5),
+                'trafo_switching': _choices(code.get('trafo_switching'), ('auto', 'uncontrolled', 'controlled'), ['auto'], 'Switching of the transformers')[0]},
         'step_limit_pct': _number(code.get('voltage_step_pct'), 'Permitted voltage step (%)', 0.5, 10, default=3),
         'harmonic_set': str(code.get('harmonic_set') or 'iec')[:40],
         'array_voltages': _choices(opt.get('array_voltages'), [33.0, 66.0, 132.0], [66.0], 'Array voltage (kV)'),
@@ -313,6 +318,7 @@ def clean(raw):
         'weather': weather,
         'min_grid_circuits': int(_number(opt.get('min_grid_circuits'), 'Smallest number of grid connection circuits', 1, 6, default=1)),
         'filter': _choices(opt.get('harmonic_filter'), ('auto', 'none'), ['auto'], 'Harmonic filter')[0],
+        'filter_compensation': _number(opt.get('filter_compensation_pct'), 'Compensation of the harmonic filter (%)', 0, 120, default=100) / 100,
         'trafo_factors': _choices(opt.get('transformer_factors'), [1.0, 1.25, 1.5, 2.0], [1.0, 1.25, 1.5], 'Transformer rating factor'),
         'array_rating_factor': _number(opt.get('array_rating_factor'), 'Array cable rating factor', 0.3, 1.2, default=0.9),
         'max_per_string': opt.get('max_turbines_per_string'),
@@ -356,14 +362,17 @@ def site_plan(ctx):
     poc, onshore, landfall = at(ctx['poc']), at(ctx['onshore']), at(ctx['landfall'])
     notes, routes = [], []
 
-    def corridor(use):
+    def corridor(use, station, start):
         rows = [c for c in ctx['corridors'] if c['use'] in (use, 'any')]
         polygons = [plane.polygon(c['coords']) for c in rows if not c['line']]
-        lines = [plane.polygon(c['coords']) for c in ctx['corridors'] if c['line'] and c['use'] == use]
-        return polygons, lines[0] if lines else None
+        # every offshore substation has its own line, or shares one that is not tied to another substation
+        rows = [c for c in ctx['corridors'] if c['line'] and c['use'] == use and c['station'] in ('', station)]
+        own = [c for c in rows if c['station']] or rows
+        lines = [plane.polygon(c['coords']) for c in own]
+        return polygons, min(lines, key=lambda p: min(np.hypot(*(p[0] - start)), np.hypot(*(p[-1] - start)))) if lines else None
 
-    def way(a, b, use, name):
-        polygons, line = corridor(use)
+    def way(a, b, use, name, station=''):
+        polygons, line = corridor(use, station, a)
         path, msg = geo.route(a, b, polygons, exclusions, line)
         notes.extend(m for m in msg if m not in notes)
         km = geo.length(path) / 1000.0 * allowance
@@ -400,7 +409,7 @@ def site_plan(ctx):
                 s['sea_km'] = over['sea_km']
                 continue
             before = len(routes)
-            s['sea_km'] = max(way(plane.xy(s['lat'], s['lng']), target, 'sea', f'Submarine cable route {s["name"]}'), 0.05)
+            s['sea_km'] = max(way(plane.xy(s['lat'], s['lng']), target, 'sea', f'Submarine cable route {s["name"]}', s['id']), 0.05)
             station_routes += routes[before:]
             del routes[before:]
         plans.append((stations, station_routes))
@@ -840,7 +849,7 @@ def _cable(c):
 
 def _design(ctx, layout, o):
     return {**{k: o[k] for k in ('array_kv', 'export_kv', 'direct', 'stations', 'n_circuits', 'circuits_per_station', 'transformers_per_circuit',
-                                 'n_grid', 'trafo_off', 'trafo_on', 'reactor_off_mvar', 'reactor_on_mvar', 'statcom_mvar', 'filter_mvar',
+                                 'n_grid', 'trafo_off', 'trafo_on', 'reactor_off_mvar', 'reactor_on_mvar', 'statcom_mvar', 'filter_mvar', 'filter_reactor_mvar',
                                  'charging_mvar', 'circuit_capacity_mw', 'loading_pct')},
             'q_share_pct': 100 * o['q_share'], 'busbars': ctx['busbars'], 'aux': o['aux'], 'trafo_wt': ctx['trafo_wt'], 'grid_km': 0.0 if o['direct'] else ctx['grid_km'],
             'cables': {k: _cable(c) for k, c in o['cables'].items()},
@@ -893,6 +902,8 @@ def quantities(ctx, layout, o):
         rows.append(['Onshore substation', f"STATCOM ±{o['statcom_mvar']:g} Mvar", n, 'pcs'])
     if o['filter_mvar']:
         rows.append(['Onshore substation', f"Harmonic filter {o['filter_mvar']:g} Mvar {kv_g:g} kV", 1, 'pcs'])
+    if o['filter_reactor_mvar']:
+        rows.append(['Onshore substation', f"Shunt reactor of the harmonic filter {o['filter_reactor_mvar']:g} Mvar {kv_g:g} kV", 1, 'pcs'])
     rows.append(['Switchgear', f"Bay {kv_e:g} kV (offshore and onshore)", o['bays']['export'], 'pcs'])
     if o['bays']['grid']:
         rows.append(['Switchgear', f"Bay {kv_g:g} kV", o['bays']['grid'], 'pcs'])
