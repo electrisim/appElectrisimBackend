@@ -9226,7 +9226,7 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                     diagnostic_response["diagnostic"]["diagnostic_traceback"] = traceback.format_exc()
                 
                 # What the network could carry, and what is at its limit there
-                if "converge" in str(e) and not {"no_external_grid", "disconnected_elements", "isolated_buses"} & set(
+                if load_flow_hints.found_no_solution(e) and not {"no_external_grid", "disconnected_elements", "isolated_buses"} & set(
                         diagnostic_response["diagnostic"]):
                     try:
                         hint = load_flow_hints.explain_no_convergence(net, lambda t, i: get_element_ref(net, t, i))

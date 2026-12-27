@@ -26,6 +26,18 @@ _CONSUMERS = ('load', 'asymmetric_load', 'motor')
 _PRODUCERS = ('sgen', 'asymmetric_sgen')
 
 
+def found_no_solution(error):
+    """True when a load flow failed because the solver found no solution, whatever way it ended.
+
+    The last attempt (iwamoto_nr) does not always end with "did not converge": far from any solution its numbers become
+    infinite or the matrix singular, and numpy or scipy stop it with an error of their own.
+    """
+    if isinstance(error, (pp.LoadflowNotConverged, np.linalg.LinAlgError)):
+        return True
+    text = str(error).lower()
+    return any(words in text for words in ('converge', 'singular', 'infs or nans'))
+
+
 def leave_out_lone_buses(net, unsupplied):
     """Switch off the buses of ``unsupplied`` that no element in service is connected to; returns their indices."""
     used = set()
