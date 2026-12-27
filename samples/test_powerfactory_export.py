@@ -359,7 +359,10 @@ def operating_point():
         ok(f'clock number with loop={loop}', {o.nt2ag for o in classes['TypTr2']} == ({0} if loop else {11}), [o.nt2ag for o in classes['TypTr2']])
         back = to_pandapower(classes)
         near(f'voltage with loop={loop}', solve(back).at[1], solve(net).at[1], 1e-6)
-        ok('no-load current is positive, zero sequence is there', classes['TypTr2'][0].curmg == 0.1 and classes['TypTr2'][0].uk0tr == 11)
+        # pandapower_fixes: a negative no-load current supplies reactive power, here sqrt(0.04^2 - 0.02^2) Mvar each
+        ok('charging is a capacitor at each side, zero sequence is there', classes['TypTr2'][0].uk0tr == 11
+           and 0 < classes['TypTr2'][0].curmg < 0.0501 and len(classes['ElmShnt']) == 6)
+        near('charging', sum(c.qcapn for c in classes['ElmShnt']), 3 * (0.04 ** 2 - 0.02 ** 2) ** 0.5, 1e-6)
     f = {'in_service': True}
     # an island: the largest machine is the reference, as in the load flow; a generator without a rating gets one
     data = {

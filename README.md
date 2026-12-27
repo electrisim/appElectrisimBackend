@@ -29,9 +29,11 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | Arc Flash | IEEE 1584-2018 | `arcflash_electrisim.py` |
 | **Stability & Dynamics** | Voltage Stability Margin (P-V curves) | pandapower | `voltage_stability_electrisim.py` |
 | | Motor Starting (steady-state locked rotor and dynamic run-up) | pandapower / ANDES | `motor_starting_electrisim.py` |
-| | Transient Stability (incl. STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
+| | Transient Stability (incl. three-winding transformers, STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
 | | Eigenvalue Analysis | ANDES | `andes_electrisim.py` |
 | | Small-signal screening of a converter plant on a weak grid | CIGRE TB 928 | `small_signal_tb928_electrisim.py` |
+| | Transient analysis: ANDES stability and EMT waveforms from one list of events, coupled | ANDES + own EMTP-type solver | `transient_analysis_electrisim.py` |
+| | EMT part (faults, switching, lightning; ATP-EMTP file of the same circuit) | own EMTP-type solver | `emt_transients_electrisim.py`, `emt_network.py`, `emt_solver.py`, `atp_export.py` |
 | | Grid-Forming STATCOM EMT Test (STATCOM and supercapacitors in the time domain) | own EMT model | `grid_forming_emt_electrisim.py` |
 | **Grid Connection & Power Quality** | Grid Code Compliance P-Q and V-Q (U-Q/Pmax) at the point of connection | pandapower | `grid_code_pq_electrisim.py`, `grid_code_vq_electrisim.py` |
 | | Reactive Power Capability (park controller, plant supervisory controller) | pandapower | `park_q_control.py`, `plant_supervisory_control.py`, `storage_q_capability.py` |
@@ -79,6 +81,9 @@ appElectrisimBackend/
 ├── andes_electrisim.py            # ANDES transient stability and eigenvalues
 ├── *_electrisim.py                # One module per study (see the table above)
 ├── script_guard.py                # Sandbox for uploaded pandapower scripts
+├── pandapower_speed.py            # Same pandapower tables and results, faster: creating elements, preparing load flows
+├── parallel_sweep.py              # Runs the independent parts of a long study in processes of their own
+├── warm_up.py                     # Compiles the solvers when a worker starts (gunicorn.conf.py)
 ├── create_network_from_data.py    # Writes a pandapower .py model from diagram JSON
 ├── samples/
 │   ├── run_all_tests.py           # Runs every smoke test
@@ -208,7 +213,9 @@ The rating is the current at which the hottest conductor reaches its maximum tem
 Each `samples/test_*.py` is a standalone smoke test that exits non-zero on failure.
 
 ```bash
+pip install -r requirements-dev.txt
 python samples/run_all_tests.py                 # run all
+python samples/run_all_tests.py -j 4            # run all, four files at a time
 python samples/run_all_tests.py -k ansi grid    # only files whose name contains a term
 python samples/run_all_tests.py --timeout 900   # per-file timeout in seconds (default 600)
 python samples/test_weak_grid_connection.py     # run one

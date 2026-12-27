@@ -1,0 +1,17 @@
+Clear
+New Circuit.t basekv=110 pu=1.0 phases=3 bus1=hv MVAsc3=5000 MVAsc1=5000
+New Transformer.zz_big phases=3 windings=2 buses=[hv, mv] conns=[wye, delta] kvs=[110, 34.5] kvas=[40000, 40000] xhl=12 %rs=[0.3 0.3] taps=[1.0 1.025] %noloadloss=0.05 %imag=0.2
+New Transformer.aa_small phases=3 windings=2 buses=[mv, lv] conns=[delta, wye] kvs=[34.5, 0.48] kvas=[1500, 1500] xhl=6 %rs=[0.5 0.5] leadlag=lead
+New Transformer.three phases=3 windings=3 buses=[hv, m2, t2] conns=[wye, wye, delta] kvs=[110, 20, 10] kvas=[25000, 20000, 8000] xhl=10 xht=16 xlt=7 %rs=[0.2 0.25 0.3]
+New Line.miles bus1=mv bus2=far r1=0.3 x1=0.6 c1=12 r0=0.6 x0=1.8 c0=6 length=5 units=mi normamps=300
+New Line.kft bus1=m2 bus2=m3 r1=0.05 x1=0.11 c1=3 r0=0.1 x0=0.3 c0=2 length=12 units=kft normamps=250
+New Load.a bus1=far phases=3 kv=34.5 kw=6000 kvar=2000 vminpu=0.7
+New Load.z bus1=lv phases=3 kv=0.48 kw=600 kvar=200 model=2
+New Load.i bus1=m3 phases=3 kv=20 kw=4000 kvar=1500 model=5 vminpu=0.7
+New Load.t bus1=t2 phases=3 kv=10 kw=1500 kvar=500 vminpu=0.7
+New Generator.g bus1=far phases=3 kv=34.5 kw=2500 kvar=400 kva=3000 vminpu=0.7
+New Reactor.sh bus1=mv phases=3 kv=34.5 kvar=1500
+New Capacitor.c bus1=m3 phases=3 kvar=1200 kv=20
+Set voltagebases=[110,34.5,20,10,0.48]
+Calcvoltagebases
+Solve

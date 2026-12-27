@@ -13,7 +13,12 @@ import pandas as pd
 import pandapower as pp
 from pandapower import topology as top
 
-from pandapower_electrisim import _contingency_friendly_name, _json_serialize_default
+from pandapower_electrisim import (
+    _contingency_friendly_name,
+    _electrisim_leave_out_lone_buses,
+    _json_serialize_default,
+    resolve_element_refs,
+)
 
 N11_MAX_CASES = 400
 HEADROOM_SEARCH_MAX_MW = 5000.0
@@ -481,9 +486,10 @@ def site_screening_analysis(net, params: Dict[str, Any]) -> str:
         )
 
         _progress(params, "Checking connectivity…")
-        isolated = top.unsupplied_buses(net)
+        isolated = _electrisim_leave_out_lone_buses(net, top.unsupplied_buses(net))
         if len(isolated) > 0:
-            raise ValueError(f"Isolated buses: {list(isolated)}")
+            names = ', '.join(str(r.get('name')) for r in resolve_element_refs(net, 'bus', isolated)[:10])
+            raise ValueError(f"These buses are not supplied: {names}. Connect them to the rest of the network or take them out of service.")
 
         load_indices = _load_indices_for_ids(net, load_ids)
         if not load_indices:

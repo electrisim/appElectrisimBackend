@@ -173,6 +173,14 @@ def test_resonance_finder():
     print("resonances: one peak found, none on a plain inductive curve")
 
 
+def test_time_modes_are_one_operating_point():
+    """Daily used to give the harmonics of midnight, Yearly and Dutycycle a snapshot without its fallbacks."""
+    snapshot, daily = (run(network(mode=mode)) for mode in ('Snapshot', 'Daily'))
+    for table in ('busbars', 'lines', 'loads'):
+        assert snapshot[table] == daily[table], table
+    print("harmonics belong to one operating point, whatever solution mode is asked for")
+
+
 def main() -> None:
     test_order_ranges()
     test_resonance_finder()
@@ -180,6 +188,7 @@ def main() -> None:
     test_every_bus_and_branch_has_harmonics()
     test_scan_finds_capacitor_resonance()
     test_statcom_needs_operating_point()
+    test_time_modes_are_one_operating_point()
     print("All harmonic scan checks passed.")
 
 

@@ -215,7 +215,7 @@ def arcflash(net, in_data, in_data_full=None):
         return json.dumps({"error": True, "message": not_ready})
 
     # Generators left without short-circuit data would make calc_sc fail (before k: k needs Sn).
-    from pandapower_electrisim import ensure_gen_short_circuit_data
+    from pandapower_electrisim import ensure_gen_short_circuit_data, short_circuit_failure_message
     sc_data_notes = ensure_gen_short_circuit_data(net, in_data_full)
     # Three-phase converter contribution. Ik" wins, then the dialog k, then 1.1.
     apply_converter_short_circuit_k(net, "3ph")
@@ -234,7 +234,8 @@ def arcflash(net, in_data, in_data_full=None):
     except Exception as e:
         return json.dumps({
             "error": True,
-            "message": f"Arc flash needs the short-circuit currents, and their calculation failed: {e}",
+            "message": "Arc flash needs the short-circuit currents, and their calculation failed: "
+                       + short_circuit_failure_message(net, "max", e),
             "exception": str(e),
         })
 

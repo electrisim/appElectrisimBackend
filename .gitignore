@@ -26,6 +26,7 @@ env/
 
 # Logs
 *.log
+*.log.*
 simulation.log
 
 # Jupyter Notebook
