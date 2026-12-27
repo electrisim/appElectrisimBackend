@@ -19,6 +19,8 @@ import math
 
 import numpy as np
 
+import owf_library as lib
+
 SQ3 = math.sqrt(3.0)
 MIN_GRID_KM = 0.05          # below this the onshore substation is the connection point
 STATCOM_X = 0.10
@@ -58,11 +60,11 @@ class Payload:
     def bus(self, name, label, kv, role, **hint):
         return self.add('Bus0', name, label, role, hint, vn_kv=kv, min_vm_pu=0.9, max_vm_pu=1.1)
 
-    def line(self, name, label, a, b, km, cable, role, parallel=1, **hint):
+    def line(self, name, label, a, b, km, cable, role, parallel=1, closed=True, **hint):
         keys = ('r_ohm_per_km', 'x_ohm_per_km', 'c_nf_per_km', 'g_us_per_km', 'max_i_ka', 'r0_ohm_per_km', 'x0_ohm_per_km',
                 'c0_nf_per_km')
         return self.add('Line0', name, label, role, hint, busFrom=a, busTo=b, length_km=round(km, 4), parallel=parallel,
-                        df=1, in_service=True, type='cs', endtemp_degree=250, max_loading_percent=100,
+                        df=1, in_service=closed, type='cs', endtemp_degree=250, max_loading_percent=100,
                         **{k: float(f'{cable[k]:.6g}') for k in keys})
 
     def trafo(self, name, label, hv, lv, data, role, control=None, tap=0, **hint):
@@ -71,8 +73,8 @@ class Payload:
         return self.add('Transformer0', name, label, role, hint, hv_bus=hv, lv_bus=lv, sn_mva=round(data['sn_mva'], 4),
                         vn_hv_kv=data['vn_hv_kv'], vn_lv_kv=data['vn_lv_kv'], vkr_percent=data['vkr_percent'],
                         vk_percent=data['vk_percent'], pfe_kw=round(data['pfe_kw'], 3), i0_percent=data['i0_percent'],
-                        vector_group=data['vector_group'], vk0_percent=data['vk_percent'],
-                        vkr0_percent=data['vkr_percent'], mag0_percent=100, si0_hv_partial=0.9, parallel=1,
+                        vector_group=data['vector_group'], vk0_percent=float(f"{data.get('vk0_percent', data['vk_percent']):.6g}"),
+                        vkr0_percent=float(f"{data.get('vkr0_percent', data['vkr_percent']):.6g}"), mag0_percent=100, si0_hv_partial=0.9, parallel=1,
                         shift_degree=0, tap_side='hv', tap_pos=tap, tap_neutral=0, tap_min=-n, tap_max=n,
                         tap_step_percent=data['tap_step_percent'], tap_step_degree=0, tap_changer_type='Ratio',
                         in_service=True, discrete_tap_control=control is not None, control_side='lv',
@@ -85,7 +87,7 @@ class Payload:
 
     def dict(self):
         """Numbered from 1; parameters of a study go in front as '0'."""
-        order = {'Ext': 0, 'Sta': 1, 'Bus': 2, 'Tra': 3, 'Shu': 4, 'Cap': 5, 'SSC': 6, 'Lin': 7}
+        order = {'Ext': 0, 'Win': 1, 'Bus': 2, 'Tra': 3, 'Shu': 4, 'Cap': 5, 'SSC': 6, 'Loa': 7, 'Lin': 8, 'Swi': 9}
         rows = sorted(self.items, key=lambda e: order[e['typ'][:3]])
         return {str(i): dict(e) for i, e in enumerate(rows, 1)}
 
@@ -98,10 +100,27 @@ TURBINE_DYNAMICS = dict(
 STATCOM_DYNAMICS = dict(dyn_statcom_deadband_percent=15, dyn_statcom_kvp=4, dyn_statcom_kvi=40)
 
 
+def power_curve(turbine, p_mw):
+    """Power over wind speed: cubic between cut-in and rated speed."""
+    a, b, c = (turbine.get('wind') or {}).get('cut_in', 3.0), (turbine.get('wind') or {}).get('rated', 11.0), (turbine.get('wind') or {}).get('cut_out', 25.0)
+    speeds = [a + (b - a) * i / 8 for i in range(9)]
+    rows = [(0.0, 0.0)] + [(v, p_mw * (v ** 3 - a ** 3) / (b ** 3 - a ** 3)) for v in speeds[:-1]] + [(b, p_mw), (c, p_mw), (c + 0.1, 0.0)]
+    return b, [{'v_ms': round(v, 3), 'p_mw': round(p, 5)} for v, p in rows]
+
+
 def turbine_fields(turbine, count, q_share, p_mw=None):
+    """Fields of a Wind Turbine element that stands for `count` turbines at rated wind speed."""
+    p, sn = round(count * turbine['p_mw'] if p_mw is None else p_mw, 5), round(count * turbine['sn_mva'], 5)
+    speed, power = power_curve(turbine, p)
+    limits = [(row['p_mw'] * count / sn, row['q_min_mvar'] * count * q_share / sn, row['q_max_mvar'] * count * q_share / sn) for row in turbine['q_curve']]
+    table = lambda k: json.dumps([[round(r[k], 9) for r in limits]] * 3)
+    ik = turbine['ik_pu'] * sn / (SQ3 * turbine['lv_kv'])
     curve = [{k: round(v * count * (1.0 if k == 'p_mw' else q_share), 5) for k, v in row.items()} for row in turbine['q_curve']]
     return dict(
-        p_mw=round(count * turbine['p_mw'] if p_mw is None else p_mw, 5), q_mvar=0, sn_mva=round(count * turbine['sn_mva'], 5), scaling=1,
+        p_mw=p, wind_speed_ms=speed, wind_power_curve_json=json.dumps(power), wind_curve_approx='linear', q_mvar=0, sn_mva=sn, scaling=1,
+        ikss_3ph_ka=float(f'{ik:.6g}'), ikss_2ph_ka=float(f'{ik:.6g}'), ikss_1ph_ka=float(f'{ik:.6g}'), sc_ref_vn_kv=turbine['lv_kv'], r2_pu=0, x2_pu=0,
+        q_cap_u_json='[0.9, 1.0, 1.1]', q_cap_p_json=json.dumps([round(r[0], 9) for r in limits]), q_cap_qmin_json=table(1), q_cap_qmax_json=table(2),
+        q_cap_voltage_dependent=False, q_cap_scale_min_percent=100, q_cap_scale_max_percent=100, q_setpoint_mode='manual', max_p_mw=p,
         type='wye', k=turbine['ik_pu'], rx=0.1, generator_type='current_source', lrc_pu=1, max_ik_ka=0, kappa=1.5,
         current_source=True, reactive_capability_curve=True, curve_style='straightLineYValues',
         q_capability_curve_json=json.dumps(curve), in_service=True, spectrum='defaultgen', **TURBINE_DYNAMICS)
@@ -130,8 +149,10 @@ def _statcom_bay(pl, n, bus, kv, mvar, hint):
     return low
 
 
-def build(design, full=True, statcoms=True, state=None):
-    """Payload object of the design. state: {'taps': {name: pos}, 'vm': {bus: pu}} of a solved load flow."""
+def build(design, full=True, statcoms=True, state=None, drawing=False):
+    """Payload object of the design. state: {'taps': {name: pos}, 'vm': {bus: pu}} of a solved load flow.
+
+    drawing: with both busbars of a double busbar and their coupler, as the diagram shows them. Electrically it is the same network."""
     d, grid, tb = design, design['grid'], design['turbine']
     taps, vm = (state or {}).get('taps', {}), (state or {}).get('vm', {})
     pl = Payload(d['frequency'])
@@ -197,6 +218,8 @@ def build(design, full=True, statcoms=True, state=None):
             name = f'owf_trafo_offshore_{tag}'
             pl.trafo(name, f'Offshore transformer {tag} {d["trafo_off"]["sn_mva"]:g} MVA {kv_e:g}/{kv_a:g} kV', far, lv, d['trafo_off'],
                      'offshore_trafo', control=1.0, tap=taps.get(name, 0), **hs)
+            if full and d.get('aux'):
+                _auxiliaries(pl, d, tag, lv, hs)
             if full:
                 continue
             m = sec['n_turbines']
@@ -208,11 +231,65 @@ def build(design, full=True, statcoms=True, state=None):
                      'max_i_ka': 10.0, 'r0_ohm_per_km': 3 * max(r, 1e-4), 'x0_ohm_per_km': max(x, 1e-4), 'c0_nf_per_km': cap}, 'array_line', **hs)
             t = {**d['trafo_wt'], 'sn_mva': m * d['trafo_wt']['sn_mva'], 'pfe_kw': m * d['trafo_wt']['pfe_kw']}
             pl.trafo(f'owf_eq_trafo_{tag}', f'Equivalent turbine transformer {tag}', hv, low, t, 'wt_trafo', **hs)
-            pl.add('Static Generator', f'owf_eq_wt_{tag}', f'Equivalent wind turbine {tag}', 'wt', hs, bus=low,
+            pl.add('Wind Turbine', f'owf_eq_wt_{tag}', f'Equivalent wind turbine {tag}', 'wt', hs, bus=low,
                    **turbine_fields(tb, m, d['q_share'], sec['mw']))
     if full:
         _farm(pl, d, section_bus)
+        _interlinks(pl, d, section_bus)
+        if drawing:
+            _double_busbars(pl, d, station)
     return pl
+
+
+def _auxiliaries(pl, d, tag, busbar, hint):
+    """Earthing and auxiliary transformer of an array busbar with its share of the platform's own demand."""
+    t, share = d['aux']['trafo'], d['aux']['load_mw'] / max(1, sum(len(c['sections']) for c in d['circuits'] if c['oss'] == hint['oss']))
+    low = pl.bus(f'owf_aux_bus_{tag}', f'Auxiliary busbar {tag} {t["vn_lv_kv"]:g} kV', t['vn_lv_kv'], 'aux_bus', **hint)
+    pl.trafo(f'owf_aux_trafo_{tag}', f'Earthing and auxiliary transformer {tag} {t["sn_mva"]:g} MVA {t["vn_hv_kv"]:g}/{t["vn_lv_kv"]:g} kV {t["connection"]}', busbar, low, t,
+             'aux_trafo', **hint)
+    pl.add('Load0', f'owf_aux_load_{tag}', f'Auxiliaries {tag}', 'aux_load', hint, bus=low, p_mw=round(share, 5), q_mvar=round(share * math.tan(math.acos(0.9)), 5),
+           const_z_percent=0, const_i_percent=0, sn_mva=0, scaling=1, type='wye', in_service=True, spectrum='defaultload')
+
+
+def _interlinks(pl, d, section_bus):
+    """The cables between the offshore substations, open in normal operation."""
+    link = d.get('interlink')
+    if not link:
+        return
+    first = {}
+    for i, c in enumerate(d['circuits']):
+        first.setdefault(c['oss'], section_bus[i, 0] if link['kind'] == 'array' else f'owf_oss_{i + 1}')
+    for i, p in enumerate(link['links'], 1):
+        pl.line(f'owf_interlink_{i}', f'Interlink OSS {p["a"] + 1} - OSS {p["b"] + 1}, {link["parallel"]} x {link["cable"]["name"]}, normally open', first[p['a']], first[p['b']],
+                p['km'], link['cable'], 'interlink', parallel=link['parallel'], closed=False, index=i - 1)
+
+
+def _double_busbars(pl, d, station):
+    """Splits the busbars that are double into busbar A and B with a closed coupler; the bays are shared between them."""
+    wanted = d.get('busbars') or {}
+    ends = ('bus', 'busFrom', 'busTo', 'hv_bus', 'lv_bus')
+    kinds = {'array_bus': wanted.get('offshore') == 'double', 'onshore_hv_bus': wanted.get('onshore') == 'double',
+             'poc_bus': wanted.get('onshore') == 'double' and station == 'owf_poc'}
+    for item in [x for x in pl.items if x['typ'].startswith('Bus') and kinds.get(pl.hints[x['name']]['role'])]:
+        a, hint = item['name'], pl.hints[item['name']]
+        kv, label = float(item['vn_kv']), item['userFriendlyName']
+        words = label.rsplit(f' {kv:g} kV', 1)
+        named = lambda x: f'{words[0]} {x} {kv:g} kV{words[1]}' if len(words) == 2 else f'{label} {x}'
+        item['userFriendlyName'] = named('A')
+        b = pl.bus(f'{a}_b', named('B'), kv, 'second_bus', **{**{k: v for k, v in hint.items() if k != 'role'}, 'first': a})
+        turn = {}
+        for x in pl.items:
+            role = pl.hints[x['name']]['role']
+            if role in ('grid', 'second_bus', 'filter'):
+                continue
+            for end in ends:
+                if x.get(end) == a:
+                    # every second bay of a kind; a single one stays on A, the auxiliaries go to B
+                    turn[role] = turn.get(role, 1 if role == 'aux_trafo' else 0) + 1
+                    if turn[role] % 2 == 0:
+                        x[end] = b
+        pl.add('Switch0', f'{a}_coupler', f'Bus coupler {words[0][0].lower() + words[0][1:]}', 'coupler', {k: v for k, v in hint.items() if k != 'role'}, bus=a, element=b, et='b', type='CB',
+               closed=True, z_ohm=0)
 
 
 def _farm(pl, d, section_bus):
@@ -233,7 +310,7 @@ def _farm(pl, d, section_bus):
         hv = bus_of[t['id']] = pl.bus(f'owf_wt_hv_{i}', f'{t["name"]} {kv:g} kV', kv, 'wt_hv', **h)
         lv = pl.bus(f'owf_wt_lv_{i}', f'{t["name"]} {tb["lv_kv"]:g} kV', tb['lv_kv'], 'wt_lv', **h)
         pl.trafo(f'owf_wt_trafo_{i}', f'{t["name"]} transformer', hv, lv, d['trafo_wt'], 'wt_trafo', **h)
-        pl.add('Static Generator', f'owf_wt_{i}', t['name'], 'wt', h, bus=lv, **turbine_fields(tb, 1, d['q_share'], t['p_mw']))
+        pl.add('Wind Turbine', f'owf_wt_{i}', t['name'], 'wt', h, bus=lv, **turbine_fields(tb, 1, d['q_share'], t['p_mw']))
     for i, s in enumerate(layout['sections'], 1):
         if s['normally_open']:
             continue
@@ -245,6 +322,10 @@ def _farm(pl, d, section_bus):
 
 
 # ------------------------------------------------------------------------------------------ load flows
+
+def _trafo_key(name):
+    return 'statcom' if 'statcom' in name else 'aux' if 'aux' in name else 'trafo_on' if 'onshore' in name else 'trafo_off' if 'offshore' in name else 'trafo_wt'
+
 
 class Plant:
     """A built network with the turbines, the STATCOMs, the grid voltage and the taps under control.
@@ -329,18 +410,45 @@ class Plant:
         """Highest loading (%) of the export cables, the array cables and the transformers."""
         net = self.net
         lines, trafos = net.res_line.loading_percent, net.res_trafo.loading_percent
+        self.worst = {}
         out = {'export': 0.0, 'sea': 0.0, 'landfall': 0.0, 'land': 0.0, 'statcom': 0.0, 'array': 0.0, 'grid': 0.0, 'trafo_off': 0.0, 'trafo_on': 0.0, 'trafo_wt': 0.0}
         for i, name in net.line.name.items():
+            if name.startswith('owf_interlink'):
+                continue
             key = 'array' if name.startswith('owf_array') else 'grid' if name.startswith('owf_grid') else 'export'
             if not name.startswith('owf_collector'):
-                out[key] = max(out[key], float(lines.at[i]))
-                if key == 'export':
-                    piece = name.split('_')[1]
-                    out[piece] = max(out[piece], float(lines.at[i]))
+                piece = name.split('_')[1] if key == 'export' else key
+                cable = self.cable_of(name)
+                value = float(lines.at[i])
+                if cable is not None:
+                    value, amps, share = self.cable_loading(i, cable)
+                    tag = (piece, self.design['layout']['sections'][int(name.rsplit('_', 1)[1]) - 1]['cable']) if key == 'array' else piece
+                    if value > self.worst.get(tag, (0.0,))[0]:
+                        self.worst[tag] = value, amps, share
+                for k in {key, piece}:
+                    out[k] = max(out[k], value)
         for i, name in net.trafo.name.items():
-            key = 'statcom' if 'statcom' in name else 'trafo_on' if 'onshore' in name else 'trafo_off' if 'offshore' in name else 'trafo_wt'
-            out[key] = max(out[key], float(trafos.at[i]))
+            key = _trafo_key(name)
+            out[key] = max(out.get(key, 0.0), float(trafos.at[i]))
         return out
+
+    def cable_of(self, name):
+        d, parts = self.design, name.split('_')
+        if name.startswith('owf_array_cable'):
+            return d['layout']['cables'][d['layout']['sections'][int(parts[-1]) - 1]['cable']]
+        return d['cables'].get(parts[1]) if parts[1] in ('sea', 'landfall', 'land', 'grid') else None
+
+    def cable_loading(self, i, cable):
+        """(loading in %, current in kA, share of the reactive current squared) at the end of a cable that gets hotter with
+        the load over time: the active current follows the wind, the reactive one is taken as constant."""
+        r, best = self.net.res_line, (0.0, 0.0, 0.0)
+        for end in ('from', 'to'):
+            p, q, amps = (float(r.at[i, f'{k}_{end}_{u}']) for k, u in (('p', 'mw'), ('q', 'mvar'), ('i', 'ka')))
+            share = q * q / (p * p + q * q) if p or q else 0.0
+            value = 100.0 * float(lib.loading(cable, amps, share))
+            if value > best[0]:
+                best = value, amps, share
+        return best
 
     def statcom_need(self, q_target, output, u, q_turbine, share):
         """Injection at the onshore busbars that gives q_target at the connection point."""
@@ -381,14 +489,50 @@ class Plant:
         """MW per group of equipment in the solved load flow."""
         net, out = self.net, {}
         for i, name in net.line.name.items():
+            if name.startswith('owf_interlink'):
+                continue
             key = name.split('_')[1]
             key = {'collector': 'array'}.get(key, key)
             out[key] = out.get(key, 0.0) + float(net.res_line.pl_mw.at[i])
         for i, name in net.trafo.name.items():
-            key = 'statcom' if 'statcom' in name else 'trafo_on' if 'onshore' in name else 'trafo_off' if 'offshore' in name else 'trafo_wt'
+            key = _trafo_key(name)
             out[key] = out.get(key, 0.0) + float(net.res_trafo.pl_mw.at[i])
+        if len(net.load):
+            out['auxiliary'] = float(net.res_load.p_mw.sum())
         out['shunts'] = float(net.res_shunt.p_mw.sum()) if len(net.shunt) else 0.0
         return out
+
+    def line_currents(self):
+        """{cable: (highest current of its ends in kA, loading in % of max_i_ka)} in the solved load flow."""
+        r, net = self.net.res_line, self.net
+        return {name: (float(max(r.i_from_ka.at[i], r.i_to_ka.at[i])), float(r.loading_percent.at[i])) for i, name in net.line.name.items()}
+
+    def along_export(self, circuit):
+        """Current along an export cable from the shore to the sea: [(km, kA)] and the pieces [(name, km, max_i_ka)]."""
+        net, d = self.net, self.design
+        names = {n: i for i, n in net.line.name.items()}
+        w, points, pieces, at = 2 * math.pi * d['frequency'], [], [], 0.0
+        v = i_ph = None
+        for kind in ('land', 'landfall', 'sea'):
+            i = names.get(f'owf_{kind}_{circuit + 1}')
+            if i is None:
+                continue
+            row, r = net.line.loc[i], net.res_line.loc[i]
+            if v is None:
+                v = float(r.vm_from_pu) * d['export_kv'] / SQ3 + 0j
+                i_ph = np.conj((float(r.p_from_mw) + 1j * float(r.q_from_mvar)) / (3 * v))
+            n = max(6, int(math.ceil(row.length_km / 2.0)))
+            z = (row.r_ohm_per_km + 1j * row.x_ohm_per_km) * row.length_km / n
+            y = 1j * w * row.c_nf_per_km * 1e-9 * row.length_km / n
+            points.append((at, abs(i_ph)))
+            for step in range(n):
+                i_ph = i_ph - v * y / 2
+                v = v - i_ph * z
+                i_ph = i_ph - v * y / 2
+                points.append((at + row.length_km * (step + 1) / n, abs(i_ph)))
+            at += float(row.length_km)
+            pieces.append((kind, float(row.length_km), float(row.max_i_ka)))
+        return points, pieces
 
     def state(self):
         net = self.net
