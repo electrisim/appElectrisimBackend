@@ -20,6 +20,9 @@ import contextlib  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 
+import numpy as np  # noqa: E402
+import pandapower as pp  # noqa: E402
+
 LOAD_FLOW = {**base.PANDAPOWER, 'ext_grid_model': 'ideal'}
 
 
@@ -27,6 +30,23 @@ def solve(elements, parameters=LOAD_FLOW):
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
         answer = app.app.test_client().post('/', json={'0': dict(parameters), **copy.deepcopy(elements)})
     return json.loads(answer.get_data(as_text=True))
+
+
+def last_attempt_ends_with(error, elements):
+    """The answer when the last attempt of the load flow (iwamoto_nr) ends with this error: that depends on the solver
+    libraries of the machine."""
+    run = app.pandapower_electrisim.electrisim_runpp
+
+    def stopped(net, *args, **kwargs):
+        if kwargs.get('algorithm') == 'iwamoto_nr':
+            raise error
+        return run(net, *args, **kwargs)
+
+    app.pandapower_electrisim.electrisim_runpp = stopped
+    try:
+        return solve(elements)
+    finally:
+        app.pandapower_electrisim.electrisim_runpp = run
 
 
 def main():
@@ -41,6 +61,16 @@ def main():
     assert hint['elements'][0]['ref']['id'] == 'ld' and '6000 MW' in hint['elements'][0]['text'], hint['elements']
     assert any(e['ref']['id'] == 't' and 'loaded to' in e['text'] for e in hint['elements']), hint['elements']
     assert answer['message'].startswith(hint['title'])
+
+    # The same whichever way the last attempt ends; an error of another kind is not explained as too much load
+    for error in (pp.LoadflowNotConverged('Power Flow iwamoto_nr did not converge after 100 iterations!'),
+                  np.linalg.LinAlgError('Array must not contain infs or NaNs'), np.linalg.LinAlgError('Singular matrix'),
+                  RuntimeError('Factor is exactly singular')):
+        answer = last_attempt_ends_with(error, net)
+        hint = answer['diagnostic'].get('hint')
+        assert hint and 'cannot carry the entered load' in hint['title'] and answer['message'].startswith(hint['title']), (error, answer)
+    answer = last_attempt_ends_with(KeyError('vm_pu'), net)
+    assert answer['error'] and 'hint' not in answer['diagnostic'], answer
 
     # Generation
     net = base.network()
