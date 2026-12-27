@@ -1469,7 +1469,25 @@ def simulation():
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
-                    compressed = gzip.compress(response_data.encode('utf-8'))
+                    compressed = _gzip(response_data.encode('utf-8'))
+                    response = make_response(compressed)
+                    response.headers['Content-Encoding'] = 'gzip'
+                    response.headers['Content-Type'] = 'application/json'
+                    response.headers['Content-Length'] = len(compressed)
+                    return response
+                return response_data
+
+            if "OvervoltageCascadePandaPower" in typ:
+                import overvoltage_cascade_electrisim
+
+                net = pp.create_empty_network(f_hz=_parse_frequency(in_data[x].get('frequency', '50')))
+                Busbars = pandapower_electrisim.create_busbars(in_data, net)
+                pandapower_electrisim.create_other_elements(in_data, net, x, Busbars)
+                response_data = overvoltage_cascade_electrisim.overvoltage_cascade_study(net, in_data[x], in_data)
+
+                accept_encoding = request.headers.get('Accept-Encoding', '')
+                if 'gzip' in accept_encoding and len(response_data) > 1024:
+                    compressed = _gzip(response_data.encode('utf-8'))
                     response = make_response(compressed)
                     response.headers['Content-Encoding'] = 'gzip'
                     response.headers['Content-Type'] = 'application/json'
