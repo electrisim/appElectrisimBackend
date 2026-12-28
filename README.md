@@ -47,7 +47,7 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | Cable Current Rating (ampacity of HV, MV and HVDC cables, single or parallel circuits; buried, in ducts, in air, in troughs or in landfall HDD bores; verified against every CIGRE TB 880 worked example) | IEC 60287-1-1 / 60287-2-1, CIGRE TB 880 | `cable_ampacity_iec60287.py`, `cable_ampacity_tb880_cases.py` |
 | | Grid-Forming STATCOM Sizing (converter rating and supercapacitor bank) | pandapower | `grid_forming_statcom_electrisim.py` |
 | | Array Cable Layout of an offshore wind farm (Map Editor: radial strings, branches or rings; exclusion zones, several substations, cable types, losses; needs Python 3.11 or a separate environment, see the head of `array_cables_electrisim.py`) | [OptiWindNet](https://github.com/DTUWindEnergy/OptiWindNet) (DTU Wind) | `array_cables_electrisim.py`, `array_cables_worker.py` |
-| | Microgrid Design of a commune of Poland (solar farms, battery, heat pumps, wind and biogas sized over 8760 hours; feeders, load flows, outages; investment and price for the customers by legal form) | scipy (HiGHS), pandapower | `microgrid_design_electrisim.py`, `microgrid_energy.py`, `microgrid_economy.py`, `microgrid_network.py` |
+| | Microgrid Design (Beta) of a commune of Poland (solar farms, battery, heat pumps, wind and biogas sized over 8760 hours; feeders, load flows, outages; investment and price for the customers by legal form) | scipy (HiGHS), pandapower | `microgrid_design_electrisim.py`, `microgrid_energy.py`, `microgrid_economy.py`, `microgrid_network.py` |
 | | Data Center Site Screening (MW sweep, headroom, N-1, N-1-1) | pandapower | `data_center_site_screening_electrisim.py` |
 | | Economic Analysis | pandapower | `pandapower_electrisim.py` |
 
