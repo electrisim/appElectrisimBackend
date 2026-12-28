@@ -951,12 +951,14 @@ def _dynamic_start_rebuild(
         tstep = _sf(params.get("tstep"), 0.0)
         ss.TDS.config.tstep = tstep if tstep > 0 else _TDS_STEP_S
         # Power flow
-        ss.PFlow.run()
-        if not ss.PFlow.converged:
+        noted = len(meta["warnings"])
+        converged, problem = andes_electrisim._run_power_flow(ss, meta)
+        warnings.extend(meta["warnings"][noted:])
+        if problem:
             return {
                 "error": True,
-                "message": "ANDES power flow did not converge (required before motor-start TDS).",
-                "exception": "PFlow not converged",
+                "message": problem,
+                "exception": "" if converged else "PFlow not converged",
                 "warnings": warnings,
             }
         if hasattr(ss, "Motor3") and ss.Motor3.n > 0:
@@ -995,6 +997,8 @@ def _dynamic_start_rebuild(
             for i, addr in enumerate(addrs):
                 col = values[:, i] if values.ndim == 2 else values
                 bidx = ss.Bus.idx.v[i]
+                if str(bidx) in (meta.get("star_buses") or ()):
+                    continue            # inside a three-winding transformer, not a bus of the diagram
                 electrisim_name = bus_name_by_idx.get(str(bidx), str(ss.Bus.name.v[i]))
                 # Prefer electrisim id from bus_map reverse via name
                 eid = electrisim_name

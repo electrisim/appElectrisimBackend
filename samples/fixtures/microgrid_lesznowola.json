@@ -1,0 +1,379 @@
+{
+ "typ": "MicrogridDesign",
+ "commune": {
+  "id": 2415879,
+  "name": "Lesznowola",
+  "kind": "rural",
+  "lat": 52.0711,
+  "lng": 20.9128,
+  "residents": 41459
+ },
+ "demand": {
+  "share_pct": 100,
+  "homes": 17811,
+  "kwh_home": 2277,
+  "business_gwh": 56.5,
+  "industry_gwh": 54.7,
+  "public_gwh": 3.7,
+  "cars": 460,
+  "kwh_car": 2500
+ },
+ "heat": {
+  "houses": 12718,
+  "pct": 20,
+  "kwh_heat": 15000,
+  "kind": "air",
+  "flow": "mixed",
+  "buffer_h": 3
+ },
+ "existing": {
+  "roof_mw": 24,
+  "field": [
+   {
+    "name": "Existing solar farm 1",
+    "lat": 52.0847,
+    "lng": 20.9739,
+    "mw": 0.384
+   }
+  ],
+  "other": []
+ },
+ "places": [
+  {
+   "name": "Jabłonowo",
+   "lat": 52.0547,
+   "lng": 20.8591,
+   "home": 60,
+   "work": 268,
+   "houses": 53
+  },
+  {
+   "name": "Łazy",
+   "lat": 52.0819,
+   "lng": 20.8779,
+   "home": 80,
+   "work": 47,
+   "houses": 1064
+  },
+  {
+   "name": "Marysin",
+   "lat": 52.067,
+   "lng": 20.8688,
+   "home": 26,
+   "work": 81,
+   "houses": 225
+  },
+  {
+   "name": "Stara Iwiczna",
+   "lat": 52.0835,
+   "lng": 21.0023,
+   "home": 50,
+   "work": 54,
+   "houses": 355
+  },
+  {
+   "name": "Kolonia Warszawska",
+   "lat": 52.0544,
+   "lng": 20.8775,
+   "home": 53,
+   "work": 49,
+   "houses": 394
+  },
+  {
+   "name": "Mysiadło",
+   "lat": 52.1017,
+   "lng": 21.0182,
+   "home": 35,
+   "work": 61,
+   "houses": 330
+  },
+  {
+   "name": "Mroków",
+   "lat": 52.0437,
+   "lng": 20.8589,
+   "home": 45,
+   "work": 45,
+   "houses": 252
+  },
+  {
+   "name": "Nowa Iwiczna",
+   "lat": 52.0909,
+   "lng": 21.0016,
+   "home": 76,
+   "work": 13,
+   "houses": 1073
+  },
+  {
+   "name": "Lesznowola-Pole",
+   "lat": 52.0978,
+   "lng": 20.9338,
+   "home": 47,
+   "work": 34,
+   "houses": 620
+  },
+  {
+   "name": "Zamienie",
+   "lat": 52.1137,
+   "lng": 20.972,
+   "home": 36,
+   "work": 39,
+   "houses": 589
+  },
+  {
+   "name": "Wola Mrokowska",
+   "lat": 52.0294,
+   "lng": 20.8575,
+   "home": 26,
+   "work": 49,
+   "houses": 474
+  },
+  {
+   "name": "Wilcza Góra",
+   "lat": 52.0735,
+   "lng": 20.9362,
+   "home": 47,
+   "work": 27,
+   "houses": 560
+  },
+  {
+   "name": "Łoziska",
+   "lat": 52.0761,
+   "lng": 20.9903,
+   "home": 53,
+   "work": 20,
+   "houses": 661
+  },
+  {
+   "name": "Kolonia Lesznowola",
+   "lat": 52.0805,
+   "lng": 20.9672,
+   "home": 27,
+   "work": 41,
+   "houses": 119
+  },
+  {
+   "name": "Lesznowola",
+   "lat": 52.089,
+   "lng": 20.9422,
+   "home": 49,
+   "work": 16,
+   "houses": 710
+  },
+  {
+   "name": "Radiostacja",
+   "lat": 52.073,
+   "lng": 20.8837,
+   "home": 25,
+   "work": 37,
+   "houses": 349
+  },
+  {
+   "name": "Wygoda",
+   "lat": 52.0633,
+   "lng": 20.877,
+   "home": 14,
+   "work": 46,
+   "houses": 108
+  },
+  {
+   "name": "Nowa Zgorzała",
+   "lat": 52.0955,
+   "lng": 20.9898,
+   "home": 55,
+   "work": 4,
+   "houses": 1804
+  },
+  {
+   "name": "Wólka Kosowska",
+   "lat": 52.0575,
+   "lng": 20.8401,
+   "home": 32,
+   "work": 24,
+   "houses": 231
+  },
+  {
+   "name": "Stachowo",
+   "lat": 52.0444,
+   "lng": 20.8406,
+   "home": 32,
+   "work": 18,
+   "houses": 331
+  },
+  {
+   "name": "Nowa Wola",
+   "lat": 52.094,
+   "lng": 20.9676,
+   "home": 40,
+   "work": 4,
+   "houses": 716
+  },
+  {
+   "name": "Borowina",
+   "lat": 52.0763,
+   "lng": 20.9599,
+   "home": 33,
+   "work": 9,
+   "houses": 340
+  },
+  {
+   "name": "Warszawianka",
+   "lat": 52.032,
+   "lng": 20.8706,
+   "home": 30,
+   "work": 8,
+   "houses": 348
+  },
+  {
+   "name": "Magdalenka",
+   "lat": 52.0927,
+   "lng": 20.9068,
+   "home": 30,
+   "work": 5,
+   "houses": 941
+  }
+ ],
+ "sites": [
+  {
+   "name": "Solar farm 1",
+   "lat": 52.108,
+   "lng": 20.914,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 2",
+   "lat": 52.1053,
+   "lng": 20.922,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 3",
+   "lat": 52.1053,
+   "lng": 20.938,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 4",
+   "lat": 52.108,
+   "lng": 20.946,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 5",
+   "lat": 52.0573,
+   "lng": 20.826,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 6",
+   "lat": 52.1027,
+   "lng": 20.95,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 7",
+   "lat": 52.0547,
+   "lng": 20.818,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 8",
+   "lat": 52.108,
+   "lng": 20.958,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 9",
+   "lat": 52.0707,
+   "lng": 20.902,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 10",
+   "lat": 52.0867,
+   "lng": 20.962,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 11",
+   "lat": 52.0653,
+   "lng": 20.95,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 12",
+   "lat": 52.0253,
+   "lng": 20.814,
+   "ha": 15
+  },
+  {
+   "name": "Solar farm 13",
+   "lat": 52.0573,
+   "lng": 20.95,
+   "ha": 15
+  }
+ ],
+ "pcc": {
+  "name": "Stacja elektroenergetyczna \"Sękocin\" 110/15kV",
+  "lat": 52.1146,
+  "lng": 20.9004,
+  "kv": 110,
+  "mv_kv": 15
+ },
+ "goal": {
+  "mode": "balance",
+  "own_pct": 70,
+  "limit_mw": "",
+  "trading": false
+ },
+ "options": {
+  "field": true,
+  "field_max": "",
+  "roof": true,
+  "roof_max": 101.1,
+  "battery": true,
+  "wind": false,
+  "wind_max": 20,
+  "biogas": false,
+  "biogas_max": 2
+ },
+ "settlement": "cluster",
+ "economy": {
+  "price_mwh": 567,
+  "margin_mwh": 45,
+  "sell_discount_pct": 10,
+  "existing_mwh": 300,
+  "discount_pct": 6,
+  "grant_pct": 0,
+  "years": 25
+ },
+ "tariff": {
+  "energy_mwh": 498.2,
+  "network_mwh": 337.5,
+  "quality_mwh": 35.8,
+  "res_mwh": 6.4,
+  "chp_mwh": 3.41,
+  "network_month": 11.26,
+  "subscription_month": 4.5,
+  "own_network_mwh": 200,
+  "pcc_mw_month": 14840,
+  "gas_kwh": 0.341,
+  "vat_pct": 23
+ },
+ "costs": {
+  "field_capex": 2500000,
+  "field_opex": 55000,
+  "roof_capex": 3200000,
+  "roof_opex": 45000,
+  "battery_mw_capex": 350000,
+  "battery_mwh_capex": 800000,
+  "wind_capex": 6500000,
+  "wind_opex": 220000,
+  "biogas_capex": 17000000,
+  "biogas_opex": 700000,
+  "biogas_running": 330,
+  "heat_pump": 45000
+ },
+ "outage": {
+  "critical_pct": 30
+ }
+}

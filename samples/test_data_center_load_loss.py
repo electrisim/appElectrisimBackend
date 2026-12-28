@@ -227,6 +227,13 @@ def test_high_voltage_second_stage():
 def test_messages():
     net, _bus = network()
     assert 'None of the chosen' in json.loads(dcl.load_loss_study(net, params(load_ids='x')))['error']
+    # an empty minimum level uses the maximum one, for single-phase faults too (they ended in "nan value")
+    full = study(network()[0], sc_case='min')
+    net.ext_grid['s_sc_max_mva'] = 6000.0
+    net.ext_grid['s_sc_min_mva'] = 0.0
+    out = study(net, sc_case='min')
+    assert out['summary'] == full['summary'], (out['summary'], full['summary'])
+    assert any('no minimum short-circuit power' in n for n in out['notes']), out['notes']
     net.ext_grid['s_sc_max_mva'] = 0.0
     net.ext_grid['s_sc_min_mva'] = 0.0
     assert 'short-circuit power' in json.loads(dcl.load_loss_study(net, params()))['error']

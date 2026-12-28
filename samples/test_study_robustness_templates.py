@@ -104,6 +104,48 @@ def test_contingency_base_case_and_trafo3w():
           f"{summary['cases_with_new_violations']} cases with new ones")
 
 
+def test_contingency_short_form_and_processes():
+    """The short form holds the same violations, and the outages give the same in one process or several."""
+    net = network("study_multivoltage.json")
+    params = dict(CONTINGENCY, element_type="all")
+    limit = pe._CONTINGENCY_PARALLEL_FROM_S
+    try:
+        pe._CONTINGENCY_PARALLEL_FROM_S = 1e9
+        _, full = run(net, params)
+        pe._CONTINGENCY_PARALLEL_FROM_S = 0
+        _, parallel = run(net, params)
+        _, short = run(net, dict(params, compact="true"))
+    finally:
+        pe._CONTINGENCY_PARALLEL_FROM_S = limit
+    assert parallel == full
+    assert short["summary"] == full["summary"] and short["bus"] == full["bus"]
+
+    base = short["summary"]["base_case_violations"]
+    rebuilt = 0
+    for a, b in zip(full["contingency_results"], short["contingency_results"]):
+        assert a["name"] == b["name"] and a["new_violations"] == b["new_violations"]
+        if not a["converged"]:
+            assert a == b
+            continue
+        assert b["violation_count"] == len(a["violations"])
+        changed, gone = b["base"]
+        values = {i: (value, bool(high)) for i, value, high in changed}
+        want = sorted((v["type"], v["element"], round(v["value"], 3 if v["type"] == "voltage" else 1), v["severity"])
+                      for v in a["violations"] if v.get("pre_existing"))
+        got = []
+        for i, v in enumerate(base):
+            if i in gone:
+                continue
+            digits = 3 if v["type"] == "voltage" else 1
+            value, high = values.get(i, (round(v["value"], digits), v["severity"] == "high"))
+            got.append((v["type"], v["element"], value, "high" if high else "medium"))
+        assert sorted(got) == want, (a["name"], got, want)
+        assert b["violations"] == [v for v in a["violations"] if not v.get("pre_existing")]
+        rebuilt += len(got)
+    assert rebuilt > 0
+    print(f"contingency short form OK: {rebuilt} violations of the intact network put together again")
+
+
 def test_contingency_leaves_network_unchanged():
     data = network("study_multivoltage.json")
     net = pp.create_empty_network()
@@ -159,6 +201,33 @@ def test_time_series_reports_failed_steps():
     assert steps_with_rows.isdisjoint(failed), "failed hours must not carry result rows"
     assert len(steps_with_rows) == 24 - len(failed)
     print(f"time series OK: {len(failed)} unsolved hour(s) reported, {len(steps_with_rows)} solved")
+
+
+def test_time_series_in_processes():
+    """The same numbers when stretches of hours are solved at the same time as one after the other."""
+    net = network("study_time_series_basic.json")
+    params = dict(TIME_SERIES, time_steps=200, load_profile="daily", generation_profile="solar")
+    limit = pe._TS_PARALLEL_FROM_S
+    try:
+        pe._TS_PARALLEL_FROM_S = 1e9
+        _, one = run(net, params)
+        pe._TS_PARALLEL_FROM_S = 0
+        _, several = run(net, params)
+    finally:
+        pe._TS_PARALLEL_FROM_S = limit
+    assert not one.get("error"), one
+    assert one["failed_time_steps"] == several["failed_time_steps"]
+    assert [(r["id"], r["time_step"]) for r in one["busbars"]] == [(r["id"], r["time_step"]) for r in several["busbars"]]
+    for table, fields in (("busbars", ("vm_pu", "va_degree", "p_mw")), ("lines", ("loading_percent",)),
+                          ("loads", ("p_mw", "q_mvar"))):
+        for a, b in zip(one[table], several[table]):
+            # hours start from other voltages, so they agree to the solver's tolerance
+            assert all(abs(a[f] - b[f]) < 1e-6 for f in fields), (table, a, b)
+    stats = one["voltage_statistics"]
+    for name, values in stats.items():
+        column = [r["vm_pu"] for r in one["busbars"] if r["name"] == name]
+        assert values["min_vm_pu"] == min(column) and values["max_vm_pu"] == max(column)
+    print(f"time series in processes OK: {len(one['busbars'])} bus rows alike")
 
 
 def test_line_between_dc_buses():
@@ -256,9 +325,11 @@ def test_empty_and_unsupplied_diagrams():
 
 def main() -> None:
     test_contingency_base_case_and_trafo3w()
+    test_contingency_short_form_and_processes()
     test_contingency_leaves_network_unchanged()
     test_statcom_network_in_repeated_studies()
     test_time_series_reports_failed_steps()
+    test_time_series_in_processes()
     test_line_between_dc_buses()
     test_zero_impedance_line_is_named()
     test_minimum_short_circuit_inputs()

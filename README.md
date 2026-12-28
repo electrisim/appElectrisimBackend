@@ -29,9 +29,11 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | Arc Flash | IEEE 1584-2018 | `arcflash_electrisim.py` |
 | **Stability & Dynamics** | Voltage Stability Margin (P-V curves) | pandapower | `voltage_stability_electrisim.py` |
 | | Motor Starting (steady-state locked rotor and dynamic run-up) | pandapower / ANDES | `motor_starting_electrisim.py` |
-| | Transient Stability (incl. STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
+| | Transient Stability (incl. three-winding transformers, STATCOM and data-centre UPS models) | ANDES | `andes_electrisim.py` |
 | | Eigenvalue Analysis | ANDES | `andes_electrisim.py` |
 | | Small-signal screening of a converter plant on a weak grid | CIGRE TB 928 | `small_signal_tb928_electrisim.py` |
+| | Transient analysis: ANDES stability and EMT waveforms from one list of events, coupled | ANDES + own EMTP-type solver | `transient_analysis_electrisim.py` |
+| | EMT part (faults, switching, lightning; ATP-EMTP file of the same circuit) | own EMTP-type solver | `emt_transients_electrisim.py`, `emt_network.py`, `emt_solver.py`, `atp_export.py` |
 | | Grid-Forming STATCOM EMT Test (STATCOM and supercapacitors in the time domain) | own EMT model | `grid_forming_emt_electrisim.py` |
 | **Grid Connection & Power Quality** | Grid Code Compliance P-Q and V-Q (U-Q/Pmax) at the point of connection | pandapower | `grid_code_pq_electrisim.py`, `grid_code_vq_electrisim.py` |
 | | Reactive Power Capability (park controller, plant supervisory controller) | pandapower | `park_q_control.py`, `plant_supervisory_control.py`, `storage_q_capability.py` |
@@ -45,6 +47,7 @@ The studies follow the groups of the **Simulate** menu in the frontend.
 | | Cable Current Rating (ampacity of HV, MV and HVDC cables, single or parallel circuits; buried, in ducts, in air, in troughs or in landfall HDD bores; verified against every CIGRE TB 880 worked example) | IEC 60287-1-1 / 60287-2-1, CIGRE TB 880 | `cable_ampacity_iec60287.py`, `cable_ampacity_tb880_cases.py` |
 | | Grid-Forming STATCOM Sizing (converter rating and supercapacitor bank) | pandapower | `grid_forming_statcom_electrisim.py` |
 | | Array Cable Layout of an offshore wind farm (Map Editor: radial strings, branches or rings; exclusion zones, several substations, cable types, losses; needs Python 3.11 or a separate environment, see the head of `array_cables_electrisim.py`) | [OptiWindNet](https://github.com/DTUWindEnergy/OptiWindNet) (DTU Wind) | `array_cables_electrisim.py`, `array_cables_worker.py` |
+| | Microgrid Design (Beta) of a commune of Poland (solar farms, battery, heat pumps, wind and biogas sized over 8760 hours; feeders, load flows, outages; investment and price for the customers by legal form) | scipy (HiGHS), pandapower | `microgrid_design_electrisim.py`, `microgrid_energy.py`, `microgrid_economy.py`, `microgrid_network.py` |
 | | Data Center Site Screening (MW sweep, headroom, N-1, N-1-1) | pandapower | `data_center_site_screening_electrisim.py` |
 | | Economic Analysis | pandapower | `pandapower_electrisim.py` |
 
@@ -79,7 +82,12 @@ appElectrisimBackend/
 ├── andes_electrisim.py            # ANDES transient stability and eigenvalues
 ├── *_electrisim.py                # One module per study (see the table above)
 ├── script_guard.py                # Sandbox for uploaded pandapower scripts
+├── pandapower_speed.py            # Same pandapower tables and results, faster: creating elements, preparing load flows
+├── parallel_sweep.py              # Runs the independent parts of a long study in processes of their own
+├── warm_up.py                     # Compiles the solvers when a worker starts (gunicorn.conf.py)
 ├── create_network_from_data.py    # Writes a pandapower .py model from diagram JSON
+├── microgrid_climate.npz          # Hourly weather, prices and load curves of Poland, written by tools/update_microgrid_climate.py
+├── tools/                         # Scripts that renew data files; not needed by the server
 ├── samples/
 │   ├── run_all_tests.py           # Runs every smoke test
 │   ├── test_*.py                  # Standalone smoke tests, one per feature
@@ -155,6 +163,15 @@ Full payloads are in [samples/fixtures](samples/fixtures).
 - Long studies (BESS preliminary design, reactive power capability, grid code P-Q / V-Q, data center site screening, harmonic assessment) can stream progress as NDJSON when the frontend asks for it (`"rpc_stream": true`): `progress` and `heartbeat` lines, then one `result`, `error` or `cancelled` line. Closing the stream stops the study.
 - Errors come back as JSON with an `error` field. Results are keyed by element so the frontend can place them on the diagram.
 
+### Microgrid design
+
+The study does not use the diagram. The body is `{"microgrid_design_params": {"typ": "MicrogridDesign", ...}}`: one commune with its places, sites, demand, existing generation, connection point, goal, costs and tariff. [samples/fixtures/microgrid_lesznowola.json](samples/fixtures/microgrid_lesznowola.json) is a complete request, as the frontend makes it for the commune Lesznowola. The answer is an NDJSON stream with `steps`, `step` and `progress` lines and then one `result`, `error` or `cancelled` line.
+
+- `goal.mode` is `balance` (the commune generates as much in a year as it uses), `cost`, `own` (with `own_pct`) or `sizes` (with `sizes`). `limit_mw` is the connection power; without it, it is the highest demand and 5 %.
+- `settlement` is the legal form shown first: `cluster`, `cooperative` or `own`. All three are calculated.
+- `demand.series` takes 8760 measured hourly values in MW instead of the estimate.
+- The weather and price year is replaced with `python tools/update_microgrid_climate.py <year>`.
+
 ### Cable current rating (IEC 60287)
 
 The study does not use the diagram. The body is `{"cable_ampacity_params": {"typ": "CableAmpacityIEC60287", "mode": ...}}`:
@@ -208,7 +225,9 @@ The rating is the current at which the hottest conductor reaches its maximum tem
 Each `samples/test_*.py` is a standalone smoke test that exits non-zero on failure.
 
 ```bash
+pip install -r requirements-dev.txt
 python samples/run_all_tests.py                 # run all
+python samples/run_all_tests.py -j 4            # run all, four files at a time
 python samples/run_all_tests.py -k ansi grid    # only files whose name contains a term
 python samples/run_all_tests.py --timeout 900   # per-file timeout in seconds (default 600)
 python samples/test_weak_grid_connection.py     # run one

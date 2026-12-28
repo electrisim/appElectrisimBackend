@@ -31,6 +31,15 @@ except ImportError:
 
 VALID_ELECTRODE_CONFIGS = ("VCB", "VCBB", "HCB", "VOA", "HOA")
 
+# Lee method in SI units (IEEE 1584-2002): E = 2.142e6 * V * Ibf * t / D^2 gives J/cm2, with V in
+# kV, Ibf in kA, t in s and D in mm. The study reports cal/cm2, so divide by 4.184 J/cal: 5.12e5.
+# Cross-check: NFPA 70E writes the same equation in inches as E = 793 * Ibf * V * t / D^2 in
+# cal/cm2, and 793 * 25.4^2 = 5.12e5.
+J_PER_CAL = 4.184
+LEE_CONSTANT_CAL = 2.142e6 / J_PER_CAL
+# Incident energy at the arc-flash boundary: onset of a second-degree burn on bare skin.
+BOUNDARY_ENERGY_CAL_CM2 = 1.2
+
 
 def _ppe_category(ie_cal: float) -> str:
     """Map incident energy (cal/cm²) to NFPA 70E PPE category label."""
@@ -80,14 +89,13 @@ def _clean(v: Any) -> Any:
 def _ralph_lee(ibf_ka: float, voc_kv: float, working_distance_mm: float, clearing_time_s: float) -> Tuple[float, float]:
     """
     Ralph Lee method for systems above 15 kV.
-    E (cal/cm²) = 2.142e6 * V(kV) * Ibf(kA) * t(s) / D(mm)^2
-    AFB solved for E = 1.2 cal/cm².
+    E (cal/cm²) = 2.142e6 / 4.184 * V(kV) * Ibf(kA) * t(s) / D(mm)^2
+    Returns (E in cal/cm², arc-flash boundary in mm); the boundary is the D where E = 1.2 cal/cm².
     """
     if working_distance_mm <= 0 or clearing_time_s <= 0 or ibf_ka <= 0 or voc_kv <= 0:
         return float("nan"), float("nan")
-    ie = 2.142e6 * voc_kv * ibf_ka * clearing_time_s / (working_distance_mm ** 2)
-    afb = math.sqrt(2.142e6 * voc_kv * ibf_ka * clearing_time_s / 1.2)
-    return ie, afb
+    e_times_d2 = LEE_CONSTANT_CAL * voc_kv * ibf_ka * clearing_time_s
+    return e_times_d2 / working_distance_mm ** 2, math.sqrt(e_times_d2 / BOUNDARY_ENERGY_CAL_CM2)
 
 
 def _ieee1584_bus(
@@ -207,7 +215,7 @@ def arcflash(net, in_data, in_data_full=None):
         return json.dumps({"error": True, "message": not_ready})
 
     # Generators left without short-circuit data would make calc_sc fail (before k: k needs Sn).
-    from pandapower_electrisim import ensure_gen_short_circuit_data
+    from pandapower_electrisim import ensure_gen_short_circuit_data, short_circuit_failure_message
     sc_data_notes = ensure_gen_short_circuit_data(net, in_data_full)
     # Three-phase converter contribution. Ik" wins, then the dialog k, then 1.1.
     apply_converter_short_circuit_k(net, "3ph")
@@ -226,7 +234,8 @@ def arcflash(net, in_data, in_data_full=None):
     except Exception as e:
         return json.dumps({
             "error": True,
-            "message": f"Arc flash needs the short-circuit currents, and their calculation failed: {e}",
+            "message": "Arc flash needs the short-circuit currents, and their calculation failed: "
+                       + short_circuit_failure_message(net, "max", e),
             "exception": str(e),
         })
 

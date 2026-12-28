@@ -411,14 +411,63 @@ def _trafo_tap_voltages(el: Dict[str, Any], vn_hv: float, vn_lv: float) -> Tuple
     return vn_hv, u, shift
 
 
+_SIDES_3W = ("hv", "mv", "lv")
+
+
+def _three_winding_legs(el: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """The three two-winding transformers of the star equivalent, as pandapower's load flow builds them.
+
+    The short-circuit voltages of a three-winding transformer are measured between two windings
+    (hv-mv, mv-lv, hv-lv), each on the smaller of the two ratings. They are converted to the star:
+    each leg joins one winding to an internal bus at the rated voltage of the high-voltage side.
+    Returns, per side, its rating, r and x in per cent of it, the rated voltages at both ends and the tap.
+    The tap changer acts at the terminals: the load flow does not read tap_at_star_point either.
+    """
+    sn = [_sf(el.get(f"sn_{side}_mva"), 0.0) for side in _SIDES_3W]
+    vn = {side: _sf(el.get(f"vn_{side}_kv"), 0.0) for side in _SIDES_3W}
+    if min(sn) <= 0 or min(vn.values()) <= 0:
+        raise ValueError("rated powers and voltages must be greater than zero")
+    pairs = (min(sn[0], sn[1]), min(sn[1], sn[2]), min(sn[0], sn[2]))
+    r_delta, x_delta = [], []
+    for side, base in zip(_SIDES_3W, pairs):
+        vk = _sf(el.get(f"vk_{side}_percent"), 0.0) * sn[0] / base
+        vkr = _sf(el.get(f"vkr_{side}_percent"), 0.0) * sn[0] / base
+        r_delta.append(vkr)
+        x_delta.append(math.sqrt(max(vk ** 2 - vkr ** 2, 0.0)))
+
+    def star(z):
+        return [0.5 * sn[i] / sn[0] * value for i, value in enumerate(
+            (z[0] + z[2] - z[1], z[1] + z[0] - z[2], z[2] + z[1] - z[0]))]
+
+    r_star, x_star = star(r_delta), star(x_delta)
+    tap_side = str(el.get("tap_side") or "hv").strip().lower()
+    legs = {}
+    for i, side in enumerate(_SIDES_3W):
+        tap: Dict[str, Any] = {}
+        if side == tap_side:
+            tap = {key: el.get(key) for key in (
+                "tap_neutral", "tap_pos", "tap_min", "tap_max", "tap_step_percent", "tap_step_degree",
+                "tap_changer_type")}
+            tap["tap_side"] = "hv" if side == "hv" else "lv"
+        legs[side] = {"sn_mva": sn[i], "r_percent": r_star[i], "x_percent": x_star[i],
+                      "vn_hv_kv": vn["hv"], "vn_lv_kv": vn[side], "tap": tap}
+    return legs
+
+
 def _z_base_ohm(vn_kv: float, sn_mva: float) -> float:
     if vn_kv <= 0 or sn_mva <= 0:
         return 1.0
     return (vn_kv ** 2) / sn_mva
 
 
+def _element_order(key: Any):
+    """Numbered keys first, by number, then the text keys: the two cannot be compared with each other."""
+    text = str(key)
+    return (0, int(text), "") if text.isdecimal() else (1, 0, text)
+
+
 def _iter_elements(in_data: Dict[str, Any]):
-    for key in sorted(in_data.keys(), key=lambda k: int(k) if str(k).isdigit() else str(k)):
+    for key in sorted(in_data.keys(), key=_element_order):
         el = in_data[key]
         if not isinstance(el, dict):
             continue
@@ -515,6 +564,27 @@ def _add_data_centre_load(ss: Any, el: Dict[str, Any], n: int, bus: Any, vn: flo
         "recovery_limit_s": recovery_limit,
         "curve": _ride_curve(el.get("dc_ride_through_csv")), "history": [],
     }
+
+
+def _guard_connectivity_check(ss) -> None:
+    """Let the connectivity check of ANDES 1.x take a network in which no two buses are connected.
+
+    It looks for the first bus with a neighbour and, when there is none, runs past the last bus: the study
+    then ended in a bare "index out of range". What it had to find is known in that case: every bus is a
+    part of its own. ANDES 2 does not need this.
+    """
+    check = ss.connectivity
+
+    def connectivity(*args, **kwargs):
+        try:
+            return check(*args, **kwargs)
+        except IndexError:
+            if len(ss.Bus.islanded_buses) < ss.Bus.n:
+                raise
+            ss.Bus.islands = [[i] for i in range(ss.Bus.n)]
+            return None
+
+    ss.connectivity = connectivity
 
 
 def build_system(
@@ -677,6 +747,45 @@ def build_system(
     # All go to ANDES on the bus bases (Vn1, Vn2 = bus kV, Sn = system base), so ANDES does not
     # rescale them. The vector-group shift is left out (phi): it turns the angles behind the
     # transformer but not the voltages or flows; the phase shift of a tap changer is kept.
+    def add_transformer_branch(line_idx, label, bus1, bus2, vb1, vb2, vn_hv, vn_lv, sn_t, r_t, x_t,
+                               shift_deg, u, parallel=1.0, pfe_mw=0.0, sm_mva=0.0):
+        """One two-winding transformer (r_t, x_t in p.u. of sn_t at vn_lv) as an ANDES line with a tap."""
+        tap = (vn_hv / vb1) / (vn_lv / vb2)
+        # Impedance on transformer base → system base on the LV bus
+        scale = sn_base / sn_t * (vn_lv / vb2) ** 2 / parallel
+        r_pu = r_t * scale
+        x_pu = x_t * scale
+        # Magnetising branch, as the load flow's T model
+        y_scale = (vb2 / vn_lv) ** 2 * parallel / sn_base
+        # A negative no-load current (charging of an imported branch) supplies reactive power
+        ym = complex(pfe_mw, math.copysign(math.sqrt(max(sm_mva ** 2 - pfe_mw ** 2, 0.0)), -sm_mva)) * y_scale
+        g_pu = b_pu = 0.0
+        if ym != 0:
+            t_to_pi = 1.0 + complex(r_pu, x_pu) * ym / 4.0
+            z_pi = complex(r_pu, x_pu) * t_to_pi
+            y_pi = ym / t_to_pi
+            r_pu, x_pu = z_pi.real, z_pi.imag
+            g_pu, b_pu = y_pi.real, y_pi.imag
+        ss.add(
+            "Line",
+            idx=line_idx,
+            name=label,
+            bus1=bus1,
+            bus2=bus2,
+            r=r_pu,
+            x=x_pu,
+            b=b_pu,
+            g=g_pu,
+            Vn1=vb1,
+            Vn2=vb2,
+            Sn=sn_base,
+            fn=freq,
+            trans=1,
+            tap=tap,
+            phi=math.radians(shift_deg),
+            u=u,
+        )
+
     for _, el, typ in _iter_elements(in_data):
         if not (
             (typ.startswith("Transformer") or typ.startswith("Two Winding Transformer"))
@@ -701,56 +810,57 @@ def build_system(
         vn_hv = vn_hv if vn_hv > 0 else vb1
         vn_lv = vn_lv if vn_lv > 0 else vb2
         vn_hv, vn_lv, tap_shift_deg = _trafo_tap_voltages(el, vn_hv, vn_lv)
-        parallel = max(_whole_number(el.get("parallel"), 1.0), 1.0)
-        tap = (vn_hv / vb1) / (vn_lv / vb2)
-        # Impedance on transformer base → system base on the LV bus
         z_t = vk / 100.0
         r_t = vkr / 100.0
         x_t = math.sqrt(max(z_t ** 2 - r_t ** 2, 0.0)) if z_t >= r_t else z_t
-        scale = sn_base / sn_t * (vn_lv / vb2) ** 2 / parallel
-        r_pu = r_t * scale
-        x_pu = x_t * scale if x_t > 0 else 0.06 * scale
-        # Magnetising branch, as the load flow's T model
-        pfe_mw = _sf(el.get("pfe_kw"), 0.0) / 1000.0
-        sm_mva = _sf(el.get("i0_percent"), 0.0) / 100.0 * sn_t
-        y_scale = (vb2 / vn_lv) ** 2 * parallel / sn_base
-        ym = complex(pfe_mw, -math.sqrt(max(sm_mva ** 2 - pfe_mw ** 2, 0.0))) * y_scale
-        g_pu = b_pu = 0.0
-        if ym != 0:
-            t_to_pi = 1.0 + complex(r_pu, x_pu) * ym / 4.0
-            z_pi = complex(r_pu, x_pu) * t_to_pi
-            y_pi = ym / t_to_pi
-            r_pu, x_pu = z_pi.real, z_pi.imag
-            g_pu, b_pu = y_pi.real, y_pi.imag
         line_idx = f"Trafo_{name}"
-        u = 1 if _sb(el.get("in_service"), True) else 0
-        ss.add(
-            "Line",
-            idx=line_idx,
-            name=str(el.get("userFriendlyName") or name),
-            bus1=bus1,
-            bus2=bus2,
-            r=r_pu,
-            x=x_pu,
-            b=b_pu,
-            g=g_pu,
-            Vn1=vb1,
-            Vn2=vb2,
-            Sn=sn_base,
-            fn=freq,
-            trans=1,
-            tap=tap,
-            phi=math.radians(tap_shift_deg),
-            u=u,
-        )
+        add_transformer_branch(
+            line_idx, str(el.get("userFriendlyName") or name), bus1, bus2, vb1, vb2, vn_hv, vn_lv,
+            sn_t, r_t, x_t if x_t > 0 else 0.06, tap_shift_deg, 1 if _sb(el.get("in_service"), True) else 0,
+            parallel=max(_whole_number(el.get("parallel"), 1.0), 1.0),
+            pfe_mw=_sf(el.get("pfe_kw"), 0.0) / 1000.0,
+            sm_mva=_sf(el.get("i0_percent"), 0.0) / 100.0 * sn_t)
         line_map[name] = line_idx
 
+    # Three-winding transformers: a star of three two-winding ones around an internal bus, with the losses
+    # on the high-voltage side, as in the load flow. The internal bus is not a bus of the diagram and is
+    # left out of the results.
+    star_buses: List[str] = []
     for _, el, typ in _iter_elements(in_data):
-        if typ.startswith("Three Winding Transformer"):
-            warnings.append(
-                f"Skipped Three Winding Transformer '{el.get('userFriendlyName', el.get('name'))}' "
-                "(simplified mapping not included in MVP)."
-            )
+        if not typ.startswith("Three Winding Transformer"):
+            continue
+        name = el.get("name")
+        label = str(el.get("userFriendlyName") or name)
+        ends = {side: bus_map.get(el.get(f"{side}_bus")) for side in _SIDES_3W}
+        connected = [side for side in _SIDES_3W if ends[side] is not None]
+        if len(connected) < 2:
+            warnings.append(f"Skipped Three Winding Transformer '{label}': fewer than two windings are connected.")
+            continue
+        try:
+            legs = _three_winding_legs(el)
+        except ValueError as e:
+            warnings.append(f"Skipped Three Winding Transformer '{label}': {e}.")
+            continue
+        u = 1 if _sb(el.get("in_service"), True) else 0
+        star = bus_counter
+        bus_counter += 1
+        v_star = bus_vn[ends["hv"]] if ends["hv"] is not None else legs["hv"]["vn_hv_kv"]
+        ss.add("Bus", idx=star, name=f"{label} (star point)", Vn=v_star, u=u, v0=1.0, a0=0.0)
+        star_buses.append(str(star))
+        for side in connected:
+            leg = legs[side]
+            vn_hv, vn_lv, tap_shift_deg = _trafo_tap_voltages(leg["tap"], leg["vn_hv_kv"], leg["vn_lv_kv"])
+            r_t, x_t = leg["r_percent"] / 100.0, leg["x_percent"] / 100.0
+            if abs(complex(r_t, x_t)) < 1e-6:
+                x_t = 1e-6      # a leg of the star may come out at zero, which has no admittance
+            bus, vb = ends[side], bus_vn[ends[side]]
+            hv = side == "hv"
+            add_transformer_branch(
+                f"Trafo3w_{name}_{side}", f"{label} ({side.upper()})",
+                bus if hv else star, star if hv else bus, vb if hv else v_star, v_star if hv else vb,
+                vn_hv, vn_lv, leg["sn_mva"], r_t, x_t, tap_shift_deg, u,
+                pfe_mw=_sf(el.get("pfe_kw"), 0.0) / 1000.0 if hv else 0.0,
+                sm_mva=_sf(el.get("i0_percent"), 0.0) / 100.0 * leg["sn_mva"] if hv else 0.0)
 
     # --- Loads (PQ); data-centre (computational) loads get an IT part behind a UPS ---
     pq_i = 0
@@ -1236,8 +1346,8 @@ def build_system(
     statcom_map: Dict[str, Dict[str, Any]] = {}
     statcom_count = 0
     held_buses = {b for b in list(ss.PV.bus.v) + list(ss.Slack.bus.v)}
-    # Buses that reach a Slack through the branches ANDES has (three-winding transformers and DC
-    # lines are skipped, so part of a diagram can end up as an island without a reference).
+    # Buses that reach a Slack through the branches ANDES has (DC lines are
+    # skipped, so part of a diagram can end up as an island without a reference).
     adjacency: Dict[Any, set] = {}
     for b1, b2, ub in zip(ss.Line.bus1.v, ss.Line.bus2.v, ss.Line.u.v):
         if ub:
@@ -1280,7 +1390,7 @@ def build_system(
             continue
         if bus not in reach:
             warnings.append(f"STATCOM '{ufname}': its bus is not connected to the External Grid in the dynamic model "
-                            "(three-winding transformers and DC lines are not modelled in ANDES), so the STATCOM "
+                            "(DC lines are not modelled in ANDES), so the STATCOM "
                             "is left out.")
             continue
         n_ssc = len(statcom_map) + 1
@@ -1461,6 +1571,19 @@ def build_system(
         else:
             warnings.append(f"Generator trip target '{toggle_gen}' not found; no Toggle applied.")
 
+    # Any number of faults and switchings, put together by transient_analysis_electrisim
+    for n, event in enumerate(params.get("_events") or [], start=1):
+        if event["kind"] == "fault":
+            ss.add("Fault", idx=f"Fault_E{n}", bus=bus_map[event["bus"]], tf=event["t"], tc=event["t_clear"],
+                   xf=max(event["x_pu"], 1e-4), rf=event["r_pu"])
+        elif event["kind"] == "generator":
+            syn = (gen_map.get(event["name"]) or {}).get("syn_idx")
+            if syn:
+                ss.add("Toggle", {"idx": f"Toggle_E{n}", "model": "SynGen", "dev": syn, "t": event["t"]})
+        elif event["name"] in line_map:
+            ss.add("Toggle", {"idx": f"Toggle_E{n}", "model": "Line", "dev": line_map[event["name"]], "t": event["t"]})
+
+    _guard_connectivity_check(ss)
     ss.setup()
 
     meta = {
@@ -1478,6 +1601,7 @@ def build_system(
         "statcom_map": statcom_map,
         "data_centres": data_centres,
         "n_buses": len(bus_name_by_idx),
+        "star_buses": star_buses,
         "grid_sources": grid_sources,
     }
     return ss, meta
@@ -1531,6 +1655,10 @@ def _restore_angles_after_fault(ss: Any) -> None:
     ANDES restores the pre-fault voltages but keeps the angles of the faulted state. A bus that
     sat at zero voltage (downstream of a bolted fault) then starts Newton from a meaningless
     angle and settles on the trivial V = 0 solution, so the network never recovered.
+
+    The same happens at a switching while a fault is still on (a line tripped at one end): the solver
+    started from the low voltages of the fault and stayed at V = 0 on buses that are fed again. Such a
+    switching starts from the voltages before the fault, as the beginning of the fault does.
     """
     fault = getattr(ss, "Fault", None)
     if fault is None or not fault.n:
@@ -1539,18 +1667,35 @@ def _restore_angles_after_fault(ss: Any) -> None:
     apply_fault, clear_fault = fault.tf.callback, fault.tc.callback
 
     def _apply(is_time):
-        if np.any(is_time):
+        if np.any(is_time) and not stored.get("on"):
             stored["a"] = np.array(ss.dae.y[:ss.Bus.n])
+            stored["v"] = np.array(ss.dae.y[ss.Bus.v.a])
+        stored["on"] = stored.get("on", 0) + int(np.sum(is_time))
         return apply_fault(is_time)
 
     def _clear(is_time):
         done = clear_fault(is_time)
+        stored["on"] = max(stored.get("on", 0) - int(np.sum(is_time)), 0)
         if done and "a" in stored and getattr(fault.config, "restore", 1):
             ss.dae.y[:ss.Bus.n] = stored["a"]
         return done
 
     fault.tf.callback = _apply
     fault.tc.callback = _clear
+
+    toggle = getattr(ss, "Toggle", None)
+    if toggle is None or not toggle.n:
+        return
+    switch = toggle.t.callback
+
+    def _switch(is_time):
+        done = switch(is_time)
+        if done and stored.get("on") and "v" in stored:
+            ss.dae.y[:ss.Bus.n] = stored["a"]
+            ss.dae.y[ss.Bus.v.a] = stored["v"]
+        return done
+
+    toggle.t.callback = _switch
 
 
 def _data_centre_stepper(ss: Any, data_centres: List[Dict[str, Any]]):
@@ -1674,6 +1819,118 @@ def _data_centre_results(dc: Dict[str, Any], t: np.ndarray, v: np.ndarray, idx: 
     }
 
 
+def _parts_without_source(ss) -> List[set]:
+    """Connected parts (sets of bus positions) that no External Grid or Generator feeds."""
+    sources = set()
+    for model in ("Slack", "PV"):
+        m = getattr(ss, model, None)
+        if m is not None and m.n:
+            sources |= {int(i) for i, u in zip(ss.Bus.idx2uid(list(m.bus.v)), m.u.v) if u}
+    return [part for part in _connected_parts(ss, ss.Line.u.v if ss.Line.n else []) if not part & sources]
+
+
+def _buses_without_source(ss, meta: Dict[str, Any]) -> List[str]:
+    """Names of the buses that no External Grid or Generator feeds (before the dynamic models take over)."""
+    names, star = list(ss.Bus.name.v), set(meta["star_buses"])
+    dead = [i for part in _parts_without_source(ss) for i in part]
+    return [str(names[i]) for i in sorted(dead) if str(ss.Bus.idx.v[i]) not in star]
+
+
+def _power_flow_problem(ss, meta: Dict[str, Any], converged: bool) -> str:
+    """'' when there is an operating point to start from, otherwise why there is none.
+
+    A part of several buses without a source is refused beforehand, see ``_run_power_flow``. A single bus
+    without a source is left at its start voltage, which is noted as a warning.
+    """
+    dead = _buses_without_source(ss, meta)
+    shown = ", ".join(dead[:6]) + (f" and {len(dead) - 6} more" if len(dead) > 6 else "")
+    if converged and bool(np.all(np.isfinite(np.asarray(ss.dae.y, dtype=float)))):
+        if dead:
+            meta["warnings"].append(f"Not part of the study, because no External Grid or Generator feeds them: {shown}.")
+        return ""
+    if dead:
+        message = (f"No operating point: these buses have no connection to an External Grid or Generator: {shown}. "
+                   "Connect them, or take them out of service.")
+    elif converged:
+        message = "The power flow has no valid solution. Check the impedances and rated voltages of the network."
+    else:
+        message = "Power flow did not converge. Check network data and generator setpoints."
+    skipped = [w for w in meta["warnings"] if w.startswith("Skipped")]
+    if skipped:
+        message += " Elements left out of this study: " + " ".join(skipped[:3])
+    return message
+
+
+def _run_power_flow(ss, meta: Dict[str, Any]) -> Tuple[bool, str]:
+    """Run the power flow: (converged, why there is no operating point or '').
+
+    A part of several buses without a source has no solution, so it is not given to ANDES at all: version 2
+    reports a converged power flow with NaN voltages, and the solver of version 1 can crash the whole process.
+    """
+    if any(len(part) > 1 for part in _parts_without_source(ss)):
+        return False, _power_flow_problem(ss, meta, False)
+    converged = bool(ss.PFlow.run())
+    return converged, _power_flow_problem(ss, meta, converged)
+
+
+def _connected_parts(ss, line_status) -> List[set]:
+    """Buses (positions) of each connected part of the network, for a given status of the lines."""
+    parent = list(range(ss.Bus.n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    if ss.Line.n:
+        ends = zip(ss.Bus.idx2uid(list(ss.Line.bus1.v)), ss.Bus.idx2uid(list(ss.Line.bus2.v)), line_status)
+        for a, b, on in ends:
+            if on:
+                parent[root(int(a))] = root(int(b))
+    parts: Dict[int, set] = {}
+    for i in range(ss.Bus.n):
+        parts.setdefault(root(i), set()).add(i)
+    return list(parts.values())
+
+
+def _cut_off_buses(ss, line_status_before, star_buses=()) -> List[str]:
+    """Names of the buses that a line outage of the run separated from the largest part of the network.
+
+    ANDES 1.9 stopped with an IndexError when a part was left without a reference. ANDES 2 carries on: it
+    holds the voltages of that part at their last value and reports a converged run, so a network that has
+    fallen apart would look perfectly stable.
+    """
+    before = _connected_parts(ss, line_status_before)
+    after = _connected_parts(ss, ss.Line.u.v if ss.Line.n else [])
+    if len(after) <= len(before):
+        return []
+    names = list(ss.Bus.name.v)
+    star = {i for i, b in enumerate(ss.Bus.idx.v) if str(b) in star_buses}
+    cut_off = set()
+    for part in before:
+        pieces = sorted((p for p in after if p <= part), key=len, reverse=True)
+        for piece in pieces[1:]:
+            cut_off |= piece
+    return [str(names[i]) for i in sorted(cut_off - star)]
+
+
+def _island_error(meta: Dict[str, Any], exception: str = "", buses: Optional[List[str]] = None) -> str:
+    where = ""
+    if buses:
+        shown = ", ".join(buses[:5]) + (f" and {len(buses) - 5} more" if len(buses) > 5 else "")
+        where = f"Cut off: {shown}. "
+    return json.dumps({
+        "error": True,
+        "message": "The line outage or generator trip splits the network into an island "
+                   "that ANDES cannot simulate (no slack/reference in that part). " + where +
+                   "Choose an element whose outage keeps the network connected.",
+        "exception": exception,
+        "defaults_applied": meta["defaults_applied"],
+        "warnings": meta["warnings"],
+    })
+
+
 def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
     """Run power flow + time-domain simulation; return JSON string."""
     try:
@@ -1693,11 +1950,11 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         except Exception:
             pass
 
-        pf_ok = bool(ss.PFlow.run())
-        if not pf_ok:
+        pf_ok, problem = _run_power_flow(ss, meta)
+        if problem:
             return json.dumps({
                 "error": True,
-                "message": "Power flow did not converge. Check network data and generator setpoints.",
+                "message": problem,
                 "defaults_applied": meta["defaults_applied"],
                 "warnings": meta["warnings"],
             })
@@ -1716,22 +1973,18 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         if data_centres:
             ss.TDS.callpert = _data_centre_stepper(ss, data_centres)
 
+        line_status = [float(u) for u in ss.Line.u.v] if ss.Line.n else []
         try:
             tds_ok = bool(ss.TDS.run())
         except IndexError:
             # ANDES re-checks connectivity at each switching event and fails with a bare
             # IndexError when a Toggle leaves part of the network without a slack bus.
-            if params.get("toggle_line") or params.get("line_outage") or params.get("toggle_gen")                     or params.get("generator_trip"):
-                return json.dumps({
-                    "error": True,
-                    "message": "The line outage or generator trip splits the network into an island "
-                               "that ANDES cannot simulate (no slack/reference in that part). "
-                               "Choose an element whose outage keeps the network connected.",
-                    "exception": traceback.format_exc(),
-                    "defaults_applied": meta["defaults_applied"],
-                    "warnings": meta["warnings"],
-                })
+            if params.get("_events") or params.get("toggle_line") or params.get("line_outage") or params.get("toggle_gen")                     or params.get("generator_trip"):
+                return _island_error(meta, traceback.format_exc(), _cut_off_buses(ss, line_status, meta["star_buses"]))
             raise
+        cut_off = _cut_off_buses(ss, line_status, meta["star_buses"])
+        if cut_off:
+            return _island_error(meta, buses=cut_off)
         # A run that stopped early (e.g. the system went unstable) still has the series up to
         # that point; they are returned with converged=False so the user can see what happened.
         if not tds_has_output(ss):
@@ -1758,6 +2011,8 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
                 f"The simulation stopped at {t[-1]:.2f} s of {tf:g} s because the solver could not "
                 f"continue.{fault_note} The curves show the response up to that point."
             )
+        if callable(params.get("_on_finished")):  # the EMT part of a transient analysis reads the states
+            params["_on_finished"](ss, meta, t)
         max_pts = int(_sf(params.get("max_points"), 800))
         t_ds = _downsample(t, max_pts)
         # indices for downsample of series
@@ -1807,6 +2062,8 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
                 col = values[:, i] if values.ndim == 2 else values
                 col = col[idx]
                 bidx = ss.Bus.idx.v[i]
+                if str(bidx) in meta["star_buses"]:
+                    continue
                 bus_v.append({
                     "id": str(bidx),
                     "name": meta["bus_name_by_idx"].get(str(bidx), str(ss.Bus.name.v[i])),
@@ -2044,11 +2301,11 @@ def run_eig(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         eig_params["line_outage"] = ""
 
         ss, meta = build_system(in_data, eig_params)
-        pf_ok = bool(ss.PFlow.run())
-        if not pf_ok:
+        pf_ok, problem = _run_power_flow(ss, meta)
+        if problem:
             return json.dumps({
                 "error": True,
-                "message": "Power flow did not converge. Check network data and generator setpoints.",
+                "message": problem,
                 "defaults_applied": meta["defaults_applied"],
                 "warnings": meta["warnings"],
             })

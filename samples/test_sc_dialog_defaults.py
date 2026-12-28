@@ -129,7 +129,9 @@ def main() -> None:
     max_rows = [c for c in poi["coordination"] if c["case"] == "max"]
     assert max_rows and all(not c.get("error") and c["ikss_ka"] > 0 for c in max_rows), max_rows
     min_rows = [c for c in poi["coordination"] if c["case"] == "min"]
-    assert all("s_sc_min_mva" in (c.get("error") or "") for c in min_rows), min_rows
+    # The same words as the short circuit study: the grid and the field as the dialog names them
+    assert min_rows and all("minimum short-circuit power" in (c.get("error") or "") and "'Grid'" in c["error"]
+                            for c in min_rows), min_rows
     print("POI coordination with generator defaults OK")
     print("short circuit with dialog defaults OK")
 

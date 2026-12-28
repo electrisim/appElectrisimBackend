@@ -129,7 +129,7 @@ def test_sizing_for_a_data_centre():
     assert frt["rating_ok"] is False and out["statcom"]["rating_ok"] is False
     assert out["statcom"]["required_rating_mva"] >= frt["iq_total_mva"] - 0.1
     items = [row["item"] for row in out["checklist"]]
-    assert items[:4] == ["FRT 1", "FRT 2", "FRT 3", "Energy storage"], items
+    assert items[:4] == ["Reactive current", "Converter current", "Load ride-through", "Energy storage"], items
     # the STATCOM already carries the reactive power of the load before the dip
     assert 50.0 < frt["iq_pre_mva"] < 75.0, frt["iq_pre_mva"]
     # a shallower dip with 1.2 p.u. short-time current fits: (63 + 0.3 * 306) / 1.2 < 150
