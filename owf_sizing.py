@@ -589,6 +589,9 @@ def _step(mvar, step=5.0):
 
 def price_option(ctx, layout, o):
     """Investment by group, and life-cycle cost, in k EUR. Uses the yearly losses and lost energy stored in o."""
+    if o.get('hvdc'):
+        import owf_hvdc
+        return owf_hvdc.price(ctx, layout, o)
     costs, eco, grid = ctx['costs'], ctx['eco'], ctx['grid']
     n, nk = o['n_circuits'], o['n_circuits'] * o['transformers_per_circuit']
     cable = o['cables']
@@ -653,6 +656,9 @@ def plant_q_curve(turbine):
 
 def to_design(ctx, layout, option, q_share=1.0):
     """The dictionary owf_network.build() works with."""
+    if option.get('hvdc'):
+        import owf_hvdc
+        return owf_hvdc.to_design(ctx, layout, option)
     chosen = option['interlink'] and option['interlink']['design']
     link = chosen and {'kind': chosen['kind'], 'cable': chosen['data'], 'parallel': chosen['parallel'], 'links': option['interlink']['links']}
     return {'frequency': ctx['frequency'], 'aux': option['aux'], 'interlink': link, 'busbars': ctx['busbars'], 'grid': ctx['grid'], 'grid_km': 0.0 if option['direct'] else ctx['grid_km'],

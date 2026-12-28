@@ -106,7 +106,7 @@ class Dgs:
 
 class Export:
     def __init__(self, net, names=None, coordinates=None, project='Electrisim', solved=None):
-        self.solved = solved or {}          # of the load flow: {'sgen': {row: (P, Q)}, 'gen': {row: (P, Q)}, 'ssc': {row: Q}}
+        self.solved = solved or {}          # of the load flow: {'sgen': {row: (P, Q)}, 'gen': {row: (P, Q)}, 'vsc': {row: (P, Q)}, 'ssc': {row: Q}}
         self.net, self.names, self.where = net, names or {}, coordinates or {}
         self.dgs, self.notes, self.counts, self.types = Dgs(), [], {}, {}
         self.f = float(net.f_hz)
@@ -591,11 +591,31 @@ class Export:
                 self.static_generator(d, power, 0.0, abs(p) or 1.0, f'{label} {end}', bus, None, vm, on=_on(d))
             self.count('DC links')
             self.note(f'DC link "{label}" is exported as two static generators with its power at both ends.')
-        for table, word in (('bus_dc', 'DC busbars'), ('line_dc', 'DC cables'), ('load_dc', 'DC loads'), ('source_dc', 'DC sources'), ('vsc', 'converters (VSC)'),
+        self.converters()
+        for table, word in (('bus_dc', 'DC busbars'), ('line_dc', 'DC cables'), ('load_dc', 'DC loads'), ('source_dc', 'DC sources'),
                             ('b2b_vsc', 'back-to-back converters'), ('bi_vsc', 'bipolar converters'), ('tcsc', 'TCSCs')):
             n = len(self.rows(table))
-            if n:
+            if n and not (table in ('bus_dc', 'line_dc') and len(self.rows('vsc'))):
                 self.note(f'NOT in the file: {n} {word}. Add them in PowerFactory; the load flows will differ until then.')
+
+    def converters(self):
+        """A converter (VSC) is what the AC network sees of it: the grid it forms, or a generator with the power of the load flow."""
+        rows = self.rows('vsc')
+        for i, d in rows:
+            label = self.label(d)
+            p, q = (self.solved.get('vsc') or {}).get(int(i), (0.0, 0.0))            # taken from the AC network
+            s, vm = max(math.hypot(p, q), 1.0), _get(d, 'control_value_ac', 1.0)
+            if str(d['control_mode_ac']) == 'slack':
+                e = self.element('ElmXnet', d, {'snss(r)': 1.1 * s, 'rntxn(r)': 0.1, 'z2tz1(r)': 1.0, 'snssmin(r)': 1.1 * s, 'rntxnmin(r)': 0.1, 'z2tz1min(r)': 1.0,
+                                                'bustp(a:2)': 'SL', 'usetp(r)': vm, 'phiini(r)': 0.0, 'outserv(i)': int(not _on(d))}, 'Converter', label)
+                self.connect(e, [d['bus']], label)
+                self.note(f'Converter "{label}" forms the grid at its busbar: it is an external grid in the file, with 1.1 times its power as short-circuit power. Enter the data of the manufacturer.')
+            else:
+                self.static_generator(d, -p, -q, s, label, d['bus'], None, vm if str(d['control_mode_ac']) == 'vm_pu' else None, on=_on(d))
+            self.count('converters (VSC)')
+        if len(rows):
+            self.note('Converters (VSC) are in the file with the power they exchange with the AC network, so both AC sides have the load flow of Electrisim. '
+                      f'The DC side is not in the file: {len(self.rows("bus_dc"))} DC busbars and {len(self.rows("line_dc"))} DC cables.')
 
     def run(self, payload):
         self.buses()
@@ -699,7 +719,7 @@ def export(params, in_data):
         solved, solved_buses = build_network(elements, frequency)
         if solve(solved, elements, solved_buses):
             flows = {t: {int(i): (float(r.p_mw), float(r.q_mvar)) for i, r in solved[f'res_{t}'].iterrows() if math.isfinite(r.p_mw) and math.isfinite(r.q_mvar)}
-                     for t in ('sgen', 'gen')}
+                     for t in ('sgen', 'gen', 'vsc') if len(solved[f'res_{t}'])}
             kinds = getattr(solved, '_electrisim_ssc_info', None) or {}
             flows['ssc'] = {int(i): -float(r.q_mvar) for i, r in solved.res_ssc.iterrows() if (kinds.get(int(i)) or {}).get('model') == 'supervised' and math.isfinite(r.q_mvar)}
         else:

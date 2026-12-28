@@ -172,6 +172,11 @@ def pq_capability(ctx, layout, o, cancelled=None):
     c = res['curves'].get('1.0000') or next(iter(res['curves'].values()))
     scale = (res.get('pmax_pcc_mw') or pn) / pn
     rows = [(p, lo, hi) for p, lo, hi in ctx['pq']]
+    pairs = {side: [(p, q) for p, q in zip(c[f'p_{side}_mw'], c[f'q_{side}_mvar']) if p is not None and q is not None] for side in ('max', 'min')}
+    without = sorted({p for side in ('max', 'min') for p, q in zip(c['p_dispatch_mw'], c[f'q_{side}_mvar']) if q is None})
+    if without:             # e.g. a converter or transformer that is too small for the power
+        return {'status': 'fail', 'text': f'P-Q requirement not met: no operating point was found with {" and ".join(f"{p:.0f}" for p in without)} MW from the turbines. '
+                                          'A converter, transformer or cable is too small, or the voltage is outside its limits.'}
     margins = _margins(c['p_max_mw'], c['q_max_mvar'], c['p_min_mw'], c['q_min_mvar'],
                        [p * pn * scale for p, _, _ in rows], [lo * pn for _, lo, _ in rows], [hi * pn for _, _, hi in rows])
     return _capability_result('P-Q', margins, {
@@ -385,14 +390,18 @@ def fault_ride_through(ctx, layout, o):
     t = np.array(out['time'])
     series = {b['name']: np.array(b['values'], float) for b in out['bus_voltage']}
     label = {'poc': next((k for k in series if k.startswith('Connection point')), None)}
-    onshore = next((k for k in series if k.startswith('Onshore substation') and 'circuit 1' in k), None)
-    turbine = next((k for k in series if k.startswith('Equivalent turbine 1a') and f'{ctx["turbine"]["lv_kv"]:g} kV' in k), None)
-    show = {'Connection point': label['poc'], 'Onshore substation, circuit 1': onshore, 'Turbine terminals': turbine}
+    if o.get('hvdc'):
+        converters = [k for k in series if k.startswith('Onshore converter')]
+        show = {'Connection point': label['poc'], 'Converter on land': converters[0] if converters else None}
+    else:
+        onshore = next((k for k in series if k.startswith('Onshore substation') and 'circuit 1' in k), None)
+        turbine = next((k for k in series if k.startswith('Equivalent turbine 1a') and f'{ctx["turbine"]["lv_kv"]:g} kV' in k), None)
+        show = {'Connection point': label['poc'], 'Onshore substation, circuit 1': onshore, 'Turbine terminals': turbine}
     v = series[label['poc']]
     after = t > t0 + length + 1.0
     recovered = bool(len(v[after])) and v[after].min() >= 0.9 and v[after].max() <= 1.1
     back = next((float(x - t0 - length) for x, y in zip(t, v) if x > t0 + length and y >= 0.9), None)
-    terminals = [s for k, s in series.items() if k.startswith('Equivalent turbine') and f'{ctx["turbine"]["lv_kv"]:g} kV' in k]
+    terminals = [series[k] for k in converters] if o.get('hvdc') else [s for k, s in series.items() if k.startswith('Equivalent turbine') and f'{ctx["turbine"]["lv_kv"]:g} kV' in k]
     steady = all(s[after].min() >= 0.9 and s[after].max() <= 1.15 for s in terminals) if after.any() else False
     late = t > t0 + length + 0.04           # the first cycles after clearing are beyond a positive-sequence model
     peak = max((float(x[late].max()) for x in terminals), default=None) if late.any() else None
@@ -402,7 +411,7 @@ def fault_ride_through(ctx, layout, o):
     text = (f'Three-phase fault at the connection point for {1000 * length:.0f} ms, {100 * residual:.0f} % residual voltage, at minimum short-circuit power: '
             + (f'the voltage is back above 0.9 pu {1000 * back:.0f} ms after clearing and stays within 0.9 to 1.1 pu.' if ok and back is not None else
                'the voltages do not return to a steady state within the limits.' if out['converged'] else 'the simulation stopped before its end.')
-            + (f' Highest voltage at the turbines from 40 ms after clearing {peak:.2f} pu. This model gives {first:.2f} pu in the first cycles, which it cannot represent well: confirm it with an EMT study.' if peak else '')
+            + (f' Highest voltage at the {"converter" if o.get("hvdc") else "turbines"} from 40 ms after clearing {peak:.2f} pu. This model gives {first:.2f} pu in the first cycles, which it cannot represent well: confirm it with an EMT study.' if peak else '')
             + ' Generic converter models (REGCA1, REECA1); repeat with the manufacturers\' models.')
     return {'status': 'pass' if ok else 'fail' if out['converged'] else 'review', 'text': text, 'time': t.tolist(), 'fault': [t0, t0 + length],
             'series': [{'name': k, 'values': series[n].tolist()} for k, n in show.items() if n], 'peak_pu': peak, 'recovery_ms': None if back is None else 1000 * back,
@@ -425,6 +434,10 @@ def _harmonic_sources(ctx, o):
             ['Impedance of the grid', {'sector': 'sector between the smallest and largest short-circuit power', 'tso': 'impedance loci of the TSO', 'none': 'short-circuit power only'}[h['locus_type']]],
             ['Summation of the turbines', {'iec': 'IEC 61000-3-6 summation law', 'coherent': 'arithmetic sum', 'vector': 'vector sum'}[h['aggregation']]]]
     own = {'background': h['background_type'] in ('values', 'none'), 'turbine spectrum': 'wtg_spectrum' in h}
+    if o.get('hvdc'):
+        rows[1:3] = [['Harmonic currents of the converter on land', entered('statcom_spectrum') or 'generic modular multilevel converter'], ['Converter model', presets.STATCOM_MODELS[h['statcom_model']]['label']]]
+        own = {'background': own['background'], 'converter spectrum': 'statcom_spectrum' in h}
+        return rows, own
     if o['statcom_mvar']:
         rows[3:3] = [['Harmonic currents of the STATCOMs', entered('statcom_spectrum') or 'generic modular multilevel converter'], ['Converter model of the STATCOMs', presets.STATCOM_MODELS[h['statcom_model']]['label']]]
         own['STATCOM spectrum'] = 'statcom_spectrum' in h
@@ -439,7 +452,12 @@ def harmonics(ctx, layout, o, cancelled=None):
               'scan_step_hz': 10, **ctx['harmonic']}
     if o['direct']:
         params['filter_at_poc'] = True
-    data = {'0': params, **build(design, full=False).dict()}
+    elements = build(design, full=False).dict()
+    if o.get('hvdc'):                       # the source is a modular multilevel converter: the model of the STATCOMs, with the rating of the converter
+        import owf_hvdc
+        elements = owf_hvdc.as_mmc(design, elements)
+        params.update(owf_hvdc.harmonic_parameters())
+    data = {'0': params, **elements}
     out = study.harmonic_assessment_study(data, '0')
     out = json.loads(out) if isinstance(out, str) else out
     if out.get('error') or 'summary' not in out:
@@ -477,6 +495,9 @@ def harmonics(ctx, layout, o, cancelled=None):
 def availability(ctx, layout, o, say, stopped):
     """Design availability of the export system with the study Offshore Wind Export Availability: failure rates and repair
     times of every device, and a load flow with each of them out of service."""
+    if o.get('hvdc'):
+        import owf_hvdc_checks
+        return owf_hvdc_checks.availability(ctx, layout, o, say, stopped)
     import export_availability_electrisim as study
     rel, w = ctx['reliability'], ctx['weather']
     design = sizing.to_design(ctx, layout, o, o['q_share'])
@@ -513,7 +534,7 @@ def availability(ctx, layout, o, say, stopped):
 
 NAMES = {'pq': 'P-Q capability', 'uq': 'U-Q capability', 'load_flow': 'load flow', 'ampacity': 'cable and transformer loading',
          'short_circuit': 'short circuit', 'energisation': 'energising an export circuit', 'rvc': 'rapid voltage change', 'grid_strength': 'grid strength',
-         'stability': 'fault ride-through', 'harmonics': 'harmonics', 'availability': 'export availability'}
+         'stability': 'fault ride-through', 'harmonics': 'harmonics', 'dc_link': 'HVDC link', 'availability': 'export availability'}
 
 
 def _short(result):
@@ -553,7 +574,7 @@ def _with_reactor(ctx, layout, o, first, guarded, say, stopped):
         if same:
             break
         o['filter_reactor_mvar'] = filter_reactor(ctx, o['filter_mvar'])
-        if sizing.size_reactive(ctx, layout, o, stopped) is None:
+        if _size(ctx, layout, o, stopped) is None:
             return None
     head = first['text'].split(' Proposed filter: ')[0]
     generic = first['text'].find(' Generic data: ')
@@ -564,11 +585,21 @@ def _with_reactor(ctx, layout, o, first, guarded, say, stopped):
     return out
 
 
+def _size(ctx, layout, o, stopped):
+    """Reactive power again after a change: STATCOMs and reactors, or the converter of an HVDC link."""
+    if o.get('hvdc'):
+        import owf_hvdc
+        return owf_hvdc.size_converter(ctx, layout, o, stopped)
+    return sizing.size_reactive(ctx, layout, o, stopped)
+
+
 def verify(ctx, layout, o, say, stopped, last=True):
     """All checks in turn. Adds the harmonic filter to the design and enlarges the STATCOMs where a study asks for it.
 
     last: no other option follows. Otherwise cables that are too small end the checks at once (DesignError)."""
-    want, out = ctx['checks'], {}
+    want, out, dc = ctx['checks'], {}, None
+    if o.get('hvdc'):
+        import owf_hvdc_checks as dc
 
     def guarded(what, call, *args):
         try:
@@ -593,7 +624,7 @@ def verify(ctx, layout, o, say, stopped, last=True):
             o['filter_mvar'] = float(found['mvar'])
             o['filter_reactor_mvar'] = filter_reactor(ctx, o['filter_mvar'])
             say(f'Harmonic filter of {o["filter_mvar"]:g} Mvar added with a shunt reactor of {o["filter_reactor_mvar"]:g} Mvar: sizing the compensation again')
-            if sizing.size_reactive(ctx, layout, o, stopped) is None:
+            if _size(ctx, layout, o, stopped) is None:
                 return None
             again = _with_reactor(ctx, layout, o, harmonic, guarded, say, stopped) if o['filter_reactor_mvar'] else harmonic
             if again is None:
@@ -607,7 +638,7 @@ def verify(ctx, layout, o, say, stopped, last=True):
                    f'Harmonic filter of {o["filter_mvar"]:g} Mvar: ' + ('every order within the limits.' if not left else f'orders {", ".join(map(str, left[:8]))} remain above a limit.'), harmonic['status'])
     if not last and not ctx['fixed']:
         say('First check of the cable ratings, before the long studies')
-        early = guarded('Cable ratings (IEC 60287)', ampacity)
+        early = guarded('Cable ratings (IEC 60287)', dc.ampacity if dc else ampacity)
         if early['status'] == 'fail':
             raise sizing.DesignError(early['text'])
     for round_ in range(MAX_ROUNDS):
@@ -620,7 +651,7 @@ def verify(ctx, layout, o, say, stopped, last=True):
                 out[key] = guarded(f'The {name} capability study', call)
                 say.finish(key, _short(out[key]), out[key]['status'])
                 results.append(out[key])
-        if ctx['fixed'] or round_ == MAX_ROUNDS - 1 or not raise_compensation(o, results):
+        if ctx['fixed'] or round_ == MAX_ROUNDS - 1 or not (dc.raise_converter(ctx, o, results) if dc else raise_compensation(o, results)):
             break
     sizing.price_option(ctx, layout, o)
     steps = [('load_flow', 'Load flow of the full network', load_flow), ('ampacity', 'Cable ratings (IEC 60287)', ampacity)]
@@ -629,6 +660,9 @@ def verify(ctx, layout, o, say, stopped, last=True):
     steps += [('energisation', 'Energisation of an export circuit', energisation), ('rvc', 'Rapid voltage changes by switching and outages', rapid_voltage_change), ('grid_strength', 'Strength of the grid', grid_strength)]
     if want['stability']:
         steps.append(('stability', 'Fault ride-through', fault_ride_through))
+    if dc:                                  # an HVDC link: other checks for the parts that differ
+        own = {'load_flow': dc.load_flow, 'ampacity': dc.ampacity, 'short_circuit': dc.short_circuit}
+        steps = [(key, name, own.get(key, call)) for key, name, call in steps if key != 'energisation'] + [('dc_link', 'HVDC link and largest loss of power', dc.dc_link)]
     for key, name, call in steps:
         if stopped():
             return None

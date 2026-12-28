@@ -2,6 +2,7 @@
 """Offshore wind farm design (owf_design_electrisim.py): input checks, site geometry, equipment data, sizing and complete designs.
 
 Run: python samples/test_owf_design.py [part ...]     parts: input geometry library rvc dynamic interlink split count cancel small again ring direct sites us60 two
+                                                     links hvdc hvdc_again hvdc_compare bipole
 Without arguments: the fast parts and 'small'. The complete designs need OptiWindNet (see array_cables_electrisim.worker_python)
 and are skipped without it; each takes one to three minutes, so run them side by side.
 """
@@ -20,6 +21,7 @@ import cable_ampacity_iec60287 as amp  # noqa: E402
 import cable_dynamic_rating as dyn  # noqa: E402
 import owf_design_electrisim as owf  # noqa: E402
 import owf_geometry as geo  # noqa: E402
+import owf_hvdc as hvdc  # noqa: E402
 import owf_interlinks as interlinks  # noqa: E402
 import owf_library as lib  # noqa: E402
 from owf_site import request  # noqa: E402
@@ -347,6 +349,8 @@ def drawn_network(name, out):
     p = -float(net.res_ext_grid.p_mw.sum())
     check(f'{name}: load flow of the diagram', abs(p - out['network']['operating_point']['p_mw']) < 0.2, f'{p:.2f} MW')
     loading = dict(zip(net.line.name, net.res_line.loading_percent))
+    if len(net.get('line_dc', ())):
+        loading.update(zip(net.line_dc.name, net.res_line_dc.loading_percent))
     rows = out['cable_loading']['rows']
     worst = max(abs(loading[r['name']] - r['loading_pct']) for r in rows)
     check(f'{name}: loading of every cable as in the diagram', worst < 0.3 and all(r['worst_pct'] >= r['loading_pct'] - 1e-6 for r in rows), f'{len(rows)} cables, {worst:.3f} %')
@@ -487,8 +491,135 @@ def part_rvc():
     check('rvc: reactor of the filter in steps of 5 Mvar', __import__('owf_checks').filter_reactor({'filter_compensation': 1.0}, 158) == 160 and __import__('owf_checks').filter_reactor({'filter_compensation': 0.0}, 158) == 0)
 
 
+def part_links():
+    """HVDC without a run: the rating of a DC cable by hand, the number of platforms, the request."""
+    ctx = owf.clean(request(24))
+    env = lib.env_key(ctx['env'])
+    c = hvdc.dc_cable(320, 'aluminium', 3000, env, 'sea')
+    layers, d, t123 = hvdc._study(320, 'aluminium', 3000)[1]['layers'], None, 0.0
+    outer = hvdc._study(320, 'aluminium', 3000)[2]
+    d = hvdc._study(320, 'aluminium', 3000)[1]['conductor']['d_mm']
+    for x in layers + [{'d_out': outer + 1.0, 'rho': 6.0}, {'d_out': outer + 11.0}, {'d_out': outer + 19.0, 'rho': 6.0}]:
+        t123 += x.get('rho', 0.0) / (2 * math.pi) * math.log(x['d_out'] / d)
+        d = x['d_out']
+    # two equal cables side by side, touching: IEC 60287-2-1, 4.2.4.2.2
+    t4 = c['rho'] / math.pi * (math.log(4000 * c['depth_m'] / d) - 0.451)
+    r = c['r_ohm_per_km'] / 1000
+    rise = (1000 * c['steady_i_ka']) ** 2 * r * (t123 + t4)
+    check('links: rating of a DC cable by hand', abs(rise / (c['theta_c'] - c['ambient_c']) - 1) < 0.05, f'{rise:.1f} K by hand, {c["theta_c"] - c["ambient_c"]:.1f} K')
+    amps = lambda *a: hvdc.dc_cable(a[0], a[1], a[2], env, *a[3:])['max_i_ka']
+    check('links: rating against metal, section, voltage and a second link', amps(320, 'copper', 2000) > amps(320, 'aluminium', 2000) and amps(320, 'copper', 2500) > amps(320, 'copper', 2000)
+          and amps(525, 'copper', 2000) < amps(320, 'copper', 2000) and amps(320, 'copper', 2000, 'land', 2) < amps(320, 'copper', 2000, 'land'))
+
+    def platforms(n, **options):
+        x = owf.clean(request(n, options={'technology': 'hvdc', **options}))
+        return [hvdc.platforms_needed(x, kv) for kv in (320, 525)]
+    check('links: converter platforms', platforms(67) == [1, 1] and platforms(120) == [2, 1] and platforms(150) == [2, 2], str([platforms(n) for n in (67, 120, 150)]))
+    check('links: largest loss of power', platforms(120, dc_max_loss_mw=900) == [2, 1] and platforms(120, dc_max_link_mw=1000) == [2, 2])
+    check('links: AC is the default', ctx['technology'] == 'ac' and owf.clean(request(24, options={'technology': 'compare'}))['technology'] == 'compare')
+    refuses('unknown export technology', lambda q: q.setdefault('options', {}).update(technology='gas'), 'technology')
+    refuses('unknown DC voltage', lambda q: q.setdefault('options', {}).update(technology='hvdc', dc_voltages=[400]), '320')
+    curve = hvdc.converter_curve(1100, 1000)
+    check('links: converter within its rating', all(math.hypot(p['p_mw'], p['q_max_mvar']) <= 1100.001 and p['q_max_mvar'] <= 550.001 for p in curve) and abs(curve[-1]['q_max_mvar'] - math.sqrt(1100 ** 2 - 1000 ** 2)) < 0.01)
+
+
+def dc_design(name, raw, **expected):
+    """A complete HVDC design: every requirement met, the parts of the result agree, and the network of the diagram gives the same load flow."""
+    out = design_only(name, raw)
+    if not out:
+        return None
+    json.dumps(out, allow_nan=False)
+    checks, d, h = out['checks'], out['design'], out['design']['hvdc']
+    want = [k for k in REQUIRED if raw.get('checks', {}).get(k, True)] + ['rvc', 'dc_link']
+    check(f'{name}: requirements', all(checks[k]['status'] in ('pass', 'review' if k == 'dc_link' else 'pass') for k in want) and not any(v['status'] == 'fail' for v in checks.values()),
+          ', '.join(f'{k} {v["status"]}' for k, v in checks.items()))
+    installed, delivered = out['summary']['installed_mw'], checks['load_flow']['p_poc_mw']
+    check(f'{name}: delivered power', 0.93 * installed < delivered < 0.98 * installed, f'{delivered:.1f} of {installed:g} MW')
+    check(f'{name}: a pole for every circuit, with its link', d['n_circuits'] == h['links'] * h['poles'] and sorted((c['link'], c['pole']) for c in d['circuits']) == [(i + 1, p + 1) for i in range(h['links']) for p in range(h['poles'])])
+    check(f'{name}: cost adds up, without STATCOMs and compensation of cables', abs(sum(out['capex'].values()) - out['capex_total']) < 0.001 * out['capex_total'] and not {'statcoms', 'reactors'} & {k for k, v in out['capex'].items() if v},
+          f'{out["capex_total"] / 1000:.0f} MEUR')
+    loss = checks['load_flow'] and out['energy']['losses_pct']
+    check(f'{name}: losses', 2.5 < loss < 6, f'{loss:.2f} %')
+    kinds = [e['typ'].rstrip('0123456789') for e in out['network']['elements'].values()]
+    check(f'{name}: converters and DC busbars are drawn', kinds.count('VSC') == 2 * d['n_circuits'] and kinds.count('DC Bus') >= 2 * d['n_circuits'] and 'External Grid' in kinds)
+    drawn_network(name, out)
+    for key, value in expected.items():
+        check(f'{name}: {key} {value}', {**d, **h}.get(key) == value, str({**d, **h}.get(key)))
+    return out
+
+
+def part_hvdc():
+    """400 MW over a symmetrical monopole, with all studies."""
+    out = dc_design('hvdc', request(27, shore_km=70, options={'technology': 'hvdc'}, checks={'availability': True}), dc_kv=320, links=1, poles=1)
+    if not out:
+        return
+    c = out['checks']
+    check('hvdc: the converter gives the reactive power', out['design']['statcom_mvar'] == 0 and out['design']['hvdc']['converter_mva'] >= math.hypot(1, 0.33) * 0.95 * out['summary']['installed_mw'], str(out['design']['hvdc']['converter_mva']))
+    check('hvdc: harmonics and reliability of the link', {'harmonics', 'availability'} <= set(c) and 90 < c['availability']['availability_pct'] < 100, c['availability']['text'][:150])
+    check('hvdc: loss of the link is among the voltage changes', any('Trip of the HVDC link' in r['event'] for r in c['rvc']['rows']))
+
+
+def again_request(raw, first, change=None, studies=()):
+    d, h = first['design'], first['design']['hvdc']
+    size = lambda k: d['cables'][k] and {x: d['cables'][k][x] for x in ('material', 'area_mm2')}
+    fixed = {'dc_kv': h['dc_kv'], 'converter_mva': h['converter_mva'], 'trafo_off_mva': d['trafo_off']['sn_mva'], 'trafo_on_mva': d['trafo_on']['sn_mva'], 'n_grid': d['n_grid'],
+             **{k: d[k] for k in ('transformers_per_circuit', 'filter_mvar', 'filter_reactor_mvar')}, **{k: size(k) for k in ('sea', 'landfall', 'land', 'grid')}, **(change or {})}
+    return {**raw, 'layout': first['layout'], 'fixed': fixed, 'checks': {k: k in studies for k in ('pq', 'uq', 'short_circuit', 'stability', 'harmonics', 'availability')}}
+
+
+def part_hvdc_again():
+    """Two substations with a cable route each on the map; HVDC needs one platform, placed by the design. The recalculation keeps its cable route."""
+    raw = request(24, shore_km=60, options={'technology': 'hvdc'}, checks={k: False for k in ('pq', 'uq', 'short_circuit', 'stability', 'harmonics', 'availability')})
+    s = raw['site']
+    lat, lng = s['landfall']['lat'], s['landfall']['lng']
+    s['substations'] = [{'id': f'oss{i}', 'name': f'OSS {i + 1}', 'lat': s['turbines'][0]['lat'] - 0.02, 'lng': lng + x} for i, x in enumerate((-0.05, 0.05))]
+    s['corridors'] = [{'name': f'Route {i + 1}', 'kind': 'line', 'use': 'sea', 'station': o['id'], 'coords': [[o['lat'], o['lng']], [lat + 0.25, lng + 0.25 + 0.01 * i], [lat, lng]]} for i, o in enumerate(s['substations'])]
+    first = dc_design('hvdc again', raw)
+    if not first:
+        return
+    platform = first['layout']['stations'][0]
+    straight = geo.length(np.array([geo.Plane([(platform['lat'], platform['lng'])]).xy(*p) for p in ((platform['lat'], platform['lng']), (lat, lng))])) / 1000
+    check('hvdc again: the platform of the design uses the route on the map', platform['id'] == 'owf_platform_1' and platform['sea_km'] > 1.1 * straight, f'{platform["sea_km"]:.1f} km, straight {straight:.1f} km')
+    check('hvdc again: name of the route', any(r['name'].endswith('Converter platform 1') for r in first['routes']))
+    same = owf.owf_design_study(again_request(raw, first))
+    check('hvdc again: unchanged design has the same cable, load flow and cost', not same.get('error') and abs(same['layout']['stations'][0]['sea_km'] - platform['sea_km']) < 0.01 and
+          abs(same['checks']['load_flow']['p_poc_mw'] - first['checks']['load_flow']['p_poc_mw']) < 0.01 and abs(same['economics']['lcc'] - first['economics']['lcc']) < 1, same.get('error', ''))
+    small = owf.owf_design_study(again_request(raw, first, {'converter_mva': 300, 'trafo_on_mva': 300}, ('pq',)))
+    check('hvdc again: a small converter fails the P-Q requirement', not small.get('error') and small['checks']['pq']['status'] == 'fail' and small['checks']['load_flow']['status'] == 'fail', small.get('error') or small['checks']['pq']['text'][:160])
+    other = owf.owf_design_study(again_request(raw, first, {'sea': {'material': 'copper', 'area_mm2': 1500}}))
+    check('hvdc again: a section that does not exist is refused', '1500 mm²' in other.get('error', ''), other.get('error', ''))
+
+
+def part_hvdc_compare():
+    """AC against HVDC on one site: the AC side is the design that AC alone gives."""
+    off = {k: False for k in ('pq', 'uq', 'short_circuit', 'stability', 'harmonics', 'availability')}
+    both = design_only('compare', request(24, shore_km=60, options={'technology': 'compare'}, checks=off))
+    alone = both and design_only('AC alone', request(24, shore_km=60, checks=off))
+    if not alone:
+        return
+    t = both['technology']
+    rows = {r['technology']: r for r in t['rows']}
+    check('compare: both technologies', set(rows) == {'ac', 'hvdc'} and both['design']['technology'] == min(rows, key=lambda k: rows[k]['lcc']), t['text'])
+    check('compare: AC as without HVDC', 'technology' not in alone or not alone['technology'], '')
+    same = lambda r: (round(r['economics']['lcc'], 3), r['design']['cables'], r['design']['statcom_mvar'], r['design']['reactor_on_mvar'], r['checks']['load_flow']['p_poc_mw'])
+    check('compare: the AC design is the one without HVDC', both['design']['technology'] == 'ac' and same(both) == same(alone), f'{both["economics"]["lcc"]:.0f} and {alone["economics"]["lcc"]:.0f}')
+    # the table has the options before the studies correct them
+    check('compare: cost in the table', abs(rows['ac']['lcc'] / alone['economics']['lcc'] - 1) < 0.02, f'{rows["ac"]["lcc"]:.0f}')
+    ac, dc = ([p[k] for p in t['curve'] if p[k]] for k in ('ac', 'hvdc'))
+    check('compare: cost grows with the length, AC faster', ac == sorted(ac) and dc == sorted(dc) and ac[-1] / ac[0] > dc[-1] / dc[0])
+    check('compare: HVDC becomes cheaper at some length', 60 < (t['break_even_km'] or 0) < 275, str(t['break_even_km']))
+
+
+def part_bipole():
+    """1.8 GW: one bipole instead of two monopoles; after a failure of one pole the other goes on."""
+    raw = request(120, shore_km=110, options={'technology': 'hvdc', 'dc_voltages': [525]}, checks={'pq': False, 'uq': False, 'stability': False, 'harmonics': False})
+    out = dc_design('bipole', raw, dc_kv=525, links=1, poles=2, returns=1)
+    if out:
+        check('bipole: one outage takes half of the power', 'review' == out['checks']['dc_link']['status'] and any('trip of' in r['event'].lower() and '900 MW' in r['event'] for r in out['checks']['rvc']['rows']), out['checks']['dc_link']['text'][:160])
+
+
 PARTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith('part_')}
-FAST = ('input', 'geometry', 'library', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'cancel', 'small', 'again')
+FAST = ('input', 'geometry', 'library', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'links', 'cancel', 'small', 'again')
 
 if __name__ == '__main__':
     for part in sys.argv[1:] or FAST:

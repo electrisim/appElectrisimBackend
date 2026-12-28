@@ -388,6 +388,28 @@ def operating_point():
     ok('steps of the load flow', pfx._positions(net, solved) and net.shunt.step.at[0] == 0)
 
 
+def hvdc_link():
+    """An offshore grid behind an HVDC link: the converters are in the file as the AC networks see them."""
+    on = {'in_service': 'true'}
+    data = {str(i): e for i, e in enumerate([
+        dict(typ='Bus0', name='sea', id='sea', vn_kv=66, userFriendlyName='Platform'), dict(typ='Bus1', name='shore', id='shore', vn_kv=400, userFriendlyName='Shore'),
+        dict(typ='DC Bus0', name='dc1', id='dc1', vn_kv=640, userFriendlyName='DC sea', **on), dict(typ='DC Bus1', name='dc2', id='dc2', vn_kv=640, userFriendlyName='DC shore', **on),
+        dict(typ='External Grid0', name='grid', id='grid', bus='shore', vm_pu=1.0, va_degree=0, s_sc_max_mva=20000, s_sc_min_mva=8000, rx_max=0.1, rx_min=0.1, x0x_max=1, r0x0_max=0.1, userFriendlyName='Grid', **on),
+        dict(typ='Static Generator0', name='farm', id='farm', bus='sea', p_mw=500, q_mvar=0, sn_mva=550, scaling=1, type='WT', k=1.1, rx=0.1, generator_type='current_source', lrc_pu=0, max_ik_ka=0, kappa=1.5, current_source='true', userFriendlyName='Farm', **on),
+        dict(typ='VSC0', name='c1', id='c1', bus='sea', bus_dc='dc1', control_mode_ac='slack', control_value_ac=1.01, control_mode_dc='p_mw', control_value_dc=0, r_ohm=0.03, x_ohm=0.8, r_dc_ohm=0.01, pl_dc_mw=1, userFriendlyName='Sea converter', **on),
+        dict(typ='VSC1', name='c2', id='c2', bus='shore', bus_dc='dc2', control_mode_ac='q_mvar', control_value_ac=-50, control_mode_dc='vm_pu', control_value_dc=1, r_ohm=1, x_ohm=30, r_dc_ohm=0.01, pl_dc_mw=1, userFriendlyName='Shore converter', **on),
+        dict(typ='Line0', name='cable', id='cable', busFrom='dc1', busTo='dc2', length_km=100, parallel=1, df=1, r_ohm_per_km=0.02, x_ohm_per_km=0, c_nf_per_km=0, max_i_ka=1.5, userFriendlyName='DC cable', **on)])}
+    with contextlib.redirect_stdout(io.StringIO()):
+        out = pfx.export({'frequency': 50}, data)
+    back = to_pandapower(read_dgs(out['dgs']))
+    solve(back)
+    delivered = -back.res_ext_grid.p_mw[back.ext_grid.name == 'Grid'].sum()
+    ok('HVDC: power arrives on land less the losses of the link', 480 < delivered < 499, delivered)
+    near('HVDC: power of the grid as in Electrisim', -delivered, out['check']['grid_p_mw'], 1e-3)
+    ok('HVDC: the converter at sea forms the grid', list(back.ext_grid.vm_pu[back.ext_grid.name == 'Sea converter']) == [1.01], back.ext_grid)
+    ok('HVDC: notes', any('DC side is not in the file: 2 DC busbars and 1 DC cables' in n for n in out['notes']) and not any(n.startswith('NOT in the file') for n in out['notes']), out['notes'])
+
+
 def powsybl(out):
     """The same file read by PowSyBl (its release skips external grids, so the grid is a generator in a copy)."""
     try:
@@ -434,7 +456,7 @@ def endpoint():
 if __name__ == '__main__':
     logging.disable(logging.WARNING)
     warnings.simplefilter('ignore')
-    for case in (elements, study, operating_point, endpoint):
+    for case in (elements, study, operating_point, hvdc_link, endpoint):
         case()
     print('PowerFactory export: ' + (f'{failed} failed' if failed else 'all checks passed'))
     sys.exit(1 if failed else 0)

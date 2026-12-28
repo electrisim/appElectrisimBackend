@@ -156,6 +156,22 @@ assert not r.get("error") and abs(sum(g["p_mw"] for g in r["externalgrids"]) - 3
 r = solve(two + [grid("c", 1), back_to_back(busTo=None)])
 said(r, "B2B VSC 'BB' is not connected at both sides")
 
+# a network that only a converter feeds: the short circuit leaves it out and says so, for every kind of fault; no-load losses count
+link = dc + [converter("v2", 1, "b", "db", "slack")]
+for kind in ("3ph", "1ph", "2ph"):
+    SHORT_CIRCUIT["fault_type"] = kind
+    r = solve(link, engine="short circuit")
+    assert not r.get("error") and "NaN" not in json.dumps(r) and "b" not in [x["name"] for x in r["busbars"]] and r["busbars"][0]["ikss_ka"] > 40, (kind, r)
+    said(r, "The network that V2 feeds", "left out of the short circuit")
+    assert "out of bounds" not in str(r["warnings"]), r["warnings"]
+SHORT_CIRCUIT["fault_type"] = "3ph"
+plain = solve(link)["externalgrids"][0]["p_mw"]
+idle = solve([{**e, "pl_dc_mw": "2"} if e["name"] == "v1" else e for e in link])["externalgrids"][0]["p_mw"]
+assert abs(idle - plain - 2) < 0.02, (plain, idle)
+# a DC cable without X and C is what it should be; with them a warning says that they are not used
+said(solve(link), "calculated as a DC line")
+assert "calculated as a DC line" not in str(solve([{**e, "x_ohm_per_km": "0", "c_nf_per_km": "0"} if e["typ"].startswith("Line") else e for e in link]).get("warnings"))
+
 # OPF: no model of converters and TCSC, and none of an SVC, which is named; a DC line is optimised
 r = solve(two + [grid("c", 1), back_to_back()], engine="opf")
 assert "'BB'" in str(r.get("error")) and "DC Line" in r["error"], r

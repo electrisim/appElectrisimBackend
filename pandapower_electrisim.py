@@ -5099,11 +5099,12 @@ def create_other_elements(in_data,net,x, Busbars):
                 if 'id' not in net.line_dc.columns:
                     net.line_dc['id'] = ''
                 net.line_dc.at[_dc_idx, 'id'] = in_data[x].get('id', '')
-                if not hasattr(net, 'warnings') or net.warnings is None:
-                    net.warnings = []
-                net.warnings.append(
-                    f"Line '{line_label}' joins two DC buses and was calculated as a DC line "
-                    "(length and resistance R; X and C are not used).")
+                if safe_float(in_data[x].get('x_ohm_per_km'), 0.0) or safe_float(in_data[x].get('c_nf_per_km'), 0.0):
+                    if not hasattr(net, 'warnings') or net.warnings is None:
+                        net.warnings = []
+                    net.warnings.append(
+                        f"Line '{line_label}' joins two DC buses and was calculated as a DC line "
+                        "(length and resistance R; X and C are not used).")
                 continue
 
             # A line with no impedance makes the network equations singular; pandapower then
@@ -6424,7 +6425,7 @@ def create_other_elements(in_data,net,x, Busbars):
             control_value_dc = safe_float(in_data[x].get('control_value_dc', in_data[x].get('p_mw', 0.0)))
             
             vsc_idx = pp.create_vsc(net, bus=bus_idx, bus_dc=bus_dc_idx, 
-                         r_ohm=r_ohm, x_ohm=x_ohm, r_dc_ohm=r_dc_ohm,
+                         r_ohm=r_ohm, x_ohm=x_ohm, r_dc_ohm=r_dc_ohm, pl_dc_mw=safe_float(in_data[x].get('pl_dc_mw', 0.0), 0.0),
                          control_mode_ac=control_mode_ac, control_value_ac=control_value_ac,
                          control_mode_dc=control_mode_dc, control_value_dc=control_value_dc,
                          name=in_data[x]['name'], in_service=in_service)
@@ -10602,6 +10603,7 @@ def analyze_shortcircuit_input_data(in_data, case=None):
 def _drop_dc_grid_for_sc(net):
     """pandapower's IEC short circuit ignores the DC grid but crashes on 1ph faults when it is present."""
     facts_dc.warn_converters_without_fault_current(net)
+    facts_dc.leave_out_converter_grids(net)
     for table in ("vsc", "line_dc", "load_dc", "source_dc", "bus_dc"):
         if table in net and len(net[table]):
             net[table].drop(net[table].index, inplace=True)

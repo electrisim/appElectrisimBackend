@@ -21,6 +21,7 @@ STEPS = (
     ('rvc', 'Rapid voltage changes by switching and outages'),
     ('grid_strength', 'Strength of the grid'),
     ('stability', 'Fault ride-through'),
+    ('dc_link', 'HVDC link and largest loss of power'),
     ('availability', 'Reliability of the export system'),
     ('cost', 'Losses, energy and lifetime cost'),
 )
@@ -31,10 +32,11 @@ CHECKS = ('harmonics', 'pq', 'uq', 'load_flow', 'ampacity', 'short_circuit', 'en
 class Report:
     """say(text, step): a message, and the step that starts with it. Ends the step before."""
 
-    def __init__(self, progress, wanted, given=False):
+    def __init__(self, progress, wanted, given=False, technology='ac'):
         self.progress = progress
         self.now = None
-        steps = [(k, name) for k, name in STEPS if k in ALWAYS or wanted.get(k)]
+        leave = {'ac': ('dc_link',), 'hvdc': ('energisation',), 'compare': ('energisation', 'dc_link')}[technology]       # which of them comes is not known yet
+        steps = [(k, name) for k, name in STEPS if (k in ALWAYS or wanted.get(k) or k == 'dc_link') and k not in leave]
         if given:                                   # the equipment is given: nothing is searched for
             steps = [(k, 'Cable ratings and lengths of the changed design' if k == 'routes' else name) for k, name in steps
                      if k not in ('count', 'array', 'options') and (k != 'reactive' or given == 'size')]

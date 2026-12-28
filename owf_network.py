@@ -60,6 +60,9 @@ class Payload:
     def bus(self, name, label, kv, role, **hint):
         return self.add('Bus0', name, label, role, hint, vn_kv=kv, min_vm_pu=0.9, max_vm_pu=1.1)
 
+    def dc_bus(self, name, label, kv, role, **hint):
+        return self.add('DC Bus0', name, label, role, hint, vn_kv=kv, in_service=True)
+
     def line(self, name, label, a, b, km, cable, role, parallel=1, closed=True, **hint):
         keys = ('r_ohm_per_km', 'x_ohm_per_km', 'c_nf_per_km', 'g_us_per_km', 'max_i_ka', 'r0_ohm_per_km', 'x0_ohm_per_km',
                 'c0_nf_per_km')
@@ -87,7 +90,7 @@ class Payload:
 
     def dict(self):
         """Numbered from 1; parameters of a study go in front as '0'."""
-        order = {'Ext': 0, 'Win': 1, 'Bus': 2, 'Tra': 3, 'Shu': 4, 'Cap': 5, 'SSC': 6, 'Loa': 7, 'Lin': 8, 'Swi': 9}
+        order = {'Ext': 0, 'Win': 1, 'Bus': 2, 'Tra': 3, 'Shu': 4, 'Cap': 5, 'SSC': 6, 'DC ': 2, 'VSC': 6, 'Loa': 7, 'Lin': 8, 'Swi': 9}
         rows = sorted(self.items, key=lambda e: order[e['typ'][:3]])
         return {str(i): dict(e) for i, e in enumerate(rows, 1)}
 
@@ -179,6 +182,8 @@ def build(design, full=True, statcoms=True, state=None, drawing=False):
             shore = station
         else:
             shore = pl.bus(f'owf_onshore_{n}', f'Onshore substation {kv_e:g} kV, circuit {n}', kv_e, 'onshore_lv_bus', **h)
+            if d.get('hvdc'):
+                pl.items[-1]['userFriendlyName'] = f'Onshore converter {_pole(d, c)} {kv_e:g} kV'
             name = f'owf_trafo_onshore_{n}'
             pl.trafo(name, f'Grid transformer {n} {d["trafo_on"]["sn_mva"]:g} MVA {kv_g:g}/{kv_e:g} kV', station, shore, d['trafo_on'],
                      'onshore_trafo', control=1.0, tap=taps.get(name, 0), **h)
@@ -196,9 +201,13 @@ def build(design, full=True, statcoms=True, state=None, drawing=False):
             pl.add('SSC0', f'owf_statcom_{n}', f'STATCOM {n} ±{q:g} Mvar', 'statcom', h, bus=at, r_ohm=round(x / 30, 5), x_ohm=round(x, 5),
                    set_vm_pu=round(v, 5), vm_internal_pu=1, va_internal_degree=0, controllable=True, q_max_mvar=q,
                    q_min_mvar=-q, in_service=True, dyn_statcom_enabled=True, **STATCOM_DYNAMICS)
-        far = pl.bus(f'owf_oss_{n}', f'Offshore substation {c["oss"] + 1} {kv_e:g} kV, circuit {n}', kv_e, 'export_bus', **h)
+        if d.get('hvdc') and not full:          # seen from the grid the converter on land is the source
+            cv = d['converter']
+            pl.add('Wind Turbine', f'owf_eq_wt_{n}', f'Onshore converter {_pole(d, c)}', 'wt', h, bus=shore, **turbine_fields(cv, 1, d['q_share'], cv['p_mw'] * c['mw'] / d['hvdc']['converter_mw']))
+            continue
+        far = _hvdc_link(pl, d, c, n, shore, h, state) if d.get('hvdc') else pl.bus(f'owf_oss_{n}', f'Offshore substation {c["oss"] + 1} {kv_e:g} kV, circuit {n}', kv_e, 'export_bus', **h)
         # from the shore to the sea; a piece without length is left out
-        pieces = [(k, km) for k, km in (('land', c['land_km']), ('landfall', c['landfall_km']), ('sea', c['sea_km'])) if km > 0.001]
+        pieces = [] if d.get('hvdc') else [(k, km) for k, km in (('land', c['land_km']), ('landfall', c['landfall_km']), ('sea', c['sea_km'])) if km > 0.001]
         words = {'land': 'Onshore', 'landfall': 'Landfall', 'sea': 'Offshore'}
         at = shore
         for j, (kind, km) in enumerate(pieces):
@@ -241,6 +250,39 @@ def build(design, full=True, statcoms=True, state=None, drawing=False):
         if drawing:
             _double_busbars(pl, d, station)
     return pl
+
+
+def _pole(d, c):
+    """Name of an HVDC link, with its pole if it has two."""
+    return f'{c["link"]}' + (f', pole {c["pole"]}' if d['hvdc']['poles'] > 1 else '')
+
+
+def _hvdc_link(pl, d, c, n, shore, hint, state):
+    """Converter on land, DC cables and converter at sea of one pole. Returns the AC busbar of the converter at sea.
+
+    The one on land holds the DC voltage and gives a set reactive power, the one at sea forms the grid of the wind farm."""
+    x, name, kv = d['hvdc'], _pole(d, c), d['export_kv']
+    what = f'{x["pole_kv"]:g} kV DC, link {name}'
+    here = pl.dc_bus(f'owf_dc_onshore_{n}', f'Onshore {what}', x['pole_kv'], 'dc_bus', place='onshore', **hint)
+    fields = dict(r_ohm=round(x['r_ohm'], 5), x_ohm=round(x['x_ohm'], 4), r_dc_ohm=0.01, pl_dc_mw=round(x['idle_mw'], 4), in_service=True)
+    pl.add('VSC0', f'owf_vsc_onshore_{n}', f'Onshore converter {name}, {x["converter_mva"]:g} MVA', 'vsc_on', hint, bus=shore, bus_dc=here, control_mode_ac='q_mvar',
+           control_value_ac=round(-(state or {}).get('q_statcom', 0.0), 3), control_mode_dc='vm_pu', control_value_dc=1, **fields)
+    pieces = [(k, c[f'{k}_km']) for k in ('land', 'landfall', 'sea') if c[f'{k}_km'] > 0.001]
+    words = {'land': 'Onshore', 'landfall': 'Landfall', 'sea': 'Offshore'}
+    at = here
+    for j, (kind, km) in enumerate(pieces):
+        if j == len(pieces) - 1:
+            to = pl.dc_bus(f'owf_dc_offshore_{n}', f'Offshore {what}', x['pole_kv'], 'dc_bus', place='offshore', **hint)
+        else:
+            to = pl.dc_bus(f'owf_dc_{"joint" if kind == "land" else "landfall_end"}_{n}', f'{"Transition joint" if kind == "land" else "End of landfall"} {what}', x['pole_kv'], 'dc_bus', place='joint', piece=kind, **hint)
+        cable = d['cables'][kind]
+        # go and return of a monopole in one element; the return cable of a bipole carries no current in normal operation
+        pl.line(f'owf_{kind}_{n}', f'{words[kind]} DC cables {name}, {cable["name"]}', at, to, km, {**cable, 'r_ohm_per_km': x['loop'] * cable['r_ohm_per_km']}, f'{kind}_line', **hint)
+        at = to
+    far = pl.bus(f'owf_oss_{n}', f'Offshore converter {name} {kv:g} kV', kv, 'export_bus', **hint)
+    pl.add('VSC0', f'owf_vsc_offshore_{n}', f'Offshore converter {name}', 'vsc_off', hint, bus=far, bus_dc=at, control_mode_ac='slack', control_value_ac=1,
+           control_mode_dc='p_mw', control_value_dc=0, **fields)
+    return far
 
 
 def _auxiliaries(pl, d, tag, busbar, hint):
@@ -345,7 +387,8 @@ class Plant:
         self.bus = {k: int(v) for k, v in buses.items() if str(k).startswith('owf_')}
         self.turbines = np.array(net.sgen.index)
         self.rated = net.sgen.p_mw.to_numpy(float).copy()
-        self.curve = np.array([[r['p_mw'], r['q_min_mvar'], r['q_max_mvar']] for r in design['turbine']['q_curve']], float)
+        self.unit = design['converter'] if design.get('hvdc') and not full else design['turbine']        # what one source of the network stands for
+        self.curve = np.array([[r['p_mw'], r['q_min_mvar'], r['q_max_mvar']] for r in self.unit['q_curve']], float)
         shore = [self.bus['owf_poc' if design['direct'] else f'owf_onshore_{i + 1}'] for i in range(len(design['circuits']))]
         self.statcoms = np.array([pp.create_sgen(net, b, 0.0, 0.0, name=f'statcom_{i + 1}') for i, b in enumerate(shore)])
         self.controlled = [i for i, n in net.trafo.name.items() if n.startswith(('owf_trafo_onshore', 'owf_trafo_offshore'))]
@@ -354,7 +397,7 @@ class Plant:
 
     def q_limits(self, output, share=1.0):
         """Reactive capability of every turbine at the given output (per unit)."""
-        p_rated = self.design['turbine']['p_mw']
+        p_rated = self.unit['p_mw']
         x = output * p_rated
         scale = self.rated / p_rated
         lo, hi = (np.interp(x, self.curve[:, 0], self.curve[:, k]) for k in (1, 2))

@@ -59,6 +59,10 @@ COSTS = {
     'filter_fixed': 1000.0, 'filter_per_mvar': 25.0,
     'bay_66': 400.0, 'bay_132': 900.0, 'bay_220': 1500.0, 'bay_275': 1900.0, 'bay_400': 2600.0,
     'platform_fixed': 45000.0, 'platform_per_mw': 110.0,
+    # HVDC: per cable (the laying of the bundle as for one AC cable), converters without transformers, platform
+    'dc_sea_base_320': 300.0, 'dc_sea_base_525': 420.0, 'dc_sea_per_mm2_al': 0.07, 'dc_sea_per_mm2_cu': 0.15,
+    'dc_land_base_320': 200.0, 'dc_land_base_525': 280.0, 'dc_land_per_mm2_al': 0.05, 'dc_land_per_mm2_cu': 0.13, 'dc_return_factor': 0.5,
+    'dc_converter_on_per_mw': 110.0, 'dc_converter_off_per_mw': 150.0, 'dc_platform_fixed': 100000.0, 'dc_platform_per_mw': 150.0,
     'aux_trafo': 450.0, 'double_busbar_factor': 1.25,
     'onshore_station_fixed': 15000.0, 'onshore_station_per_mw': 20.0,
 }
@@ -282,13 +286,14 @@ def resistance_factor(load_pu, theta_amb=15.0, theta_max=90.0):
 # ---------------------------------------------------------------------------------------- transformers
 
 def transformer(kind, sn, kv_hv, kv_lv):
-    """Data of a two-winding transformer. kind: 'offshore', 'onshore' or 'turbine'."""
+    """Data of a two-winding transformer. kind: 'offshore', 'onshore', 'converter' (HVDC on land,
+    delta on the side of the converter) or 'turbine'."""
     if kind == 'turbine':
         return {'sn_mva': sn, 'vn_hv_kv': kv_hv, 'vn_lv_kv': kv_lv, 'vk_percent': 9.0, 'vkr_percent': 0.7,
                 'pfe_kw': 0.8 * sn, 'i0_percent': 0.1, 'vector_group': 'Dyn', 'tap_step_percent': 2.5, 'tap_range': 2}
-    grid = kind == 'onshore'
+    grid = kind in ('onshore', 'converter')
     return {'sn_mva': sn, 'vn_hv_kv': kv_hv, 'vn_lv_kv': kv_lv, 'vk_percent': 14.0 if grid else 15.0, 'vkr_percent': 0.25,
-            'pfe_kw': 0.4 * sn, 'i0_percent': 0.06, 'vector_group': 'YNyn' if grid else 'YNd',
+            'pfe_kw': 0.4 * sn, 'i0_percent': 0.06, 'vector_group': 'YNyn' if kind == 'onshore' else 'YNd',
             'tap_step_percent': 1.25, 'tap_range': 12}
 
 
