@@ -566,6 +566,27 @@ def _add_data_centre_load(ss: Any, el: Dict[str, Any], n: int, bus: Any, vn: flo
     }
 
 
+def _guard_connectivity_check(ss) -> None:
+    """Let the connectivity check of ANDES 1.x take a network in which no two buses are connected.
+
+    It looks for the first bus with a neighbour and, when there is none, runs past the last bus: the study
+    then ended in a bare "index out of range". What it had to find is known in that case: every bus is a
+    part of its own. ANDES 2 does not need this.
+    """
+    check = ss.connectivity
+
+    def connectivity(*args, **kwargs):
+        try:
+            return check(*args, **kwargs)
+        except IndexError:
+            if len(ss.Bus.islanded_buses) < ss.Bus.n:
+                raise
+            ss.Bus.islands = [[i] for i in range(ss.Bus.n)]
+            return None
+
+    ss.connectivity = connectivity
+
+
 def build_system(
     in_data: Dict[str, Any],
     params: Optional[Dict[str, Any]] = None,
@@ -1562,6 +1583,7 @@ def build_system(
         elif event["name"] in line_map:
             ss.add("Toggle", {"idx": f"Toggle_E{n}", "model": "Line", "dev": line_map[event["name"]], "t": event["t"]})
 
+    _guard_connectivity_check(ss)
     ss.setup()
 
     meta = {
@@ -1797,24 +1819,28 @@ def _data_centre_results(dc: Dict[str, Any], t: np.ndarray, v: np.ndarray, idx: 
     }
 
 
-def _buses_without_source(ss, meta: Dict[str, Any]) -> List[str]:
-    """Names of the buses that no External Grid or Generator feeds (before the dynamic models take over)."""
+def _parts_without_source(ss) -> List[set]:
+    """Connected parts (sets of bus positions) that no External Grid or Generator feeds."""
     sources = set()
     for model in ("Slack", "PV"):
         m = getattr(ss, model, None)
         if m is not None and m.n:
             sources |= {int(i) for i, u in zip(ss.Bus.idx2uid(list(m.bus.v)), m.u.v) if u}
+    return [part for part in _connected_parts(ss, ss.Line.u.v if ss.Line.n else []) if not part & sources]
+
+
+def _buses_without_source(ss, meta: Dict[str, Any]) -> List[str]:
+    """Names of the buses that no External Grid or Generator feeds (before the dynamic models take over)."""
     names, star = list(ss.Bus.name.v), set(meta["star_buses"])
-    dead = [i for part in _connected_parts(ss, ss.Line.u.v if ss.Line.n else []) if not part & sources for i in part]
+    dead = [i for part in _parts_without_source(ss) for i in part]
     return [str(names[i]) for i in sorted(dead) if str(ss.Bus.idx.v[i]) not in star]
 
 
 def _power_flow_problem(ss, meta: Dict[str, Any], converged: bool) -> str:
     """'' when there is an operating point to start from, otherwise why there is none.
 
-    ANDES reports a converged power flow with NaN voltages when a part of several buses has no source; the
-    study then ended in "Array must not contain infs or NaNs". A single bus without a source is left at its
-    start voltage, which is noted as a warning.
+    A part of several buses without a source is refused beforehand, see ``_run_power_flow``. A single bus
+    without a source is left at its start voltage, which is noted as a warning.
     """
     dead = _buses_without_source(ss, meta)
     shown = ", ".join(dead[:6]) + (f" and {len(dead) - 6} more" if len(dead) > 6 else "")
@@ -1833,6 +1859,18 @@ def _power_flow_problem(ss, meta: Dict[str, Any], converged: bool) -> str:
     if skipped:
         message += " Elements left out of this study: " + " ".join(skipped[:3])
     return message
+
+
+def _run_power_flow(ss, meta: Dict[str, Any]) -> Tuple[bool, str]:
+    """Run the power flow: (converged, why there is no operating point or '').
+
+    A part of several buses without a source has no solution, so it is not given to ANDES at all: version 2
+    reports a converged power flow with NaN voltages, and the solver of version 1 can crash the whole process.
+    """
+    if any(len(part) > 1 for part in _parts_without_source(ss)):
+        return False, _power_flow_problem(ss, meta, False)
+    converged = bool(ss.PFlow.run())
+    return converged, _power_flow_problem(ss, meta, converged)
 
 
 def _connected_parts(ss, line_status) -> List[set]:
@@ -1912,8 +1950,7 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         except Exception:
             pass
 
-        pf_ok = bool(ss.PFlow.run())
-        problem = _power_flow_problem(ss, meta, pf_ok)
+        pf_ok, problem = _run_power_flow(ss, meta)
         if problem:
             return json.dumps({
                 "error": True,
@@ -1943,7 +1980,7 @@ def run_tds(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
             # ANDES re-checks connectivity at each switching event and fails with a bare
             # IndexError when a Toggle leaves part of the network without a slack bus.
             if params.get("_events") or params.get("toggle_line") or params.get("line_outage") or params.get("toggle_gen")                     or params.get("generator_trip"):
-                return _island_error(meta, traceback.format_exc())
+                return _island_error(meta, traceback.format_exc(), _cut_off_buses(ss, line_status, meta["star_buses"]))
             raise
         cut_off = _cut_off_buses(ss, line_status, meta["star_buses"])
         if cut_off:
@@ -2264,8 +2301,7 @@ def run_eig(in_data: Dict[str, Any], params: Dict[str, Any]) -> str:
         eig_params["line_outage"] = ""
 
         ss, meta = build_system(in_data, eig_params)
-        pf_ok = bool(ss.PFlow.run())
-        problem = _power_flow_problem(ss, meta, pf_ok)
+        pf_ok, problem = _run_power_flow(ss, meta)
         if problem:
             return json.dumps({
                 "error": True,

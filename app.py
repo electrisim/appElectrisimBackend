@@ -247,6 +247,52 @@ def add_noindex_header(response):
     return response
 
 
+def _stream_steps(study):
+    """Runs study(progress, cancel_event) in a thread and streams its steps, messages and result as NDJSON.
+
+    The study returns its result, {'error': message}, or None when it was cancelled. It is cancelled when the browser
+    closes the connection (Stop)."""
+    def _stream():
+        q = queue.Queue()
+        cancel_event = threading.Event()
+
+        def _worker():
+            try:
+                out = study(lambda kind, payload: q.put((kind, payload)), cancel_event)
+            except Exception as ex:
+                out = {'error': str(ex)}
+            q.put(('end', out))
+
+        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            while True:
+                try:
+                    kind, payload = q.get(timeout=5)
+                except queue.Empty:
+                    yield json.dumps({'type': 'heartbeat'}) + '\n'
+                    continue
+                if kind == 'progress':
+                    yield json.dumps({'type': 'progress', 'message': payload}, ensure_ascii=False) + '\n'
+                elif kind in ('steps', 'step'):         # the list of steps, and where the study is on it
+                    yield json.dumps({'type': kind, 'data': payload}, ensure_ascii=False) + '\n'
+                else:
+                    if payload is None:
+                        yield json.dumps({'type': 'cancelled', 'message': 'Stopped by user'}) + '\n'
+                    elif payload.get('error'):
+                        yield json.dumps({'type': 'error', 'message': payload['error']}, ensure_ascii=False) + '\n'
+                    else:
+                        yield json.dumps({'type': 'result', 'data': payload}, ensure_ascii=False, separators=(',', ':')) + '\n'
+                    break
+        finally:
+            # the browser closed the connection or the study is over: end the solver process and the next step
+            cancel_event.set()
+
+    resp = Response(stream_with_context(_stream()), mimetype='application/x-ndjson')
+    resp.headers['Cache-Control'] = 'no-cache'
+    resp.headers['X-Accel-Buffering'] = 'no'
+    return resp
+
+
 @app.route('/robots.txt', methods=['GET'])
 def robots_txt():
     body = 'User-agent: *\nDisallow: /\n'
@@ -379,49 +425,15 @@ def simulation():
             import owf_design_electrisim
             user_email = owf_design_params.get('user_email', 'unknown@user.com')
             _console(f"=== OFFSHORE WIND FARM DESIGN REQUESTED BY USER: {user_email} ===")
+            return _stream_steps(lambda progress, cancel_event: owf_design_electrisim.owf_design_study(owf_design_params, progress, cancel_event))
 
-            def _owf_design_ndjson_stream():
-                q = queue.Queue()
-                cancel_event = threading.Event()
-
-                def _worker():
-                    try:
-                        out = owf_design_electrisim.owf_design_study(
-                            owf_design_params, lambda kind, payload: q.put((kind, payload)), cancel_event)
-                    except Exception as ex:
-                        out = {'error': str(ex)}
-                    q.put(('end', out))
-
-                threading.Thread(target=_worker, daemon=True).start()
-                try:
-                    while True:
-                        try:
-                            kind, payload = q.get(timeout=5)
-                        except queue.Empty:
-                            yield json.dumps({'type': 'heartbeat'}) + '\n'
-                            continue
-                        if kind == 'progress':
-                            yield json.dumps({'type': 'progress', 'message': payload}, ensure_ascii=False) + '\n'
-                        elif kind in ('steps', 'step'):         # the list of steps, and where the study is on it
-                            yield json.dumps({'type': kind, 'data': payload}, ensure_ascii=False) + '\n'
-                        else:
-                            if payload is None:
-                                yield json.dumps({'type': 'cancelled', 'message': 'Stopped by user'}) + '\n'
-                            elif payload.get('error'):
-                                yield json.dumps({'type': 'error', 'message': payload['error']},
-                                                 ensure_ascii=False) + '\n'
-                            else:
-                                yield json.dumps({'type': 'result', 'data': payload}, ensure_ascii=False,
-                                                 separators=(',', ':')) + '\n'
-                            break
-                finally:
-                    # the browser closed the connection (Stop) or the study is over: end the solver process and the next step
-                    cancel_event.set()
-
-            resp = Response(stream_with_context(_owf_design_ndjson_stream()), mimetype='application/x-ndjson')
-            resp.headers['Cache-Control'] = 'no-cache'
-            resp.headers['X-Accel-Buffering'] = 'no'
-            return resp
+        # Microgrid of a whole commune: solar farms, battery, heat pumps, network and price - it builds the network itself
+        microgrid_params = in_data.get('microgrid_design_params')
+        if isinstance(microgrid_params, dict) and microgrid_params.get('typ') == 'MicrogridDesign':
+            import microgrid_design_electrisim
+            user_email = microgrid_params.get('user_email', 'unknown@user.com')
+            _console(f"=== MICROGRID DESIGN REQUESTED BY USER: {user_email} ===")
+            return _stream_steps(lambda progress, cancel_event: microgrid_design_electrisim.microgrid_design_study(microgrid_params, progress, cancel_event))
 
         # BESS dispatch reversal / P-step voltage screening (OpenDER + OpenDSS)
         bess_rev_params = in_data.get('bess_dispatch_reversal_params')

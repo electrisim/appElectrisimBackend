@@ -951,12 +951,14 @@ def _dynamic_start_rebuild(
         tstep = _sf(params.get("tstep"), 0.0)
         ss.TDS.config.tstep = tstep if tstep > 0 else _TDS_STEP_S
         # Power flow
-        ss.PFlow.run()
-        if not ss.PFlow.converged:
+        noted = len(meta["warnings"])
+        converged, problem = andes_electrisim._run_power_flow(ss, meta)
+        warnings.extend(meta["warnings"][noted:])
+        if problem:
             return {
                 "error": True,
-                "message": "ANDES power flow did not converge (required before motor-start TDS).",
-                "exception": "PFlow not converged",
+                "message": problem,
+                "exception": "" if converged else "PFlow not converged",
                 "warnings": warnings,
             }
         if hasattr(ss, "Motor3") and ss.Motor3.n > 0:

@@ -67,6 +67,15 @@ def main():
     print(f"dynamic motor starting OK: {len(ts['t'])} points, worst dip "
           f"{out['summary']['worst_dip_percent']:.1f}%")
 
+    # Two connected buses without a source: explained by name. The solver of ANDES 1.x crashed the process here.
+    network = sample_network()
+    for key, name in (("6", "Spare A"), ("7", "Spare B")):
+        network[key] = {"typ": f"Bus{key}", "name": name, "id": name, "vn_kv": "20", "userFriendlyName": name}
+    network["8"] = dict(network["4"], name="spare", id="spare", busFrom="Spare A", busTo="Spare B")
+    out = json.loads(ms.motor_starting(None, params, network))
+    assert out.get("error") and "Spare A, Spare B" in out["message"], out
+    print("part without a source OK:", out["message"])
+
 
 if __name__ == "__main__":
     main()
