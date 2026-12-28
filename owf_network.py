@@ -87,7 +87,7 @@ class Payload:
 
     def dict(self):
         """Numbered from 1; parameters of a study go in front as '0'."""
-        order = {'Ext': 0, 'Win': 1, 'Bus': 2, 'Tra': 3, 'Shu': 4, 'Cap': 5, 'SSC': 6, 'Loa': 7, 'Lin': 8, 'Swi': 9}
+        order = {'Ext': 0, 'Win': 1, 'Sta': 1, 'Sto': 1, 'Bus': 2, 'Tra': 3, 'Shu': 4, 'Cap': 5, 'SSC': 6, 'Loa': 7, 'Lin': 8, 'Swi': 9}
         rows = sorted(self.items, key=lambda e: order[e['typ'][:3]])
         return {str(i): dict(e) for i, e in enumerate(rows, 1)}
 
