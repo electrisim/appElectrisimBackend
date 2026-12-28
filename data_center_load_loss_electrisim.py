@@ -282,6 +282,12 @@ class _Network:
                      pe.ensure_line_zero_sequence_data):
             self.notes.extend(fill(work, '1ph', in_data) or [])
         self._without_transformer_correction(work)
+        # Static generators and converters solved as voltage sources are no part of the zero-sequence network,
+        # but calc_sc would ask for their short-circuit data.
+        if len(work.gen):
+            work.gen.drop(work.gen.index[work.gen.name.astype(str).str.startswith(pe._SSC_EQUIV_PREFIX)], inplace=True)
+        if len(work.sgen):
+            work.sgen.drop(work.sgen.index, inplace=True)
         work[KEEP_ZBUS_KEY] = []
         try:
             with warnings.catch_warnings():

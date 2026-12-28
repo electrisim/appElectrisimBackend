@@ -332,6 +332,17 @@ def _decompress_gzip_body():
     return None
 
 
+def _json_text_response(text):
+    """A JSON string as the response body, gzip compressed when the browser accepts it."""
+    body = text.encode('utf-8')
+    compress = 'gzip' in request.headers.get('Accept-Encoding', '') and len(body) > 1024
+    response = make_response(gzip.compress(body) if compress else body)
+    if compress:
+        response.headers['Content-Encoding'] = 'gzip'
+    response.headers['Content-Type'] = 'application/json'
+    return response
+
+
 @app.route('/', methods=['POST'])
 def simulation():
     try:
@@ -1507,6 +1518,17 @@ def simulation():
                     return response
                 return response_data
 
+            if typ.startswith("NetworkStudy"):
+                import network_studies
+                study = str(in_data[x].get('study') or '')
+                print(f"=== NETWORK STUDY '{study}' REQUESTED BY USER: {in_data[x].get('user_email', 'unknown@user.com')} ===")
+                net = None
+                if network_studies.needs_network(study):
+                    net = pp.create_empty_network(f_hz=_parse_frequency(in_data[x].get('frequency', '50')))
+                    Busbars = pandapower_electrisim.create_busbars(in_data, net)
+                    pandapower_electrisim.create_other_elements(in_data, net, x, Busbars)
+                return _json_text_response(network_studies.run_study(study, net, in_data[x], in_data))
+
             if "VoltageStabilityPandaPower" in typ:
                 import voltage_stability_electrisim
                 user_email = in_data[x].get('user_email', 'unknown@user.com')
@@ -2668,6 +2690,40 @@ def import_pandapower():
         error_details = traceback.format_exc()
         print(f"Error in import_pandapower: {error_details}")
         return jsonify({'error': str(e), 'details': error_details}), 400
+
+
+@app.route('/import-grid-file', methods=['POST'])
+def import_grid_file():
+    """PSS/E RAW or MATPOWER case file -> the JSON the diagram builder expects (as /import-pandapower)."""
+    from network_studies import exchange
+
+    payload = request.get_json(force=True, silent=True)
+    content = payload.get('content', '') if isinstance(payload, dict) else ''
+    files = payload.get('files') if isinstance(payload, dict) else None      # CIM: [{name, data (base64)}]
+    if not files and (not content or not isinstance(content, str)):
+        return jsonify({'error': 'Empty file content'}), 400
+    try:
+        if files:
+            from network_studies import cgmes
+            try:
+                net, notes = cgmes.read(cgmes.unpack(files))
+            except cgmes.CgmesProblem as problem:
+                return jsonify({'error': str(problem)}), 400
+        else:
+            net, notes = exchange.read_file(payload.get('fileName'), content)
+        model = json.loads(pandapower_net_to_json(net))
+        from import_common import report
+        net.electrisim_program, net.electrisim_import_notes = ('CIM (CGMES)' if files else 'a grid file'), notes
+        net.electrisim_results = {}
+        model['_object']['electrisim_import_report'] = report(net)
+        model['import_notes'] = notes
+        return _json_text_response(json.dumps(model))
+    except exchange.ImportProblem as problem:
+        return jsonify({'error': str(problem)}), 400
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': f'The file could not be read: {e}'}), 400
 
 
 _NETWORK_FILES = {'powerfactory': 'powerfactory_import', 'psse': 'psse_import', 'matpower': 'matpower_import', 'pandapower-json': 'pandapower_json_import'}
