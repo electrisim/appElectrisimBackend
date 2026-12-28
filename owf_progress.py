@@ -26,6 +26,7 @@ STEPS = (
     ('cost', 'Losses, energy and lifetime cost'),
 )
 ALWAYS = ('routes', 'count', 'array', 'options', 'reactive', 'load_flow', 'ampacity', 'energisation', 'rvc', 'grid_strength', 'cost')
+REACTIVE = {'hvdc': 'Rating of the HVDC converter on land', 'compare': 'Reactive power: shunt reactors, STATCOMs and HVDC converter'}
 CHECKS = ('harmonics', 'pq', 'uq', 'load_flow', 'ampacity', 'short_circuit', 'energisation', 'rvc', 'grid_strength', 'stability')
 
 
@@ -36,7 +37,7 @@ class Report:
         self.progress = progress
         self.now = None
         leave = {'ac': ('dc_link',), 'hvdc': ('energisation',), 'compare': ('energisation', 'dc_link')}[technology]       # which of them comes is not known yet
-        steps = [(k, name) for k, name in STEPS if (k in ALWAYS or wanted.get(k) or k == 'dc_link') and k not in leave]
+        steps = [(k, REACTIVE.get(technology, name) if k == 'reactive' else name) for k, name in STEPS if (k in ALWAYS or wanted.get(k) or k == 'dc_link') and k not in leave]
         if given:                                   # the equipment is given: nothing is searched for
             steps = [(k, 'Cable ratings and lengths of the changed design' if k == 'routes' else name) for k, name in steps
                      if k not in ('count', 'array', 'options') and (k != 'reactive' or given == 'size')]
