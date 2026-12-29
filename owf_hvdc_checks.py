@@ -71,9 +71,13 @@ def ampacity(ctx, layout, o):
                 top = max(top, eq.worst.get('grid', top))
                 for name, value in eq.line_currents().items():
                     worst_lines[name] = max(worst_lines.get(name, (0.0, 0.0)), value)
+        import owf_checks
+        overhead = lib.is_overhead(c['grid'])
         exact = lib.land_cable(ctx['grid']['kv'], c['grid']['material'], c['grid']['area_mm2'], env, o['n_grid'], ctx['frequency'], exact=True)
         load = float(lib.loading(exact, top[1], top[2]))
-        if load:
+        if load and overhead:
+            rows.append(owf_checks._overhead_row('Overhead line, grid connection', c['grid'], top[1], top[2], o['n_grid'] * ctx['grid_km']))
+        elif load:
             add('Land, grid connection', exact, top[1], top[1] / load, top[2], o['n_grid'] * ctx['grid_km'], (e['land_depth_m'], e['land_rho'], e['land_temp_c']), 90.0)
     worst = max(rows, key=lambda r: r['loading_pct'])
     return {'status': 'pass' if worst['loading_pct'] <= 100.5 else 'fail', 'rows': rows, 'load': ctx['env']['load'].name, 'curves': curves,

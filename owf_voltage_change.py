@@ -165,7 +165,7 @@ class _Events:
         if design.get('hvdc'):              # what the converters have left beside their active power
             cv = design['converter']
             self.rating = cv['q_curve'][-1]['q_max_mvar']
-        self.net, self.ctx = self.plant.net, ctx
+        self.net, self.ctx, self.q_turbines = self.plant.net, ctx, 0.0
         z = 1.0 / ctx['grid']['s_sc_min_mva']                                   # pu per MVA
         x = z / math.hypot(1, ctx['grid']['rx'])
         self.z = complex(ctx['grid']['rx'] * x, x)
@@ -181,7 +181,7 @@ class _Events:
         """P and Q at the connection point for its voltage u and the injection of every STATCOM."""
         net, plant = self.net, self.plant
         net.sgen.loc[plant.turbines, 'p_mw'] = plant.rated * output
-        net.sgen.loc[plant.turbines, 'q_mvar'] = 0.0
+        net.sgen.loc[plant.turbines, 'q_mvar'] = self.q_turbines
         net.sgen.loc[plant.statcoms, 'q_mvar'] = injections
         net.ext_grid['vm_pu'] = u
         for start in ('dc', 'flat'):
@@ -197,10 +197,15 @@ class _Events:
         """Taps settled and STATCOMs so that no reactive power is exchanged at 1 pu: the state before a change. given: their injections."""
         n = len(self.plant.statcoms)
         q = np.zeros(n) if given is None else given
+        if given is None:                       # turbines that compensate the cables keep doing so through the event; without wind they stand still
+            self.q_turbines = 0.0
+            if self.plant.design.get('turbine_q') == 'compensate' and output > 0:
+                self.plant.operate(output)
+                self.q_turbines = self.net.sgen.q_mvar.loc[self.plant.turbines].to_numpy(float).copy()
         for _ in range(6 if given is None else 1):
-            s = self.flow(output, 1.0, q)
-            for _tap in range(6):
-                if not self.plant._move_taps():
+            s, last = self.flow(output, 1.0, q), {}
+            for _tap in range(10):
+                if not self.plant._move_taps(last):
                     break
                 s = self.flow(output, 1.0, q)
             if given is not None or abs(s.imag) < 0.2:

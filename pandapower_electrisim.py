@@ -6943,6 +6943,12 @@ def _park_bus_feed_terms(net, bus_idx, sgen_idxs, plant_buses=None):
 
 
 def _park_measure_p_q_at(net, element_name, sgen_idxs=None):
+    """_park_read_p_q_at, with (None, None) instead of the empty results of a load flow without a solution."""
+    p, q = _park_read_p_q_at(net, element_name, sgen_idxs)
+    return (None, None) if p is None or p != p or q != q else (p, q)
+
+
+def _park_read_p_q_at(net, element_name, sgen_idxs=None):
     """Return (p_mw, q_mvar) at a named bus, line (from-side), or trafo (HV), or (None, None).
 
     For a busbar with known park machines, this is the P/Q the park feeds into the busbar.
@@ -7997,6 +8003,20 @@ def _append_electrisim_controllers_to_python(lines, net, in_data, algorithm, cal
     return run_control
 
 
+def _park_seed_on_copy(net, algorithm, calculate_voltage_angles, init):
+    """Seed measurements for the park controllers when the plain load flow has no solution, which is common with STATCOMs in the
+    network: solve a copy the way the Load Flow study does and take over its results. False when that has no solution either."""
+    try:
+        twin = deepcopy(net)
+        electrisim_runpp_robust(twin, algorithm=algorithm, calculate_voltage_angles=calculate_voltage_angles, init=init, run_control=False)
+    except Exception:
+        return False
+    for table in ('res_bus', 'res_line', 'res_trafo', 'res_trafo3w', 'res_impedance'):
+        if len(twin.get(table, ())):
+            net[table] = twin[table].copy()
+    return True
+
+
 def _electrisim_attach_park_controllers(net, in_data, algorithm='nr', calculate_voltage_angles=True, init='auto', quiet=False):
     """
     Attach pandapower BinarySearchControl (+ optional DroopControl) for Electrisim ParkController
@@ -8039,7 +8059,8 @@ def _electrisim_attach_park_controllers(net, in_data, algorithm='nr', calculate_
             electrisim_runpp(net, algorithm=algorithm, calculate_voltage_angles=calculate_voltage_angles,
                      init=init, run_control=False)
         except Exception as ex:
-            print(f'[ParkController] seed load flow failed (continuing with setpoints only): {ex}')
+            if not _park_seed_on_copy(net, algorithm, calculate_voltage_angles, init):
+                print(f'[ParkController] seed load flow failed (continuing with setpoints only): {ex}')
     net._electrisim_export_park_need_seed = need_seed
 
     attached = 0
@@ -8129,8 +8150,10 @@ def _electrisim_attach_park_controllers(net, in_data, algorithm='nr', calculate_
                     set_point = 0.0
             else:  # Q(P)
                 p_m, _q_m = _park_measure_p_q_at(net, boundary, idxs)
+                if p_m is None:         # nothing measured: the active power of the machines
+                    p_m = sum(float(net.sgen.at[i, 'p_mw']) for i in idxs)
                 set_point = _park_interp_xy(_park_parse_json_list(park.get('qp_characteristic_json')),
-                                           'p_mw', 'q_mvar', p_m if p_m is not None else 0.0)
+                                           'p_mw', 'q_mvar', p_m)
                 if set_point is None:
                     set_point = 0.0
 
@@ -8189,8 +8212,9 @@ def _electrisim_attach_park_controllers(net, in_data, algorithm='nr', calculate_
             _skip(park, f'unknown control mode {mode!r}')
             continue
 
-        # Clamp plant Q setpoint to sum of machine P–Q capability at current P
-        if use_q_cap and not voltage_ctrl:
+        # Clamp plant Q setpoint to sum of machine P–Q capability at current P. Not for Q measured at a busbar (q_terms): the cables
+        # and transformers in between add to it, and the controller itself keeps every machine inside its limits.
+        if use_q_cap and not voltage_ctrl and q_terms is None:
             qmin_sum = 0.0
             qmax_sum = 0.0
             have_lim = False

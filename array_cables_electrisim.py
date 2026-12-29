@@ -98,6 +98,16 @@ def _polygons(raw, what):
     return out
 
 
+def _lines(raw):
+    """Other cables the array cables may not cross: lines of [latitude, longitude]."""
+    out = []
+    for line in _list(raw, 'export cable routes', MAX_POLYGONS):
+        coords = line.get('coords')
+        if isinstance(coords, list) and 2 <= len(coords) <= 4 * MAX_VERTICES and all(isinstance(c, (list, tuple)) and len(c) == 2 for c in coords):
+            out.append({'coords': [[_number(c[0], 'Latitude', -84, 84), _number(c[1], 'Longitude', -180, 180)] for c in coords]})
+    return out
+
+
 def clean_params(raw):
     """The checked request for the worker. Raises InputError."""
     turbines = []
@@ -147,6 +157,7 @@ def clean_params(raw):
         'turbines': turbines, 'substations': substations, 'cables': cables,
         'areas': _polygons(raw.get('areas'), 'wind farm areas'),
         'exclusions': _polygons(raw.get('exclusions'), 'exclusion zones'),
+        'barriers': _lines(raw.get('barriers')),
         'voltage_kv': _number(raw.get('voltage_kv'), 'Array voltage (kV)', 1, 400, default=66),
         'power_factor': _number(raw.get('power_factor'), 'Power factor', 0.5, 1, default=0.95),
         'rating_factor': _number(raw.get('rating_factor'), 'Cable rating factor', 0.1, 2, default=1),
@@ -155,6 +166,7 @@ def clean_params(raw):
         'time_limit_s': _number(raw.get('time_limit_s'), 'Time limit (s)', low, high, default=default),
         'gap_pct': _number(raw.get('gap_pct'), 'Optimality gap (%)', 0, 20, default=0.5),
         'max_turbines_per_string': None if per_string is None else int(per_string),
+        'max_cable_types': int(_optional(raw.get('max_cable_types'), 'Different cable types', 1, MAX_CABLES) or 0) or None,
         'length_allowance_pct': _number(raw.get('length_allowance_pct') or 0, 'Length allowance (%)', 0, 100),
         'extra_per_end_m': _number(raw.get('extra_per_end_m') or 0, 'Extra cable per end (m)', 0, 5000),
         'detour_clearance_m': _number(raw['detour_clearance_m'] if raw.get('detour_clearance_m') not in (None, '')

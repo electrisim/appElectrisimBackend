@@ -14,6 +14,7 @@ the reactive power the onshore busbars must add. Half of its range is the STATCO
 """
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
@@ -21,7 +22,7 @@ import numpy as np
 import export_availability_electrisim as avail
 import owf_interlinks as interlinks
 import owf_library as lib
-from owf_network import STATCOM_VK, Plant
+from owf_network import STATCOM_VK, Plant, shared_busbar, statcom_bays
 
 SQ3 = math.sqrt(3.0)
 MAX_TRAFO_MVA = 500.0
@@ -179,9 +180,11 @@ def outage_hours(items, data_set):
     return hours
 
 
-def circuit_outage(kv_e, kv_g, sea_km, land_km, direct, data_set):
+def circuit_outage(kv_e, kv_g, sea_km, land_km, direct, data_set, overhead=False):
     items = [('sea_cable', kv_e, sea_km), ('sea_termination', kv_e, 1), ('sm_cb', kv_e, 1), ('sl_lv_cb', kv_e, 1)]
-    if land_km > 0:
+    if land_km > 0 and overhead:
+        items += [('land_ohl', kv_e, land_km), ('land_termination', kv_e, 1)]
+    elif land_km > 0:
         items += [('land_cable', kv_e, land_km), ('land_joint', kv_e, max(1, math.ceil(land_km))), ('land_termination', kv_e, 1)]
     if not direct:
         items += [('sl_trafo', kv_g, 1), ('sl_hv_cb', kv_g, 1)]
@@ -191,11 +194,25 @@ def circuit_outage(kv_e, kv_g, sea_km, land_km, direct, data_set):
 def _segment(cables, km, current_ka, eco, costs, kv, limit):
     """Cheapest cable of a short segment for its current: investment + losses."""
     fits = [c for c in cables if c['max_i_ka'] * limit >= current_ka]
-    if not fits:
-        return None
+    return min(fits, key=_segment_cost(km, current_ka, eco, costs), default=None)
+
+
+def _segment_cost(km, current_ka, eco, costs):
     square = float((eco.output ** 2 * eco.weight).sum())
-    return min(fits, key=lambda c: km * lib.cable_cost(costs, c)
-               + eco.value(8760 * square * 3 * current_ka ** 2 * c['r_ohm_per_km'] * km))
+    return lambda c: km * lib.cable_cost(costs, c) + eco.value(8760 * square * 3 * current_ka ** 2 * c['r_ohm_per_km'] * km)
+
+
+def cable_sets(pools, most):
+    """One cable for every place, with at most `most` different conductors (metal and cross-section). pools: {place: [cables]}."""
+    for some in itertools.product(*pools.values()):
+        if len({(c['material'], c['area_mm2']) for c in some if not lib.is_overhead(c)}) <= most:
+            yield dict(zip(pools, some))
+
+
+def cheapest_sets(pools, most, cost):
+    """cable_sets(), the cheapest one first. cost: {place: function of the cable}."""
+    price = {k: {id(c): cost[k](c) for c in pool} for k, pool in pools.items()}
+    return sorted(cable_sets(pools, most), key=lambda s: sum(price[k][id(c)] for k, c in s.items()))
 
 
 def reactive_estimate(req, q_turbine, charging, x_mvar, pn):
@@ -222,11 +239,17 @@ def circuit_capacity(ctx, kv, n_all, kms, steady=False):
     env, f = lib.env_key(ctx['env']), ctx['frequency']
     top = lambda pool: max(pool, key=lambda c: c['max_i_ka'])
     pools = {
-        'land': lambda: [lib.land_cable(kv, m, a, env, n_all, f) for m in ctx['land_materials'] for a in lib.LAND_SECTIONS[m]],
+        'land': lambda: [lib.land_cable(kv, m, a, env, n_all, f) for m, a in lib.land_choices(ctx, kv)],
         'landfall': lambda: [lib.sea_cable(kv, m, a, env, n_all, 'landfall', f) for m in ctx['landfall_materials'] for a in lib.LANDFALL_SECTIONS[m]],
         'sea': lambda: [lib.sea_cable(kv, m, a, env, 1, 'sea', f) for m in ctx['sea_materials'] for a in lib.SEA_SECTIONS[m]]}
     names = [k for k in ('land', 'landfall', 'sea') if kms[k] > 0]
-    cables = {k: top(pools[k]()) for k in names}
+    if ctx['export_sections'] < len(names):         # the set whose weakest cable carries most
+        carries = lambda s: [c['max_i_ka'] for c in s.values()]
+        cables = max(cable_sets({k: pools[k]() for k in names}, ctx['export_sections']), key=lambda s: (min(carries(s)), sum(carries(s))), default=None)
+        if cables is None:
+            raise DesignError('No cross-section is available for the submarine cable, the landfall and the land cable alike. Allow more cross-sections for the export cables, or the same metal everywhere.')
+    else:
+        cables = {k: top(pools[k]()) for k in names}
     chain = [({**cables[k], 'loss_factor': 1.0} if steady else cables[k], kms[k]) for k in names]
     lo, hi = 0.0, 1.5 * SQ3 * kv * max(c['max_i_ka'] for c in cables.values())
     for _ in range(12):
@@ -265,6 +288,15 @@ MAX_CIRCUITS = 8
 WORDS = {'land': 'land cable', 'landfall': 'landfall', 'sea': 'submarine cable'}
 
 
+def mark_flows(row):
+    """The load flows with the reactive power of the grid code decide how many cables are enough; the first estimate stays next to it."""
+    for t in row['tries']:
+        t['estimate_fits'] = t.get('estimate_fits', t['fits'])
+        r = next((r for r in row['with_mvar'] if r['circuits'] == t['circuits']), None)
+        if r:
+            t['fits'], t['mvar_loading_pct'] = r['fits'], r['loading_pct']
+
+
 def circuits_needed(ctx, layout, kv, direct):
     """The number of export circuits per offshore substation: the smallest one whose circuits carry the power, and up to two
     more to compare by cost. Fills ctx['circuit_table'] with the calculation. Returns the numbers to calculate, and those of them
@@ -285,10 +317,17 @@ def circuits_needed(ctx, layout, kv, direct):
         if fits:
             need = n
             break
+    # with the reactive power of the grid code it can take more (loading_with_mvar)
+    if need is not None and ctx['flow_count'].get(key, 0) > need:
+        for n in range(need + 1, min(ctx['flow_count'][key], MAX_CIRCUITS) + 1):
+            last = circuit_capacity(ctx, kv, n * len(stations), kms)
+            tries.append({'circuits': n, 'mw': mw / n, 'capacity_mw': last['mw'], 'loading_pct': last['loading'](mw / n), 'fits': True})
+        need = min(ctx['flow_count'][key], MAX_CIRCUITS)
     course = last['course'](mw / (need or MAX_CIRCUITS))
+    overhead = kms['land'] > 0 and lib.land_choices(ctx, kv)[0][0] == lib.OVERHEAD
     metals = {}
     for metal in ('copper', 'aluminium'):                               # what each conductor would need on its own
-        if all(metal in ctx[f'{k}_materials'] for k in ('sea', 'landfall', 'land')):
+        if all(metal in ctx[f'{k}_materials'] for k in ('sea', 'landfall') + (() if overhead else ('land',))):
             own = {**ctx, **{f'{k}_materials': [metal] for k in ('sea', 'landfall', 'land')}}
             for n in range(1, MAX_CIRCUITS + 1):
                 r = circuit_capacity(own, kv, n * len(stations), kms)
@@ -297,17 +336,102 @@ def circuits_needed(ctx, layout, kv, direct):
             else:
                 n = None
             metals[metal] = {'needed': n, 'capacity_mw': r['mw'], 'cable': r['cable'], 'rating_a': r['rating_a']}
-    row = {'kv': kv, 'stations': len(stations), 'station_mw': mw, 'capacity_mw': last['mw'], 'limit': WORDS[last['piece']], 'cable': last['cable'],
+    row = {'kv': kv, 'stations': len(stations), 'station_mw': mw, 'capacity_mw': last['mw'], 'limit': 'overhead line' if overhead and last['piece'] == 'land' else WORDS[last['piece']], 'overhead': overhead, 'cable': last['cable'],
            'steady_mw': circuit_capacity(ctx, kv, (need or MAX_CIRCUITS) * len(stations), kms, steady=True)['mw'],
            'max_circuit_mw': MAX_CIRCUIT_MW, 'needed': None if need is None else need * len(stations), 'needed_per_station': need, 'tries': tries, 'metals': metals, 'course': course,
            'charging_total_a': 1000 * last['charging_mvar'] / (SQ3 * kv),
-           **{k: last[k] for k in ('rating_a', 'charging_mvar', 'charging_a', 'km', 'alone_mw')}, 'kms': kms, 'load_flow': before['load_flow'] if before else {}}
+           **{k: last[k] for k in ('rating_a', 'charging_mvar', 'charging_a', 'km', 'alone_mw')}, 'kms': kms, 'load_flow': before['load_flow'] if before else {},
+           'with_mvar': before.get('with_mvar', []) if before else []}
+    mark_flows(row)
     chosen, more = ctx['circuits_per_station'], 2 if ctx['circuits_rule'] == 'compare' else 0
     row['compare'] = chosen or ([] if need is None else [n for n in range(need, need + more + 1) if n <= MAX_CIRCUITS])
     row['spare'] = [] if chosen or need is None or more or need == MAX_CIRCUITS else [need + 1]
     row['given'] = bool(chosen)
     ctx['circuit_table'][key] = row
     return row['compare'], row['spare']
+
+
+def _plain_layout(ctx, stations):
+    """An array layout that only stands for the power of the substations, for load flows before the array cables are known:
+    48 equal strings of 3 km each, which any number of circuits and transformers can share."""
+    kv, m = ctx['array_voltages'][0], 48
+    cable = {**lib.sea_cable(kv, 'aluminium', max(lib.ARRAY_SECTIONS[int(kv)]['aluminium']), lib.env_key(ctx['env']), 1, 'array', ctx['frequency']), 'kind': 'array'}
+    strings, sections = [], []
+    for s in stations:
+        for _ in range(m):
+            k = len(strings) + 1
+            strings.append({'string': k, 'substation': s['id'], 'n': 1, 'mw': s['mw'] / m, 'length_km': 3.0, 'max_loading_pct': 10.0, 'turbines': []})
+            sections.append({'string': k, 'cable': 0, 'from': f't{k}', 'to': s['id'], 'length_km': 3.0, 'load_mw': s['mw'] / m, 'normally_open': False, 'coords': []})
+    return {'index': 0, 'kv': kv, 'cables': [cable], 'stations': stations, 'strings': strings, 'sections': sections, 'totals': {'losses_mw': 0.006 * ctx['installed_mw']},
+            'cable_totals': [], 'charging_mvar': 0.05 * ctx['installed_mw'], 'checks': {}, 'plain': True}
+
+
+def loading_with_mvar(ctx, stations, kv, n, stopped=lambda: False):
+    """Load flows with n export circuits per substation and the largest cables at every corner of the P-Q and U-Q requirement, with the
+    reactive power the grid code asks for. The turbines give as much of theirs as loads the cables least; STATCOMs and shunt reactors
+    give the rest. Returns the hardest corner and the current along the cable there, or None without a solution."""
+    layout, f, env = _plain_layout(ctx, stations), ctx['frequency'], lib.env_key(ctx['env'])
+    direct, n_all = abs(kv - ctx['grid']['kv']) <= 0.06 * ctx['grid']['kv'], n * len(stations)
+    mw = max(s['mw'] for s in stations)
+    k = max(1 if n > 1 else 2, math.ceil(mw / n / 0.95 / MAX_TRAFO_MVA))
+    kms = (max(s['sea_km'] for s in stations), ctx['landfall_km'] if ctx['has_landfall'] else 0.0, ctx['land_km'] + (ctx['grid_km'] if direct else 0.0))
+    top = lambda pool: max(pool, key=lambda c: c['max_i_ka'])
+    pools = {'sea': [lib.sea_cable(kv, m, a, env, 1, 'sea', f) for m in ctx['sea_materials'] for a in lib.SEA_SECTIONS[m]],
+             'landfall': [lib.sea_cable(kv, m, a, env, n_all, 'landfall', f) for m in ctx['landfall_materials'] for a in lib.LANDFALL_SECTIONS[m]] if kms[1] > 0 else [],
+             'land': [lib.land_cable(kv, m, a, env, n_all, f) for m, a in lib.land_choices(ctx, kv)] if kms[2] > 0 else []}
+    pools = {key: pool for key, pool in pools.items() if pool}
+    carries = lambda s: [c['max_i_ka'] for c in s.values()]
+    cables = {key: top(pool) for key, pool in pools.items()} if ctx['export_sections'] >= len(pools) else \
+        max(cable_sets(pools, ctx['export_sections']), key=lambda s: (min(carries(s)), sum(carries(s))), default=None)
+    if cables is None:
+        return None
+    cables = tuple(cables.get(key) for key in ('sea', 'landfall', 'land'))
+    splits = [split_strings(layout, s['id'], n, k) for s in stations]
+    chain = [x for x in ((cables[2], kms[2]), (cables[1], kms[1]), (cables[0], kms[0])) if x[0] is not None]
+    q_curve = np.array([[r['p_mw'], r['q_max_mvar']] for r in plant_q_curve(ctx['turbine'])], float)
+    q_turbine = lambda p: float(np.interp(p * ctx['turbine']['p_mw'], *q_curve.T)) / ctx['turbine']['p_mw'] * ctx['installed_mw']
+    o = _option(ctx, layout, kv, direct, n, k, splits, _power(ctx, splits), cables, kms, cable_profile(chain, kv, mw / n, f), q_turbine)
+    plant, corners = Plant(to_design(ctx, layout, o, 1.0)), ctx['requirement'] or [(1.0, 1.0, 0.0, 0.0)]
+
+    def course():
+        """Current along the cable of the first circuit as the plant is solved now."""
+        points, pieces = plant.along_export(0, reactive=True)
+        places, start = [], 0.0
+        for kind, km, _i in pieces:
+            here = [p for p in points if start - 1e-3 <= p[0] <= start + km + 1e-3]
+            value, _amps, q = plant.worst.get(kind, (0.0, 0.0, 0.0))
+            places.append({'place': kind, 'km': km, 'from_km': start, 'cable': o['cables'][kind]['name'], 'rating_a': 1000 * lib.for_share(o['cables'][kind], q)['max_i_ka'],
+                           'current_a': 1000 * max(p[1] for p in here), 'charging_a': 1000 * max(p[2] for p in here), 'loading_pct': value})
+            start += km
+        return {'places': places, 'km': [round(p[0], 3) for p in points], 'current_a': [1000 * p[1] for p in points], 'charging_a': [1000 * p[2] for p in points]}
+
+    best = None
+    for share in sorted(ctx['q_shares']):
+        if stopped():
+            return None
+        seen = {}
+
+        def look(row):
+            if not seen or row['export'] > seen['row']['export']:
+                seen.update(row=row, course=course())
+        missing = []
+        rows = reactive_need(plant, corners, ctx['installed_mw'], share, look, missing)
+        if 3 * len(missing) > len(rows) + len(missing):         # with this much reactive power from the turbines there is no way to run the plant
+            continue
+        worst = seen['row']
+        if best is None or worst['export'] < best[1]['export'] - 0.05:
+            best = share, worst, rows, seen['course'], len(missing)
+        elif worst['export'] > best[1]['export'] + 0.5:         # past the lowest loading: more from the turbines only adds current
+            break
+        if best[1]['export'] <= 100.0 * ctx['loading_limit']:
+            break
+    if best is None:
+        return None
+    share, worst, rows, along, left_out = best
+    hi, lo = _bounds(rows)
+    return {'circuits': n, 'loading_pct': worst['export'], 'fits': worst['export'] <= 100.0 * ctx['loading_limit'] + 0.05, 'p_pu': worst['p'], 'u_pu': worst['u'], 'q_mvar': worst['q_req'],
+            'q_share_pct': 100 * share, 'injection_mvar': [lo, hi], 'corners': len(corners), 'missing': left_out,
+            'course': along}
 
 
 def options(ctx, layouts):
@@ -339,7 +463,7 @@ def options(ctx, layouts):
                 if any(s is None for s in splits):
                     reject('fewer strings than transformer busbars')
                     continue
-                power = [[sum(sec['mw'] for sec in c) for c in s] for s in splits]
+                power = _power(ctx, splits)
                 worst = max(max(p) for p in power)
                 if worst > MAX_CIRCUIT_MW:
                     reject(f'{n_all} circuit(s): more than {MAX_CIRCUIT_MW:g} MW on one of them')
@@ -349,7 +473,7 @@ def options(ctx, layouts):
                 lf_km = ctx['landfall_km'] if ctx['has_landfall'] else 0.0
                 sea_km = max(s['sea_km'] for s in stations)
                 i_worst = worst / (SQ3 * kv) * 1.02
-                land_all = [lib.land_cable(kv, m, a, env, n_all, f) for m in ctx['land_materials'] for a in lib.LAND_SECTIONS[m]]
+                land_all = [lib.land_cable(kv, m, a, env, n_all, f) for m, a in lib.land_choices(ctx, kv)]
                 lf_all = [lib.sea_cable(kv, m, a, env, n_all, 'landfall', f) for m in ctx['landfall_materials'] for a in lib.LANDFALL_SECTIONS[m]]
                 # the current is an estimate: when no section fits it, the largest one goes on to the chain model, which decides
                 # with the charging current, as the calculation of the number of cables does
@@ -363,7 +487,13 @@ def options(ctx, layouts):
                         chain = lambda land_, fall_: [x for x in ((land_, land_km), (fall_, lf_km), (sea, sea_km)) if x[0] is not None]
                         top = cable_profile(chain(land, fall), kv, worst, f)
                         land_, fall_ = land, fall
-                        if top['loading'] > limit and sea_km > 0:        # a larger cable on land may be all it takes
+                        few = ctx['export_sections'] < 1 + (land is not None) + (fall is not None)
+                        if few:
+                            found_set = _few_sections(ctx, kv, worst, i_worst, sea, {'land': (land_all, land_km), 'landfall': (lf_all, lf_km), 'sea': ([sea], sea_km)}, limit)
+                            if found_set is None:
+                                continue
+                            land_, fall_, top = found_set
+                        elif top['loading'] > limit and sea_km > 0:        # a larger cable on land may be all it takes
                             for _ in range(4):
                                 piece = {id(c): q[0] for (c, _km), q in zip(chain(land_, fall_), top['pieces'])}
                                 changed = False
@@ -392,6 +522,25 @@ def options(ctx, layouts):
                             if worst > 1.02 * even else 'no cable carries the current'))
     out.sort(key=lambda o: o['lcc'])
     return out, rejected
+
+
+def _few_sections(ctx, kv, worst, i_worst, sea, places, limit):
+    """Land cable and landfall cable for a submarine cable, with no more different conductors than the user allows: the cheapest set
+    that carries the power. Returns (land, landfall, chain model), or None."""
+    pools = {k: [c for c in pool if c['max_i_ka'] * limit >= 0.95 * i_worst] for k, (pool, km) in places.items() if km > 0 or k == 'sea'}
+    cost = {k: _segment_cost(places[k][1], i_worst, ctx['eco'], ctx['costs']) for k in pools}
+    small = {k: 0.0 for k in pools}                              # ratings that turned out to be too small
+    for some in cheapest_sets(pools, ctx['export_sections'], cost):
+        if any(c['max_i_ka'] <= small[k] for k, c in some.items()):
+            continue
+        chain = [(some[k], places[k][1]) for k in ('land', 'landfall', 'sea') if k in some]
+        top = cable_profile(chain, kv, worst, ctx['frequency'])
+        if top['loading'] <= limit:
+            return some.get('land'), some.get('landfall'), top
+        for k, piece in zip([k for k in ('land', 'landfall', 'sea') if k in some], top['pieces']):
+            if piece[0] > limit:
+                small[k] = max(small[k], some[k]['max_i_ka'])
+    return None
 
 
 def conductors(ctx, layouts, everything, o):
@@ -424,13 +573,27 @@ def conductors(ctx, layouts, everything, o):
             ('landfall', 'Landfall cable', o['circuits'][0]['landfall_km'], lib.LANDFALL_SECTIONS, lambda m, a: lib.sea_cable(o['export_kv'], m, a, env, n, 'landfall', f)),
             ('land', 'Land cable', o['circuits'][0]['land_km'], lib.LAND_SECTIONS, lambda m, a: lib.land_cable(o['export_kv'], m, a, env, n, f))):
         rows = []
-        for m in ctx[f'{key}_materials'] if km > 0 else ():
+        if key == 'land' and lib.is_overhead(o['cables']['land']):
+            continue
+        # with fewer cross-sections than places one cable cannot be compared on its own
+        for m in ctx[f'{key}_materials'] if km > 0 and ctx['export_sections'] >= sum(o['cables'][p] is not None for p in ('sea', 'landfall', 'land')) else ():
             c = _segment([rate(m, a) for a in sections[m]], km, i, eco, costs, o['export_kv'], ctx['loading_limit'])
             if c:
                 rows.append({'material': m, 'cable': c['name'],
                              'cost': n * (km * lib.cable_cost(costs, c) + eco.value(8760 * square * 3 * i ** 2 * c['r_ohm_per_km'] * km))})
         part(key, name, rows)
     return out
+
+
+def _power(ctx, splits):
+    """MW of every export circuit of every substation. Circuits that are joined at an offshore busbar share the power of the substation evenly."""
+    power = [[sum(sec['mw'] for sec in c) for c in s] for s in splits]
+    return power if ctx['busbars']['offshore_export'] == 'block' else [[sum(p) / len(p)] * len(p) for p in power]
+
+
+def _place(ctx, o):
+    """What owf_network.shared_busbar() and statcom_bays() need of an option."""
+    return {'direct': o['direct'], 'hvdc': o.get('hvdc'), 'busbars': ctx['busbars'], 'circuits': o['circuits']}
 
 
 def fixed_option(ctx, layout, fixed):
@@ -443,7 +606,7 @@ def fixed_option(ctx, layout, fixed):
     splits = [split_strings(layout, s['id'], n, k) for s in stations]
     if any(s is None for s in splits):
         raise DesignError(f'There are fewer array cable strings than the {n * k} transformer busbars of a substation. Choose fewer circuits or transformers.')
-    power = [[sum(sec['mw'] for sec in c) for c in s] for s in splits]
+    power = _power(ctx, splits)
     kms = max(s['sea_km'] for s in stations), ctx['landfall_km'] if ctx['has_landfall'] else 0.0, ctx['land_km'] + (ctx['grid_km'] if direct else 0.0)
     n_all, cable = n * len(stations), lambda key: fixed[key]
     sea = lib.sea_cable(kv, *cable('sea'), env, 1, 'sea', f)
@@ -506,7 +669,10 @@ def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_tu
     # reactive power: offshore reactor from the best sharing of the charging, the rest onshore
     absorbed = -top['q_sea']                  # the cable pushes this into the offshore busbar at full power
     x_off = off['vk_percent'] / 100.0 * (worst / k / 0.98) ** 2 / off['sn_mva'] * k
-    q_off = max(0.0, absorbed - x_off - 0.15 * worst)
+    relief = 0.0
+    if ctx['turbine_q'] == 'compensate':      # what the turbines behind this busbar can absorb at full power
+        relief = min(max(ctx['q_shares']), array_share_limit(ctx, layout)) * abs(plant_q_curve(ctx['turbine'])[-1]['q_min_mvar']) / ctx['turbine']['p_mw'] * worst
+    q_off = max(0.0, absorbed - x_off - 0.15 * worst - relief)
     q_off = 0.0 if q_off < 30 else round(q_off / 10) * 10.0
     if ctx['offshore_reactor'] == 'none':
         q_off = 0.0
@@ -517,7 +683,7 @@ def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_tu
     charging = top['charging'] * n_all + layout['charging_mvar']
     series = n_all * x_off + (0 if direct else n_all * on['vk_percent'] / 100.0 * (worst / 0.98) ** 2 / on['sn_mva'])
     series += len(ctx['turbines']) * tw['vk_percent'] / 100.0 * ctx['turbine']['p_mw'] ** 2 / tw['sn_mva']
-    q_s, q_r = reactive_estimate(ctx['requirement'], q_turbine, charging - n_all * q_off, series, pn)
+    q_s, q_r = reactive_estimate(ctx['requirement'], q_turbine if max(ctx['q_shares']) > 0 else lambda p: 0.0, charging - n_all * q_off, series, pn)
     statcom, reactor = _step(q_s / n_all), _step(q_r / n_all)
     if fixed:
         statcom, reactor = fixed['statcom_mvar'], fixed['reactor_on_mvar']
@@ -531,7 +697,7 @@ def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_tu
     capacity = worst / top['loading'] * 1.0
     if on:
         capacity = min(capacity, on['sn_mva'] * 0.97)
-    hours_circuit = [circuit_outage(kv, grid['kv'], s['sea_km'] + lf_km, land_km, direct, ctx['data_set']) for s in stations]
+    hours_circuit = [circuit_outage(kv, grid['kv'], s['sea_km'] + lf_km, land_km, direct, ctx['data_set'], lib.is_overhead(land)) for s in stations]
     for s, hours in zip(stations, hours_circuit):
         ens += n * hours / 8760.0 * eco.lost_energy(s['mw'], (n - 1) * capacity)
     o = {'layout': layout['index'], 'array_kv': layout['kv'], 'stations': len(stations), 'export_kv': kv, 'direct': direct,
@@ -547,7 +713,7 @@ def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_tu
         loss['auxiliary'] = len(stations) * ctx['aux']['load_mw'] * np.ones(5)
         o['loss_mw']['auxiliary'] = [float(x) for x in loss['auxiliary']]
     hours_trafo = outage_hours([('sl_trafo', kv, 1), ('sm_cb', kv, 1), ('sl_mv_cb', layout['kv'], 1)], ctx['data_set'])
-    o['interlink'] = interlinks.compare(ctx, layout, o, hours_circuit, hours_trafo)
+    o['interlink'] = None if layout.get('plain') else interlinks.compare(ctx, layout, o, hours_circuit, hours_trafo)
     if o['interlink'] and o['interlink']['design']:
         ens = max(0.0, ens - o['interlink']['design']['saved_mwh'])
     o['ens_mwh'] = ens
@@ -567,19 +733,19 @@ def _grid_cables(ctx, fixed=None):
     square = float((eco.output ** 2 * eco.weight).sum())
     for n in [fixed['n_grid']] if fixed else range(ctx['min_grid_circuits'], 7):
         i = pn * corner_factor(ctx['requirement']) / n / (SQ3 * grid['kv'])
-        pool = [lib.land_cable(grid['kv'], m, a, env, n, ctx['frequency']) for m in ctx['land_materials'] for a in lib.LAND_SECTIONS[m]]
+        pool = [lib.land_cable(grid['kv'], m, a, env, n, ctx['frequency']) for m, a in lib.land_choices(ctx, grid['kv'], 'grid')]
         fits = [lib.land_cable(grid['kv'], *fixed['grid'], env, n, ctx['frequency'])] if fixed else \
             [c for c in pool if c['max_i_ka'] * ctx['loading_limit'] >= i]
         for c in fits:
-            hours = outage_hours([('land_cable', grid['kv'], ctx['grid_km']), ('land_termination', grid['kv'], 2),
-                                  ('sl_hv_cb', grid['kv'], 2)], ctx['data_set'])
+            way = [('land_ohl', grid['kv'], ctx['grid_km'])] if lib.is_overhead(c) else [('land_cable', grid['kv'], ctx['grid_km']), ('land_termination', grid['kv'], 2)]
+            hours = outage_hours(way + [('sl_hv_cb', grid['kv'], 2)], ctx['data_set'])
             ens = n * hours / 8760.0 * eco.lost_energy(pn, (n - 1) * c['max_i_ka'] * SQ3 * grid['kv'] * 0.95)
             total = n * (ctx['grid_km'] * lib.cable_cost(costs, c) + 2 * lib.bay_cost(costs, grid['kv'])) + eco.value(
                 ens + 8760 * square * n * 3 * i ** 2 * c['r_ohm_per_km'] * ctx['grid_km'])
             if best is None or total < best[0]:
                 best = (total, c, n, ens)
     if best is None:
-        raise DesignError(f'No land cable for {grid["kv"]:g} kV carries {pn:g} MW to the connection point.')
+        raise DesignError(f'No {"overhead line" if ctx["grid_line"] == lib.OVERHEAD else "land cable"} for {grid["kv"]:g} kV carries {pn:g} MW to the connection point.')
     return best[1:]
 
 
@@ -602,9 +768,10 @@ def price_option(ctx, layout, o):
         capex['landfall'] = sum(c['landfall_km'] * lib.cable_cost(costs, cable['landfall']) for c in o['circuits']) + \
             n * costs['landfall_per_circuit']
     if cable['land']:
-        capex['land_cables'] = sum(c['land_km'] * lib.cable_cost(costs, cable['land']) for c in o['circuits'])
+        overhead = lib.is_overhead(cable['land'])
+        capex['land_line' if overhead else 'land_cables'] = sum(c['land_km'] * lib.cable_cost(costs, cable['land']) for c in o['circuits']) + (n * costs['ohl_transition'] if overhead else 0.0)
     if cable['grid']:
-        capex['grid_cables'] = o['n_grid'] * ctx['grid_km'] * lib.cable_cost(costs, cable['grid'])
+        capex['grid_line' if lib.is_overhead(cable['grid']) else 'grid_cables'] = o['n_grid'] * ctx['grid_km'] * lib.cable_cost(costs, cable['grid'])
     trafo = lambda t: costs['trafo_fixed'] + costs['trafo_per_mva'] * t['sn_mva']
     capex['offshore_transformers'] = nk * trafo(o['trafo_off']) * costs['offshore_factor']
     if o['aux']:
@@ -621,13 +788,15 @@ def price_option(ctx, layout, o):
         capex['harmonic_filter'] = costs['filter_fixed'] + costs['filter_per_mvar'] * o['filter_mvar']
     if o['filter_reactor_mvar']:
         capex['filter_reactor'] = reactor(o['filter_reactor_mvar'])
-    bays_e = 2 * n + (n if o['reactor_off_mvar'] else 0) + (n if o['reactor_on_mvar'] else 0) + (n if o['statcom_mvar'] else 0) + nk
+    # behind a busbar of its own the grid transformer needs no circuit breaker at the export voltage, at a common one it does
+    bays_on = n * (1 + (o['reactor_on_mvar'] > 0) + (o['statcom_mvar'] > 0) + shared_busbar(_place(ctx, o), 'onshore'))
+    bays_off = n * (1 + (o['reactor_off_mvar'] > 0)) + nk
     bays_g = (0 if o['direct'] else n) + 2 * o['n_grid'] + (1 if o['filter_mvar'] else 0) + (1 if o['filter_reactor_mvar'] else 0)
     ids = {s['id'] for s in layout['stations']}
     bays_a = sum(1 for s in layout['sections'] if not s['normally_open'] and s['to'] in ids) + nk * (2 if o['aux'] else 1)       # a ring has two
-    o['bays'] = {'export': bays_e, 'grid': bays_g, 'array': bays_a}
-    twice = lambda place: costs['double_busbar_factor'] if ctx['busbars'][place] == 'double' else 1.0
-    capex['switchgear'] = bays_e * lib.bay_cost(costs, o['export_kv']) + bays_g * lib.bay_cost(costs, grid['kv']) * twice('onshore') + \
+    o['bays'] = {'export': bays_on + bays_off, 'grid': bays_g, 'array': bays_a}
+    twice = lambda place: costs['double_busbar_factor'] if ctx['busbars'].get(place) == 'double' else 1.0
+    capex['switchgear'] = (bays_on * twice('onshore' if o['direct'] else 'onshore_export') + bays_off * twice('offshore_export')) * lib.bay_cost(costs, o['export_kv']) + bays_g * lib.bay_cost(costs, grid['kv']) * twice('onshore') + \
         bays_a * lib.bay_cost(costs, o['array_kv']) * twice('offshore')
     capex['offshore_platforms'] = sum(costs['platform_fixed'] + costs['platform_per_mw'] * s['mw'] for s in layout['stations'])
     capex['onshore_substation'] = costs['onshore_station_fixed'] + costs['onshore_station_per_mw'] * ctx['installed_mw']
@@ -662,23 +831,50 @@ def to_design(ctx, layout, option, q_share=1.0):
     chosen = option['interlink'] and option['interlink']['design']
     link = chosen and {'kind': chosen['kind'], 'cable': chosen['data'], 'parallel': chosen['parallel'], 'links': option['interlink']['links']}
     return {'frequency': ctx['frequency'], 'aux': option['aux'], 'interlink': link, 'busbars': ctx['busbars'], 'grid': ctx['grid'], 'grid_km': 0.0 if option['direct'] else ctx['grid_km'],
-            'turbine': {**ctx['turbine'], 'wind': ctx['weather'], 'q_curve': plant_q_curve(ctx['turbine'])}, 'turbines': ctx['turbines'], 'trafo_wt': ctx['trafo_wt'], 'layout': layout,
-            'q_share': q_share, **{k: option[k] for k in (
+            'turbine': {**ctx['turbine'], 'wind': ctx['weather'], 'q_curve': plant_q_curve(ctx['turbine']), 'q_curve_full': ctx['turbine']['q_curve']}, 'turbines': ctx['turbines'],
+            'trafo_wt': ctx['trafo_wt'], 'layout': layout, 'q_share': q_share, 'turbine_q': ctx['turbine_q'], **{k: option[k] for k in (
                 'array_kv', 'export_kv', 'direct', 'circuits', 'cables', 'n_grid', 'trafo_off', 'trafo_on', 'reactor_off_mvar',
                 'reactor_on_mvar', 'statcom_mvar', 'filter_mvar', 'filter_reactor_mvar')}}
 
 
-def reactive_need(plant, requirement, pn, share):
-    """Injection needed at the onshore busbars at every corner, and the highest loadings there."""
+def reactive_need(plant, requirement, pn, share, look=None, missing=None):
+    """Injection needed at the onshore busbars at every corner, and the highest loadings there. look(row): called while the plant is solved
+    at that corner. missing: a list for the corners without a solution; without it one of them is an error."""
     rows = []
     for p, u, q_min, q_max in requirement:
         for side, target in ((1, q_max), (-1, q_min)):
-            need, r = plant.statcom_need(target * pn, max(p, 0.01), u, side, share)
+            try:
+                need, r = plant.statcom_need(target * pn, max(p, 0.01), u, side, share)
+            except ValueError:
+                if missing is None:
+                    raise
+                missing.append((p, u, target * pn))
+                continue
             # turbines give less if the requirement is met without the STATCOM; the need is then on the easy side
             rows.append({'p': p, 'u': u, 'side': side, 'q_req': target * pn, 'need': need, **{k: r['loading'][k] for k in ('export', 'sea', 'landfall', 'land')},
                          'trafo_on': r['loading']['trafo_on'], 'trafo_off': r['loading']['trafo_off'], 'array': r['loading']['array'],
                          'grid': r['loading']['grid']})
+            if look:
+                look(rows[-1])
     return rows
+
+
+def _settled(plant, rows, pn, share, low, high, over):
+    """The corners with the loadings they really have when the injection may lie between low and high: the turbines give no more than that asks for,
+    while `rows` are at the end of their range. Only where over(row): the others hold in any case."""
+    out = []
+    for row in rows:
+        if share and over(row):
+            for start in (0.0, row['side']):
+                try:
+                    _, r, used = plant.within(row['q_req'], max(row['p'], 0.01), row['u'], share, low, high, start)
+                except ValueError:
+                    continue
+                if r['loading']['export'] < row['export'] or r['loading']['trafo_on'] < row['trafo_on']:
+                    row = {**row, 'used': used, **{k: r['loading'][k] for k in ('export', 'sea', 'landfall', 'land', 'trafo_on', 'trafo_off', 'array', 'grid')}}
+                break
+        out.append(row)
+    return out
 
 
 def _bounds(rows):
@@ -699,10 +895,15 @@ def size_reactive(ctx, layout, option, cancelled=lambda: False):
     """STATCOM, onshore reactor and the used share of the turbines' reactive power for the requirement.
 
     Reactive power from the turbines saves STATCOM rating but loads the export cable. Each share is priced with the
-    cables it needs, and the cheapest one is taken. Changes the option."""
-    limit = array_share_limit(ctx, layout)
+    cables it needs, and the cheapest one is taken. Where the turbines are to compensate the export cables, the share with the
+    fewest Mvar of reactors and STATCOMs is taken, among those that need no larger cables. Changes the option."""
+    limit, compensate, table = array_share_limit(ctx, layout), ctx['turbine_q'] == 'compensate', None
     shares = sorted(s for s in ctx['q_shares'] if s <= limit) or [round(limit, 2)]
-    for _round in range(4):
+    if compensate and max(shares) < max(ctx['q_shares']):         # as much as the array cables carry
+        shares = sorted({*shares, math.floor(20 * limit) / 20 or round(limit, 2)})
+    before, tried, round_ = dict(option), list(shares), 0
+    while round_ < 4:
+        round_ += 1
         plant, trials = Plant(to_design(ctx, layout, option, 1.0)), []
         for share in shares:
             if cancelled():
@@ -713,20 +914,46 @@ def size_reactive(ctx, layout, option, cancelled=lambda: False):
                 if trials:
                     break
                 continue
-            trial, changed = _compensation(ctx, option, rows, share)
+            trial, changed = _compensation(ctx, option, rows, share, plant)
             price_option(ctx, layout, trial)
             trials.append((bool(trial.get('notes')), trial['lcc'], changed, trial))
-            if _span(rows) <= 0 and not changed:        # the turbines cover it; more of it changes nothing
+            if _span(rows) <= 0 and not changed and not compensate:        # the turbines cover it; more of it changes nothing
                 break
         if not trials:
-            raise DesignError('The load flow has no solution at a corner of the reactive power requirement. '
-                              'Check the short-circuit power and the voltages of the requirement.')
-        _, _, changed, best = min(trials, key=lambda t: t[:2])
+            tried = [s for s in tried if s not in shares] if round_ > 1 else []
+            if not tried:
+                raise DesignError('The load flow has no solution at a corner of the reactive power requirement. '
+                                  'Check the short-circuit power and the voltages of the requirement.')
+            for row in table:                           # with its reactors the best share has no solution after all: on with the others
+                row['fits'] = row['fits'] and row['share_pct'] / 100 not in shares
+            option.clear()
+            option.update(before)
+            shares, round_ = tried, 0
+            continue
+        found = [t[3] for t in trials]
+        cables = [sum(t['capex'].get(k, 0.0) for k in ('submarine_cables', 'landfall', 'land_cables', 'land_line')) for t in found]
+        least = min((c for c, t in zip(cables, found) if not t.get('notes')), default=0.0) * 1.005
+        installed = lambda t: t['n_circuits'] * (t['reactor_off_mvar'] + t['reactor_on_mvar'] + t['statcom_mvar'])
+        rank = lambda i: (trials[i][0], max(0.0, cables[i] - least), installed(found[i]), trials[i][1]) if compensate else trials[i][:2]
+        _, _, changed, best = trials[min(range(len(trials)), key=rank)]
+        if table is None:                               # what every share would mean, for the results
+            table = [{'share_pct': 100 * t['q_share'], 'reactors_mvar': t['n_circuits'] * (t['reactor_off_mvar'] + t['reactor_on_mvar']), 'statcom_mvar': t['n_circuits'] * t['statcom_mvar'],
+                      'loading_pct': max((r['export'] for r in t['need']), default=0.0), 'cable': t['cables']['sea']['name'], 'capex': t['capex_total'], 'lcc': t['lcc'], 'fits': not t.get('notes')} for t in found]
         option.update(best)
+        option['turbine_q_table'] = table
         if not changed:
             break
         shares = [option['q_share']]                    # once more with the new cables
     return option
+
+
+def switching_reactor(ctx, o):
+    """Onshore reactor of a circuit (Mvar) with which switching its cable on, before any turbine runs, changes the voltage at the connection point by
+    no more than the limit."""
+    c = max(o['circuits'], key=lambda x: x['sea_km'])
+    pieces = [(o['cables'][k], c[f'{k}_km']) for k in ('land', 'landfall', 'sea') if o['cables'][k] and c[f'{k}_km'] > 0]
+    _, q = open_end_voltage(pieces, o['export_kv'], ctx['frequency'], 1.0, o['reactor_off_mvar'])
+    return max(0.0, q - 0.9 * ctx['step_limit_pct'] / 100.0 * ctx['grid']['s_sc_min_mva'])
 
 
 def array_share_limit(ctx, layout):
@@ -739,41 +966,69 @@ def array_share_limit(ctx, layout):
     return min(1.0, math.sqrt(max(0.0, room)) / full) if full > 0 else 1.0
 
 
-def _compensation(ctx, option, rows, share):
+def _compensation(ctx, option, rows, share, plant):
     """A copy of the option with the cables, transformers, reactors and STATCOMs these corners need."""
     n, f, env = option['n_circuits'], ctx['frequency'], lib.env_key(ctx['env'])
-    o = {**option, 'cables': dict(option['cables']), 'loss_mwh': dict(option['loss_mwh']), 'q_share': share, 'need': rows}
+    o = {**option, 'cables': dict(option['cables']), 'loss_mwh': dict(option['loss_mwh']), 'q_share': share}
     o.pop('notes', None)
-    changed = False
+    _shunts(ctx, option, o, rows, n)
+    changed, limit = False, 100.0 * ctx['loading_limit'] + 0.05                   # the loading the user permits holds with the Mvar as well
+    given, rating = n * (option['reactor_on_mvar'] - o['reactor_on_mvar']), n * o['statcom_mvar'] / ctx['statcom_margin']       # against the reactors in the load flows
+    rows = o['need'] = _settled(plant, rows, ctx['installed_mw'], share, given - rating, given + rating, lambda r: max(r['sea'], r['landfall'], r['land']) > limit or max(r['trafo_on'], r['trafo_off']) > 100.0)
+    aim = limit - 0.25
+    places = [k for k in ('sea', 'landfall', 'land') if o['cables'][k] is not None]
+    few, wide = ctx['export_sections'] < len(places) and not ctx['fixed'], {}
     for key in ('sea', 'landfall', 'land'):
         now, top = o['cables'][key], max((r[key] for r in rows), default=0.0)
-        if now is None or top <= 100.0:
+        if now is None or top <= limit and not few:
             continue
-        sections = {'land': lib.LAND_SECTIONS, 'landfall': lib.LANDFALL_SECTIONS, 'sea': lib.SEA_SECTIONS}[key]
+        sections = {'landfall': lib.LANDFALL_SECTIONS, 'sea': lib.SEA_SECTIONS}.get(key)
+        choices = lib.land_choices(ctx, o['export_kv']) if key == 'land' else [(m, a) for m in ctx[f'{key}_materials'] for a in sections[m]]
         rate = (lambda m, a: lib.land_cable(o['export_kv'], m, a, env, n, f)) if key == 'land' else (
             lambda m, a: lib.sea_cable(o['export_kv'], m, a, env, n if key == 'landfall' else 1, key, f))
         share = now['reactive_share']
-        pool = [lib.for_share(rate(m, a), share) for m in ctx[f'{key}_materials'] for a in sections[m]]
-        fits = [c for c in pool if c['max_i_ka'] >= now['max_i_ka'] * top / 99.8]
-        if fits:
+        pool = [lib.for_share(rate(m, a), share) for m, a in choices]
+        fits = [c for c in pool if c['max_i_ka'] >= now['max_i_ka'] * (max(1.0, top / aim) if few else top / aim) - 1e-6]
+        if few:
+            wide[key] = fits, top
+        elif fits:
             # the cheapest one over the lifetime, as in the comparison of the options
             km = max(c[f'{key}_km'] for c in option['circuits'])
             amps = max(c['mw'] for c in option['circuits']) / (SQ3 * o['export_kv'])
             o['cables'][key] = _segment(fits, km, amps, ctx['eco'], ctx['costs'], o['export_kv'], math.inf)
             changed = True
-        else:
+        elif top > 100.0:
             o['notes'] = [f'The export cable reaches {top:.0f} % at a corner of the reactive power requirement and no larger section is available.']
+    if few and max(top for _, top in wide.values()) > limit:     # all of them together, or there would be more cross-sections than allowed
+        amps = max(c['mw'] for c in option['circuits']) / (SQ3 * o['export_kv'])
+        km = {k: max(c[f'{k}_km'] for c in option['circuits']) for k in places}
+        sets = cheapest_sets({k: wide[k][0] for k in places}, ctx['export_sections'], {k: _segment_cost(km[k], amps, ctx['eco'], ctx['costs']) for k in places})
+        if sets:
+            o['cables'].update(sets[0])
+            changed = True
+        elif max(top for _, top in wide.values()) > 100.0:
+            top = max(top for _, top in wide.values())
+            o['notes'] = [f'An export cable reaches {top:.0f} % at a corner of the reactive power requirement, and no larger sections are available with at most '
+                          f'{ctx["export_sections"]} different cross-section(s).']
     for key in ('trafo_on', 'trafo_off'):                        # transformers follow the requirement
         top = max((r[key] for r in rows), default=0.0)
         if o[key] and top > 100.0:
             t = o[key]
             o[key] = lib.transformer('onshore' if key == 'trafo_on' else 'offshore', lib.standard_mva(t['sn_mva'] * top / 100.0),
                                      t['vn_hv_kv'], t['vn_lv_kv'])
-    span, reactors = _span(rows), option['reactor_on_mvar'] * n - _middle(rows)     # found with the option's reactors in service
-    q_s, q_r = (max(0.0, span / 2), reactors) if reactors > 0 else (max(0.0, span / 2) - reactors, 0.0)
-    o['reactor_on_mvar'] = round(q_r / n / 5) * 5.0
-    spare = max(0.0, -span / 2)                                  # room for the rounding of the reactors
-    shift = max(0.0, abs(o['reactor_on_mvar'] * n - q_r) - spare)
-    bay = 1.0 + STATCOM_VK / 100.0 if o['direct'] else 1.0       # its own transformer takes some of the reactive power
-    o['statcom_mvar'] = max(_step((q_s + shift) * bay * ctx['statcom_margin'] / n), ctx['statcom_min_mvar'])
     return o, changed
+
+
+def _shunts(ctx, option, o, rows, n):
+    """Onshore reactors and STATCOMs of `o` for the injection the corners need."""
+    span, on, (hi, lo) = _span(rows), option['reactor_on_mvar'] * n, _bounds(rows)     # found with the option's reactors in service
+    reactors, spare, up = on - _middle(rows), max(0.0, -span / 2), round      # spare: room for the rounding of the reactors
+    if span < 0 and ctx['turbine_q'] == 'compensate':
+        # the turbines meet every corner with any reactor between on - lo and on - hi: the smallest one that also lets a cable be switched on
+        reactors = min(max(on - lo, 0.0, n * switching_reactor(ctx, o)), on - hi)
+        spare, up = on - hi - reactors, lambda x: math.ceil(x - 1e-6)
+    q_s, q_r = (max(0.0, span / 2), reactors) if reactors > 0 else (max(0.0, span / 2) - reactors, 0.0)
+    o['reactor_on_mvar'] = up(q_r / n / 5) * 5.0
+    shift = max(0.0, abs(o['reactor_on_mvar'] * n - q_r) - spare)
+    bay = 1.0 + STATCOM_VK / 100.0 if statcom_bays(_place(ctx, o)) else 1.0       # its own transformer takes some of the reactive power
+    o['statcom_mvar'] = max(_step((q_s + shift) * bay * ctx['statcom_margin'] / n), ctx['statcom_min_mvar'])

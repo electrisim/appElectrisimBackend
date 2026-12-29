@@ -9,6 +9,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import numpy as np  # noqa: E402
 import array_cables_electrisim as ac  # noqa: E402
 import array_cables_worker as worker  # noqa: E402
 
@@ -205,6 +206,57 @@ def part_limits():
           [s for s in res['substations'] if s['id'] == 's0'][0]['feeders'] <= 4, str(res['substations']))
 
 
+def part_shared():
+    """Strings of equal length between substations with a power limit: the fewest strings often do not fit, one or two more do."""
+    prices = [{'name': n, 'max_i_ka': i, 'r_ohm_per_km': r, 'cost_per_km': c} for (n, i, r), c in zip(CABLES, (380, 470, 600))]
+    fits = lambda res, req: all(s['mw'] <= next(x['max_mw'] for x in req['substations'] if x['id'] == s['id']) + 1e-6 for s in res['substations'])
+    for name, n, limits, extra in (('30 turbines, up to 16 each', 30, (240, 240), {}), ('15 turbines, up to 8 each', 15, (120, 120), {}),
+                                   ('20 turbines on three', 20, (105, 105, 105), {}), ('rings', 30, (240, 240), {'topology': 'ringed', 'ring_backup': True}),
+                                   ('unequal limits', 30, (330, 120), {}), ('no room to spare', 17, (165, 90), {}), ('both in one corner', 30, (240, 240), {}),
+                                   ('equal strings do not fit', 30, (420, 30), {})):
+        req = farm(n, len(limits), balanced=True, cables=prices, **extra)
+        if name == 'both in one corner':        # most turbines are nearest to the same substation
+            for s, d in zip(req['substations'], (0.0, 0.012)):
+                s.update(lat=54.49 + d, lng=6.98 + d)
+        for s, mw in zip(req['substations'], limits):
+            s['max_mw'] = mw
+        res = ac.array_cables_study(req)
+        verify(f'shared, {name}', req, res)
+        if res.get('error'):
+            continue
+        long = [s['n'] for s in res['strings']]
+        check(f'shared, {name}: limits kept', fits(res, req), str([(s['strings'], s['mw']) for s in res['substations']]))
+        check(f'shared, {name}: strings of equal length', name == 'equal strings do not fit' or max(long) - min(long) <= 1, str(sorted(long)))
+        rows = [tuple(a[k] for k in ('max_turbines_per_string', 'strings', 'length_km')) for a in res['alternatives']]
+        check(f'shared, {name}: every alternative once, one chosen', len(set(rows)) == len(rows) and sum(a['chosen'] for a in res['alternatives']) == 1, str(rows))
+    small = farm(30, 2, balanced=True)
+    for s in small['substations']:
+        s['max_mw'] = 200
+    res = ac.array_cables_study(small)
+    check('shared: limits below the power of the farm', 'less than the total' in res.get('error', ''), res.get('error', 'a layout'))
+
+
+def part_barriers():
+    """Array cables stay on their side of an export cable; where that is impossible the layout says how many cross it."""
+    import owf_geometry as geo
+    req = farm(40, 1, balanced=False)
+    s = req['substations'][0]
+    lat, lng = [t['lat'] for t in req['turbines']], [t['lng'] for t in req['turbines']]
+    out = [[s['lat'], s['lng']], [min(lat) - 0.05, s['lng'] + 0.013]]           # to the south, between the turbines
+    free = ac.array_cables_study({**req, 'barriers': []})
+    res = ac.array_cables_study({**req, 'barriers': [{'coords': out}]})
+    verify('barriers', req, res)
+    check('barriers: nothing crosses the export cable', res['checks']['barrier_crossings'] == 0, f'{res["totals"]["length_km"]:.1f} km, without the export cable {free["totals"]["length_km"]:.1f} km')
+    plane = geo.Plane([(s['lat'], s['lng'])])
+    line = plane.polygon(out)
+    near = [f'{x["from"]}-{x["to"]}' for x in res['sections'] if geo.crossings([line[0], line[1]], [plane.polygon(x['coords'])], 100.0)]
+    check('barriers: the same without the solver', not near, ', '.join(near))
+    ring = [[min(lat) - 0.02, min(lng) - 0.02], [max(lat) + 0.02, min(lng) - 0.02], [max(lat) + 0.02, max(lng) + 0.02], [min(lat) - 0.02, max(lng) + 0.02], [min(lat) - 0.02, min(lng) - 0.02]]
+    middle = (sorted(lat)[len(lat) // 4] + s['lat']) / 2
+    cut = ac.array_cables_study({**req, 'areas': [{'coords': ring[:4]}], 'barriers': [{'coords': [[middle, min(lng) - 0.05], [middle + 0.0007, max(lng) + 0.05]]}]})
+    check('barriers: an export cable across the whole farm is crossed, and said', cut.get('ok') and cut['checks']['barrier_crossings'] > 0 and any('cross an export cable' in w for w in cut['warnings']), str(cut.get('error') or cut['checks']))
+
+
 def part_rings():
     req = farm(24, topology='ringed', method='standard', time_limit_s=2, length_allowance_pct=3, extra_per_end_m=60)
     res = ac.array_cables_study(req)
@@ -246,9 +298,9 @@ def part_grid():
 
 
 if __name__ == '__main__':
-    parts = sys.argv[1:] or ['input', 'projection', 'layouts', 'limits', 'rings', 'grid']
+    parts = sys.argv[1:] or ['input', 'projection', 'layouts', 'limits', 'shared', 'barriers', 'rings', 'grid']
     for part in parts:
-        if part in ('layouts', 'limits', 'rings', 'grid') and ac.worker_python() is None:
+        if part in ('layouts', 'limits', 'shared', 'barriers', 'rings', 'grid') and ac.worker_python() is None:
             print(f'skip  {part}: OptiWindNet is not installed (see array_cables_electrisim.py)')
             continue
         globals()['part_' + part]()

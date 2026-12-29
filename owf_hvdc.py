@@ -126,7 +126,8 @@ def _set_cost(costs, link, cable):
 # ------------------------------------------------------------------------------------------------- options
 
 def platforms_needed(ctx, dc_kv):
-    return max(1, math.ceil(ctx['installed_mw'] / limit_mw(ctx, dc_kv) - 1e-9))
+    """Every turbine is connected to one platform, so each takes a whole number of them."""
+    return max(1, math.ceil(len(ctx['turbines']) / max(1, math.floor(limit_mw(ctx, dc_kv) / ctx['turbine']['p_mw'] + 1e-6))))
 
 
 def limit_mw(ctx, dc_kv):
@@ -153,10 +154,10 @@ def options(ctx, layouts):
                     rejected[f'±{dc_kv} kV HVDC: fewer strings than transformer busbars'] = 1
                     continue
                 amps = max(sum(sec['mw'] for sec in pole) for s in splits for pole in s) / link['pole_kv'] * 1.01
-                pick = {}
-                for place, km, metals in _places(ctx, layout):
-                    pick[place] = _cheapest(ctx, link, dc_kv, place, km, metals, amps, len(layout['stations']))
-                if any(v is None for v in pick.values()):
+                pools = {place: _fitting(ctx, link, dc_kv, place, km, metals, amps, len(layout['stations'])) for place, km, metals in _places(ctx, layout)}
+                pick = next(iter(sizing.cheapest_sets({p: [c for _, c in rows] for p, rows in pools.items()}, ctx['export_sections'],
+                                                      {p: (lambda c, price={id(c): x for x, c in rows}: price[id(c)]) for p, rows in pools.items()})), None)
+                if pick is None:
                     rejected[f'±{dc_kv} kV HVDC: no cable carries {1000 * amps:.0f} A'] = 1
                     continue
                 out.append(_option(ctx, layout, dc_kv, k, splits, pick))
@@ -173,12 +174,17 @@ def _places(ctx, layout):
     return rows
 
 
-def _cheapest(ctx, link, dc_kv, place, km, metals, amps, links):
+def _fitting(ctx, link, dc_kv, place, km, metals, amps, links):
+    """[(lifetime cost, cable)] of the cables that carry the current at one place."""
     eco, env = ctx['eco'], lib.env_key(ctx['env'])
     square = float((eco.output ** 2 * eco.weight).sum())
     pool = [dc_cable(dc_kv, m, a, env, place, links) for m in metals for a in SECTIONS[m]]
     fits = [c for c in pool if c['max_i_ka'] * ctx['loading_limit'] >= amps]
-    return min(fits, key=lambda c: km * _set_cost(ctx['costs'], link, c) * (1 + eco.opex * eco.pv) + eco.value(8760 * square * link['poles'] * link['loop'] * amps ** 2 * c['r_ohm_per_km'] * km), default=None)
+    return [(km * _set_cost(ctx['costs'], link, c) * (1 + eco.opex * eco.pv) + eco.value(8760 * square * link['poles'] * link['loop'] * amps ** 2 * c['r_ohm_per_km'] * km), c) for c in fits]
+
+
+def _cheapest(*args):
+    return min(_fitting(*args), key=lambda r: r[0], default=(0, None))[1]
 
 
 def converter_losses(ctx, mw, output):
@@ -260,7 +266,7 @@ def price(ctx, layout, o):
     if cable['land']:
         capex['land_cables'] = sum(c['land_km'] for c in first) * _set_cost(costs, link, cable['land'])
     if cable['grid']:
-        capex['grid_cables'] = o['n_grid'] * ctx['grid_km'] * lib.cable_cost(costs, cable['grid'])
+        capex['grid_line' if lib.is_overhead(cable['grid']) else 'grid_cables'] = o['n_grid'] * ctx['grid_km'] * lib.cable_cost(costs, cable['grid'])
     mw = [c['mw'] for c in o['circuits']]
     capex['converters_offshore'] = costs['dc_converter_off_per_mw'] * sum(mw)
     capex['converters_onshore'] = costs['dc_converter_on_per_mw'] * n * h['converter_mva']
@@ -327,7 +333,7 @@ def to_design(ctx, layout, o):
     s, base = h['converter_mva'], o['export_kv'] ** 2 / o['hvdc']['converter_mva']
     loss = h['loss_pct'] / 100.0
     return {'frequency': ctx['frequency'], 'aux': o['aux'], 'interlink': None, 'busbars': ctx['busbars'], 'grid': ctx['grid'], 'grid_km': ctx['grid_km'],
-            'turbine': {**ctx['turbine'], 'wind': ctx['weather'], 'q_curve': sizing.plant_q_curve(ctx['turbine'])}, 'turbines': ctx['turbines'], 'trafo_wt': ctx['trafo_wt'], 'layout': layout, 'q_share': 1.0,
+            'turbine': {**ctx['turbine'], 'wind': ctx['weather'], 'q_curve': sizing.plant_q_curve(ctx['turbine']), 'q_curve_full': ctx['turbine']['q_curve']}, 'turbines': ctx['turbines'], 'trafo_wt': ctx['trafo_wt'], 'layout': layout, 'q_share': 1.0,
             'hvdc': {**h, 'r_ohm': (1 - IDLE_SHARE) * loss * h['converter_mw'] / s * (s / h['converter_mw']) ** 2 * base, 'x_ohm': REACTOR_PU * base, 'idle_mw': IDLE_SHARE * loss * h['converter_mw']},
             'converter': {'p_mw': mw, 'sn_mva': s, 'lv_kv': o['export_kv'], 'ik_pu': FAULT_PU, 'wind': ctx['weather'], 'q_curve': converter_curve(s, mw)},
             **{k: o[k] for k in ('array_kv', 'export_kv', 'direct', 'circuits', 'cables', 'n_grid', 'trafo_off', 'trafo_on', 'reactor_off_mvar', 'reactor_on_mvar', 'statcom_mvar', 'filter_mvar', 'filter_reactor_mvar')}}
@@ -504,14 +510,15 @@ def quantities(ctx, layout, o):
         rows.append(['Onshore substation', f"Shunt reactor of the harmonic filter {o['filter_reactor_mvar']:g} Mvar {kv_g:g} kV", 1, 'pcs'])
     rows += [['Switchgear', f"Bay {o['export_kv']:g} kV (platform transformers, converter side)", o['bays']['export'], 'pcs'], ['Switchgear', f'Bay {kv_g:g} kV', o['bays']['grid'], 'pcs']]
     if c['grid']:
-        rows.append(['Grid connection', f"Land cable circuit {c['grid']['name']}", round(o['n_grid'] * ctx['grid_km'], 2), 'km'])
+        rows.append(['Grid connection', f"{'Circuit of the' if lib.is_overhead(c['grid']) else 'Land cable circuit'} {c['grid']['name']}", round(o['n_grid'] * ctx['grid_km'], 2), 'km'])
     return rows
 
 
 def assumptions(ctx, o):
     h = o['hvdc']
     return [
-        'Costs are planning placeholders without a published source, those of the converters and platforms above all. They rank the options; replace them with quotations before using the amounts.',
+        'Unit costs are planning values at the price level of 2025, set from public sources. Those of converters and converter platforms doubled in recent years: the values lie between the audited costs of Dogger Bank A and the present '
+        'contracts for 2 GW links. They rank the options and give the order of the investment; replace them with quotations before using the amounts.',
         f'HVDC: {h["link"]}. The turbines are connected to the converter platform at {o["array_kv"]:g} kV, without a separate offshore substation.',
         f'DC cables: IEC 60287, continuous full load, at most {THETA_MAX:g} °C at the conductor and {INSULATION_DROP_K:g} K across the insulation, typical dimensions for extruded cables. The two poles lie in one trench at sea and 0.4 m apart on land.',
         f'Converters: {h["loss_pct"]:g} % losses at full power without the transformer, {100 * IDLE_SHARE:.0f} % of them at no load; reactive power up to {100 * Q_LIMIT_PU:.0f} % of the rating; fault current {FAULT_PU:g} times the rated one. '

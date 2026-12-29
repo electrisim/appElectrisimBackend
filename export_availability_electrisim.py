@@ -91,6 +91,7 @@ DEVICE_TYPES = {
     'sl_mv_cb': ('sl', 'Circuit breaker {kv} kV (MV winding of the transformer)', 'pcs', False),
     'sl_reactor': ('sl', 'Shunt reactor {kv} kV (export cable compensation)', 'pcs', False),
     'land_cable': ('land', 'Cable {kv} kV, onshore', 'km', True),
+    'land_ohl': ('land', 'Overhead line {kv} kV, onshore', 'km', True),
     'land_joint': ('land', 'Cable joint {kv} kV, onshore', 'pcs', True),
     'land_termination': ('land', 'Cable termination {kv} kV, onshore', 'pcs', True),
     'sea_cable': ('sea', 'Cable {kv} kV, offshore', 'km', True),
@@ -124,6 +125,7 @@ TSO_DATA = {
                  'MV circuit breaker)', 'TSO, as that circuit breaker'),
     'sl_reactor': (0.005500, 93.20, 'DNV (CIGRE TB 642)', 'TSO, as the transformer'),
     'land_cable': (0.000670, 45.00, 'CIGRE TB 379, internal failures only', 'CIGRE TB 379, OFGEM'),
+    'land_ohl': (0.004220, 7.00, 'TSO, as the overhead line PP–SL', 'TSO, as the overhead line PP–SL'),
     'land_joint': (0.000266, 26.50, 'CIGRE TB 815, internal failures only', 'CIGRE TB 815'),
     'land_termination': (0.001369, 21.10, 'CIGRE TB 815, internal failures only', 'TSO, as the PP–SL termination'),
     'sea_cable': (0.000377, 65.00, 'CIGRE TB 815, internal failures only', 'OFGEM'),
@@ -773,6 +775,11 @@ def chain_devices(net, zu, ch, params):
             segs.append((s, length, i))
     for pos, (site, km, i) in enumerate(segs):
         name = _el_label(net, 'line', i)
+        if site == 'land' and _line_kind(net, i) == 'ohl':
+            add('land_ohl', km, f'{name}: {km:g} km')
+            if pos > 0:
+                add('land_termination', 3, f'cable sealing ends before {name}')
+            continue
         add(f'{site}_cable', km, f'{name}: {km:g} km')
         if site == 'land':
             j = _ceil_sections(km, land_sec)
@@ -782,14 +789,17 @@ def chain_devices(net, zu, ch, params):
             add('sea_joint', j, f'{name}: {j} field joints (three-core, delivery length {sea_sec:g} km)')
         if pos > 0:
             prev_site, _pk, pi = segs[pos - 1]
-            if pi == i:
+            if pi != i and _line_kind(net, pi) == 'ohl':
+                add('land_termination', 3, f'cable sealing ends between {_el_label(net, "line", pi)} and {name}')
+            elif pi == i:
                 add('land_joint', 3, f'{name}: transition joint bay at the landfall (3 single-core joints)')
             elif prev_site == 'land' or site == 'land':
                 add('land_joint', 3, f'joint bay between {_el_label(net, "line", pi)} and {name}'
                     + (' (transition joints at the landfall)' if prev_site != site else ''))
             else:
                 add('sea_joint', 1, f'joint between {_el_label(net, "line", pi)} and {name}')
-    add('land_termination', 3, f'3 terminations at the onshore end ({_bus_label(net, ch["a"])})')
+    if not (segs and segs[0][0] == 'land' and _line_kind(net, segs[0][2]) == 'ohl'):
+        add('land_termination', 3, f'3 terminations at the onshore end ({_bus_label(net, ch["a"])})')
     add('sea_termination', 3, f'3 terminations at the offshore substation ({_bus_label(net, ch["b"])})')
     ch['kv'] = kv
     return dev
@@ -1825,6 +1835,8 @@ def _study(in_data, x, progress=None, cancel=None):
     sl_bus = params.get('sl_busbar') or 'single'
     sm_bus = params.get('sm_busbar') or 'single'
     systems = {'sl': 2 if str(sl_bus).startswith('double') else 1, 'sm': 2 if str(sm_bus).startswith('double') else 1}
+    # the lower voltage of the onshore substation, where it has other busbars than the grid side
+    systems['sl_lv'] = 2 if str(params.get('sl_lv_busbar') or sl_bus).startswith('double') else 1
     devices = []   # dicts: key, kv, count, group, comment
 
     def device(key, kv, count, gid, comment, cdf_zero=False):
@@ -1939,7 +1951,7 @@ def _study(in_data, x, progress=None, cancel=None):
             sw_key, cb_key = 'sl_hv_switchgear', 'sl_hv_cb'
         else:
             sw_key, cb_key = 'sl_lv_switchgear', 'sl_lv_cb'
-        nsys = systems['sm' if offshore else 'sl']
+        nsys = systems['sm' if offshore else 'sl_lv' if sw_key == 'sl_lv_switchgear' else 'sl']
         if nsys == 1:
             device(sw_key, kv, 1, bus_outage(b), f'busbar {_bus_label(net, b)}')
         else:

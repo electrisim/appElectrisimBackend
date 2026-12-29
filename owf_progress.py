@@ -7,7 +7,7 @@ from __future__ import annotations
 
 STEPS = (
     ('routes', 'Cable routes and offshore substation sites'),
-    ('count', 'Number of export cables: ampacity, length and charging current'),
+    ('count', 'Number of export cables: load flows with the reactive power of the grid code'),
     ('array', 'Array cables: strings and sections (OptiWindNet)'),
     ('options', 'Export system: voltages, cables, conductors and transformers by lifetime cost'),
     ('reactive', 'Reactive power: shunt reactors and STATCOMs'),
