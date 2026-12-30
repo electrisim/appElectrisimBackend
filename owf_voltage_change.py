@@ -104,6 +104,8 @@ def _transformers(ctx, layout, o):
     if o['trafo_on']:
         out.append(('trafo_on', f'Energising a grid transformer of {o["trafo_on"]["sn_mva"]:g} MVA', o['trafo_on']['sn_mva'], o['trafo_on'], at))
         at = at + ohm(o['trafo_on'])
+    if o.get('hvdc'):                       # the converter at sea energises the platform and the array cables
+        return [('trafo_hvdc', out[0][1].replace('grid transformer', 'converter transformer on land'), *out[0][2:])]
     c = min(o['circuits'], key=lambda x: x['sea_km'])                               # the shortest cable: the strongest supply
     for k in ('land', 'landfall', 'sea'):
         if cables[k]:
@@ -160,7 +162,10 @@ class _Events:
     def __init__(self, ctx, design):
         from owf_network import Plant
         self.plant, self.rating = Plant(design), design['statcom_mvar']
-        self.net, self.ctx = self.plant.net, ctx
+        if design.get('hvdc'):              # what the converters have left beside their active power
+            cv = design['converter']
+            self.rating = cv['q_curve'][-1]['q_max_mvar']
+        self.net, self.ctx, self.q_turbines = self.plant.net, ctx, 0.0
         z = 1.0 / ctx['grid']['s_sc_min_mva']                                   # pu per MVA
         x = z / math.hypot(1, ctx['grid']['rx'])
         self.z = complex(ctx['grid']['rx'] * x, x)
@@ -176,7 +181,7 @@ class _Events:
         """P and Q at the connection point for its voltage u and the injection of every STATCOM."""
         net, plant = self.net, self.plant
         net.sgen.loc[plant.turbines, 'p_mw'] = plant.rated * output
-        net.sgen.loc[plant.turbines, 'q_mvar'] = 0.0
+        net.sgen.loc[plant.turbines, 'q_mvar'] = self.q_turbines
         net.sgen.loc[plant.statcoms, 'q_mvar'] = injections
         net.ext_grid['vm_pu'] = u
         for start in ('dc', 'flat'):
@@ -192,10 +197,15 @@ class _Events:
         """Taps settled and STATCOMs so that no reactive power is exchanged at 1 pu: the state before a change. given: their injections."""
         n = len(self.plant.statcoms)
         q = np.zeros(n) if given is None else given
+        if given is None:                       # turbines that compensate the cables keep doing so through the event; without wind they stand still
+            self.q_turbines = 0.0
+            if self.plant.design.get('turbine_q') == 'compensate' and output > 0:
+                self.plant.operate(output)
+                self.q_turbines = self.net.sgen.q_mvar.loc[self.plant.turbines].to_numpy(float).copy()
         for _ in range(6 if given is None else 1):
-            s = self.flow(output, 1.0, q)
-            for _tap in range(6):
-                if not self.plant._move_taps():
+            s, last = self.flow(output, 1.0, q), {}
+            for _tap in range(10):
+                if not self.plant._move_taps(last):
                     break
                 s = self.flow(output, 1.0, q)
             if given is not None or abs(s.imag) < 0.2:
@@ -222,7 +232,7 @@ class _Events:
         source = abs(1.0 - self.z * np.conj(before))
         now = np.array(q if q_after is None else q_after, float)
         first, s = self._voltage(output, now, source)
-        u, free = first, np.array([i != lost for i in range(len(now))])
+        u, free = first, np.array([i != lost and lost != 'all' for i in range(len(now))])
         if self.rating and free.any() and abs(first - 1.0) > 1e-3:
             for _ in range(4):
                 step = (1.0 - u) / self.z.imag / free.sum()                 # Mvar of each one that would remove the change
@@ -266,15 +276,19 @@ def load_flow_events(ctx, layout, o):
         except e.plant.pp.LoadflowNotConverged:
             skipped.append(name)
 
-    def switched(names, on, output, start=None):
+    def switched(names, on, output, start=None, lost=None):
         """The change when the elements are switched, from a balanced state without (on) or with them. They are switched on afterwards."""
         try:
             e.switch(not on, *names)
             q, s0 = start or e.balanced(output)
             e.switch(on, *names)
-            return e.change(output, q, s0), s0
+            return e.change(output, q, s0, lost=lost), s0
         finally:
             e.switch(True, *names)
+    if o.get('hvdc'):
+        import owf_hvdc_checks
+        owf_hvdc_checks.voltage_events(ctx, layout, o, event, switched, e)
+        return rows, skipped
     # an export cable with its reactors; its offshore transformers are still open
     e.switch(False, *trafos)
     event('cable', 'Energising an export cable with its shunt reactors', 'switching',
@@ -361,7 +375,7 @@ def rapid_voltage_change(ctx, layout, o):
                 'Generic transformer data: repeat the inrush in an EMT study with the saturation curve of the manufacturer.']}
 
 
-_SHORT = {'trafo_on': 'the grid transformers', 'trafo_off': 'the offshore transformers', 'trafo_wt': 'the array cable strings'}
+_SHORT = {'trafo_on': 'the grid transformers', 'trafo_hvdc': 'the converter transformers', 'trafo_off': 'the offshore transformers', 'trafo_wt': 'the array cable strings'}
 
 
 def _listed(names):

@@ -238,7 +238,7 @@ def test_line_between_dc_buses():
 
     for element in net.values():
         if str(element.get("userFriendlyName", "")).startswith("DC-LN"):
-            element["length_km"], element["r_ohm_per_km"] = "100", "0.01"
+            element["length_km"], element["r_ohm_per_km"], element["x_ohm_per_km"] = "100", "0.01", "0.1"      # X is not used: a warning says so
     status, data = run(net, LOAD_FLOW)
     assert status == 200 and not data.get("error"), data.get("message") or data.get("error")
     assert len(data.get("linedcs") or []) == 3, "the three lines are calculated as DC lines"

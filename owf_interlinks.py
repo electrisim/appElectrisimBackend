@@ -27,18 +27,32 @@ NAMES = {'none': 'no interlink', 'array': 'array voltage', 'export': 'export vol
 
 
 def pairs(ctx, layout):
-    """Neighbouring substations: the shortest tree that joins them all, with the cable length of every link."""
+    """The links with their cable lengths: between the substations the user chose or drew a route for, otherwise the shortest tree that
+    joins all substations. A link goes around exclusion zones and turbines."""
     import owf_geometry as geo
     plane, stations = ctx['plane'], layout['stations']
     exclusions = [plane.polygon(p['coords']) for p in ctx['exclusions']]
     at = [plane.xy(s['lat'], s['lng']) for s in stations]
-    joined, out = {0}, []
-    while len(joined) < len(stations):
-        i, j = min(((a, b) for a in joined for b in range(len(stations)) if b not in joined), key=lambda q: math.dist(at[q[0]], at[q[1]]))
-        path, _ = geo.route(at[i], at[j], [], exclusions, None)
+    index = {s['id']: i for i, s in enumerate(stations)}
+    drawn = {}
+    for c in ctx['corridors']:
+        if c['line'] and c['use'] == 'interlink':
+            line = plane.polygon(c['coords'])
+            a, b = (min(range(len(at)), key=lambda i: math.dist(at[i], p)) for p in (line[0], line[-1]))
+            if a != b:
+                drawn[frozenset((a, b))] = line
+    chosen = [(index[a], index[b]) for a, b in ctx['interlink_pairs'] if a in index and b in index] or [tuple(sorted(k)) for k in drawn]
+    if not chosen:
+        joined = {0}
+        while len(joined) < len(stations):
+            i, j = min(((a, b) for a in joined for b in range(len(stations)) if b not in joined), key=lambda q: math.dist(at[q[0]], at[q[1]]))
+            chosen.append((i, j))
+            joined.add(j)
+    turbines, out = [plane.xy(t['lat'], t['lng']) for t in ctx['turbines']], []
+    for i, j in chosen:
+        path = geo.route_around(at[i], at[j], [], exclusions, turbines, drawn.get(frozenset((i, j))))[0]
         out.append({'a': i, 'b': j, 'km': round(geo.length(path) / 1000.0 * (1 + ctx['length_allowance_pct'] / 100.0), 3),
                     'coords': [plane.latlng(p) for p in path]})
-        joined.add(j)
     return out
 
 
@@ -82,7 +96,7 @@ def _best(ctx, layout, o, links, kind, hours_circuit, hours_trafo):
         cables = [lib.sea_cable(kv, m, a, env, 1, 'sea', f) for m in ctx['sea_materials'] for a in lib.SEA_SECTIONS[m]]
     trafo_mw = o['trafo_off']['sn_mva'] * POWER_FACTOR
     km, longest = sum(p['km'] for p in links), max(p['km'] for p in links)
-    double = costs['double_busbar_factor'] if kind == 'array' and ctx['busbars']['offshore'] == 'double' else 1.0
+    double = costs['double_busbar_factor'] if ctx['busbars']['offshore' if kind == 'array' else 'offshore_export'] == 'double' else 1.0
     best = None
     steepest = math.inf
     for c in cables:
