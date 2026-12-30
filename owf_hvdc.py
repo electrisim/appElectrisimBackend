@@ -551,7 +551,9 @@ def comparison(ctx, layouts, ac, dc):
             found, _ = make(table, [moved])
             out[tech] = min((x['lcc'] for x in found), default=None)
         return out
-    here = now['hvdc']
+    cheaper = min(rows, key=lambda r: r['lcc'])
+    other = max(rows, key=lambda r: r['lcc'])
+    here, there = now[cheaper['technology']], now[other['technology']]       # the platforms need not stand at the same place
     for km in sorted({*CURVE_KM, round(here, 1)}):
         points.append(at(km))
         last = points[-1]
@@ -566,9 +568,8 @@ def comparison(ctx, layouts, ac, dc):
             break
     if cross is None and gap and gap[0][1] is not None and gap[0][1] >= 0:
         cross = 0.0
-    cheaper = min(rows, key=lambda r: r['lcc'])
-    other = max(rows, key=lambda r: r['lcc'])
+    length = f'here it is {here:.0f} km' + (f' ({there:.0f} km for {"HVDC" if other["technology"] == "hvdc" else "AC"}, whose platform stands elsewhere)' if abs(there - here) > 0.1 * here else '')
     text = (f'{cheaper["name"]} costs {cheaper["lcc"] / 1000:,.0f} M EUR over the lifetime, {other["name"]} {other["lcc"] / 1000:,.0f} M EUR ({100 * (other["lcc"] / cheaper["lcc"] - 1):.0f} % more). '
-            + (f'With these unit costs HVDC becomes cheaper from about {cross:.0f} km at sea; here it is {here:.0f} km.' if cross else f'With these unit costs AC stays cheaper at every length compared, up to {points[-1]["km"]:.0f} km.' if cross is None else
+            + (f'With these unit costs HVDC becomes cheaper from about {cross:.0f} km at sea; {length}.' if cross else f'With these unit costs AC stays cheaper at every length compared, up to {points[-1]["km"]:.0f} km.' if cross is None else
                'With these unit costs HVDC is cheaper at every length compared.'))
     return {'rows': rows, 'curve': points, 'break_even_km': cross, 'sea_km': here, 'text': text}
