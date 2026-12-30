@@ -2399,6 +2399,9 @@ def _eval_design(design_branches_by_sig, solutions, scen, grid, s, orders, backg
             'k_max': kmax, 'per_order_e': per_order_e, 'per_order_c': per_order_c}
 
 
+MORE_SIZES = 5       # larger filter sizes tried when the full check of the coarse choice fails
+
+
 def _mitigation(comp, res_by_sig, stab, solutions, scen, grid, s, orders, background, limits, planning, floc, ctl):
     bad, em, cm = _problem_orders(comp, orders, limits, planning)
     options = [
@@ -2512,6 +2515,22 @@ def _mitigation(comp, res_by_sig, stab, solutions, scen, grid, s, orders, backgr
             design2, res2 = evaluate(loc, parts2, None, False)
             if (n_failing(res2), -worst_of(res2)) < (n_failing(res), -worst_of(res)):
                 parts, design, res = parts2, design2, res2
+        # 3. the sizes come from a coarse search over the impedance area of the grid. Where the full area still
+        #    leaves an order of these parts above its limit, the next larger sizes are tried there
+        margin = lambda r, mask: float(np.min(np.minimum(r['per_order_e'], r['per_order_c'])[mask]))
+        rows, last = [(parts, design, res)], (parts, res)
+        while margin(last[1], own) < 0 and len(rows) <= MORE_SIZES:
+            now, r_now = last
+            i = min(range(len(keep)), key=lambda n: margin(r_now, masks[keep[n][0]]))
+            size = next((v for v in sizes if v > now[i]['mvar']), None)
+            if size is None:
+                break
+            ctl.check()
+            larger = [now[:i] + [{**now[i], 'mvar': float(size), 'quality': q}] + now[i + 1:] for q in qualities[keep[i][0]]]
+            found = [(p, *evaluate(loc, p, None, False)) for p in larger]
+            rows.append(max(found, key=lambda x: (-n_failing(x[2]), margin(x[2], own))))
+            last = rows[-1][0], rows[-1][2]
+        parts, design, res = max(rows, key=lambda x: (-n_failing(x[2]), margin(x[2], own) >= 0, -sum(p['mvar'] for p in x[0])))
         total = sum(p['mvar'] for p in parts)
         row = {'location': loc['label'], 'location_id': loc['id'], 'parts': [dict(p) for p in parts],
                'total_mvar': total, 'emission_margin': res['emission_margin'],

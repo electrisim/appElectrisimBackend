@@ -10,6 +10,7 @@
   end to end through the API as an NDJSON stream: 15 scenarios with feasible operating points,
   compliance on the grid impedance locus with the short-circuit equivalents as informative cases,
   the verification checks, a filter recommendation and the registers of the scope of work;
+- a filter size that passes the coarse search but not the full impedance area makes way for the next size;
 - the example data sets: the Polish § 45 requirement sets (the planning table, 50 % per order and
   THD 1.5 % for a generating module, the IRiESP wind-farm limits), the EirGrid and Energinet
   allocation methods, impedance loci per order band (sectors, circles, polygons), the illustrative
@@ -244,6 +245,21 @@ def test_offshore_wind_900mw():
           f"combined THD {s['thd_combined_pct']} % on the locus, filter: {s['filter']} ({time.time() - t0:.0f} s)")
 
 
+def test_filter_next_size():
+    """The coarse search over the impedance area gives a filter of 60 Mvar for this 1036 MW wind farm. In the full area it leaves
+    order 5 at 2.07 % (planning level 2 %), so the next size is taken, which clears every order."""
+    t0 = time.time()
+    with open(os.path.join(ROOT, 'samples', 'fixtures', 'study_offshore_wind_1036mw.json'), encoding='utf-8') as fh:
+        r = hae.harmonic_assessment_study(json.load(fh), '0')
+    r = json.loads(r) if isinstance(r, str) else r
+    rows = {row['order']: row for row in r['compliance']['orders']}
+    assert rows[5]['combined_margin_pct'] < 0 and rows[7]['combined_margin_pct'] < 0, 'without a filter'
+    assert r['filter']['total_mvar'] == 80.0, r['filter']['summary']
+    low = [h for h, row in rows.items() if min(row['filter_emission_margin_pct'], row['filter_combined_margin_pct']) < 0]
+    assert not low, f'orders {low} above a limit with the filter'
+    print(f"1036 MW offshore wind farm: {r['filter']['summary']}, order 5 at {rows[5]['filter_combined_pct']:.2f} % ({time.time() - t0:.0f} s)")
+
+
 def test_offshore_wind_presets():
     """The Polish § 45 ust. 4 set, the illustrative background, sectors per order band and an OEM
     Norton table (the generic admittance tabulated) on the 900 MW plant."""
@@ -279,6 +295,7 @@ def main() -> None:
     test_capacitor_resonance()
     test_cancel_and_errors()
     test_offshore_wind_900mw()
+    test_filter_next_size()
     test_offshore_wind_presets()
     print('All harmonic assessment checks passed.')
 

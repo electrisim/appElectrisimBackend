@@ -452,6 +452,31 @@ def part_mvar():
           f'{one["loading_pct"]:.0f} % without, {one["mvar_loading_pct"]:.0f} % with it, then {row["tries"][-1]["mvar_loading_pct"]:.0f} % with two')
 
 
+def part_relief():
+    """A cable close to its rating for which no larger section exists: a reactor offshore takes charging current off it. Without a reactor the
+    design says that the cable is above the permitted loading."""
+    import owf_sizing as sizing
+
+    def sized(n, mode='cost', **options):
+        ctx = owf.clean(request(n, shore_km=45, options={'export_voltages': [275], 'circuits_per_station': [1], 'turbine_q': mode, **options}))
+        ctx['trafo_wt'] = lib.transformer('turbine', 17.5, 66, 0.69)
+        (stations, _), = owf.site_plan(ctx)
+        layout = sizing._plain_layout(ctx, [{**s, 'mw': ctx['installed_mw']} for s in stations])
+        found = sizing.options(ctx, [layout])[0]
+        first = found[0]['reactor_off_mvar']
+        return first, sizing.size_reactive(ctx, layout, found[0])
+    top = lambda o: max(r['landfall'] for r in o['need'])
+    first, o = sized(31)
+    check('relief: a reactor offshore keeps the landfall cable within its limit', not o.get('notes') and o['reactor_off_mvar'] > first and top(o) <= 97.1,
+          f'{first:.0f} -> {o["reactor_off_mvar"]:.0f} Mvar, {top(o):.1f} %, {o["cables"]["landfall"]["name"]}')
+    _, bare = sized(33, offshore_reactor='none')
+    check('relief: without it the design says so', any('more than the 97 %' in n for n in bare.get('notes', [])) == (top(bare) > 97.05), f'{top(bare):.1f} % {bare.get("notes")}')
+    ctx = owf.clean(request(31, shore_km=45, options={'export_voltages': [275]}))
+    row = {'needed_per_station': 1, 'capacity_mw': 523.0, 'max_circuit_mw': 520.0, 'station_mw': 504.0, 'with_mvar': [{'circuits': 1, 'loading_pct': 96.3, 'fits': True}]}
+    check('relief: the turbines are shared out for the loading with the reactive power', 504 < owf._station_mw(ctx, row, 504.0) < 510 and owf._station_mw(ctx, row, 516.0) == 516.0
+          and owf._station_mw(ctx, {**row, 'with_mvar': []}, 504.0) == 520.0)
+
+
 def part_turbine_q():
     """The user's choice for the reactive power of the turbines: by cost, for the export cables as well, or none."""
     from owf_network import Plant
@@ -923,7 +948,7 @@ def part_cables():
 
 
 PARTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith('part_')}
-FAST = ('input', 'geometry', 'library', 'lines', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'mvar', 'turbine_q', 'harmonic_words', 'control', 'links', 'cancel', 'small', 'again')
+FAST = ('input', 'geometry', 'library', 'lines', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'mvar', 'relief', 'turbine_q', 'harmonic_words', 'control', 'links', 'cancel', 'small', 'again')
 
 if __name__ == '__main__':
     for part in sys.argv[1:] or FAST:
