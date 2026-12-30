@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Offshore wind farm design (owf_design_electrisim.py): input checks, site geometry, equipment data, sizing and complete designs.
 
-Run: python samples/test_owf_design.py [part ...]     parts: input geometry library rvc dynamic interlink split count cancel small again ring direct sites us60 two
+Run: python samples/test_owf_design.py [part ...]     parts: input geometry library rvc dynamic interlink split count shares busbars sections cancel small again ring direct sites us60 two
+                                                     links hvdc hvdc_again hvdc_compare bipole
 Without arguments: the fast parts and 'small'. The complete designs need OptiWindNet (see array_cables_electrisim.worker_python)
 and are skipped without it; each takes one to three minutes, so run them side by side.
 """
@@ -20,6 +21,7 @@ import cable_ampacity_iec60287 as amp  # noqa: E402
 import cable_dynamic_rating as dyn  # noqa: E402
 import owf_design_electrisim as owf  # noqa: E402
 import owf_geometry as geo  # noqa: E402
+import owf_hvdc as hvdc  # noqa: E402
 import owf_interlinks as interlinks  # noqa: E402
 import owf_library as lib  # noqa: E402
 from owf_site import request  # noqa: E402
@@ -65,7 +67,7 @@ def part_input():
     check('another export voltage', owf.clean(dict(request(20), options={'export_voltages': [245, 220]}))['export_voltages'] == [245.0, 220.0])
     refuses('export voltage above 420 kV', lambda r: r.update(options={'export_voltages': [500]}), 'Export voltage')
     old = owf.clean(dict(request(20), reliability={'sl_busbar': 'single', 'sm_busbar': 'double'}))
-    check('busbars of a saved older request', old['busbars'] == {'onshore': 'single', 'offshore': 'double'} and old['reliability']['sm_busbar'] == 'double')
+    check('busbars of a saved older request', old['busbars'] == {'onshore': 'single', 'offshore': 'double', 'onshore_export': 'block', 'offshore_export': 'block'} and old['reliability']['sl_busbar'] == 'single')
     refuses('unknown busbar', lambda r: r.update(switchgear={'offshore_busbar': 'triple'}), 'busbars')
     refuses('weakest above strongest grid', lambda r: r['grid'].update(s_sc_min_mva=9000, s_sc_max_mva=8000), 'above the maximum')
     refuses('corridor of one point', lambda r: r['site'].update(corridors=[{'kind': 'line', 'coords': [[55, 17]]}]), 'too few')
@@ -311,6 +313,12 @@ def design(name, raw, **expected):
     bays = next(q[2] for q in out['quantities'] if q[1] == f"GIS bay {d['array_kv']:g} kV")
     check(f'{name}: a bay for every array cable at the substation and every transformer', bays == ends + d['n_circuits'] * d['transformers_per_circuit'] * (2 if d['aux'] else 1), str(bays))
     drawn_network(name, out)
+    curve = [[r['p_mw'], r['q_min_mvar'], r['q_max_mvar']] for r in owf.clean(raw)['turbine']['q_curve']]
+    turbines = [e for e in out['network']['elements'].values() if e['typ'] == 'Wind Turbine']
+    drawn_curve = [[r['p_mw'], r['q_min_mvar'], r['q_max_mvar']] for r in json.loads(turbines[0]['q_capability_curve_json'])]
+    table = [abs(v) * float(turbines[0]['sn_mva']) for v in json.loads(turbines[0]['q_cap_qmin_json'])[0]]
+    check(f'{name}: the drawn turbines have the reactive capability the user chose', np.allclose(drawn_curve, curve, atol=1e-4) and np.allclose(table, [abs(r[1]) for r in curve], atol=1e-4) and
+          {str(e['q_cap_scale_max_percent']) for e in turbines} == {'100'})
     missing = [f'{r["needed"]} x {r["kv"]:g} kV' for r in out['circuits'] if r['needed'] and r['needed'] / r['stations'] in r['compare']
                and not any(a['export_kv'] == r['kv'] and a['stations'] == r['stations'] and a['circuits'] == r['needed'] for a in out['alternatives'])
                and not any(k.startswith(f'{r["kv"]:g} kV, {r["needed"]} circuit(s)') and 'shared evenly' in k for k in out['rejected'])]
@@ -345,8 +353,11 @@ def drawn_network(name, out):
         el.create_other_elements(data, net, None, el.create_busbars(data, net))
         el.powerflow(net, 'nr', True, 'dc', False, data, None)
     p = -float(net.res_ext_grid.p_mw.sum())
-    check(f'{name}: load flow of the diagram', abs(p - out['network']['operating_point']['p_mw']) < 0.2, f'{p:.2f} MW')
+    own = float(net.res_trafo.pl_mw[net.trafo.name.str.startswith('owf_statcom_trafo')].sum())        # the design has the STATCOMs as injections, without transformers
+    check(f'{name}: load flow of the diagram', abs(p + own - out['network']['operating_point']['p_mw']) < 0.2, f'{p:.2f} MW, {own:.2f} MW in the transformers of the STATCOMs')
     loading = dict(zip(net.line.name, net.res_line.loading_percent))
+    if len(net.get('line_dc', ())):
+        loading.update(zip(net.line_dc.name, net.res_line_dc.loading_percent))
     rows = out['cable_loading']['rows']
     worst = max(abs(loading[r['name']] - r['loading_pct']) for r in rows)
     check(f'{name}: loading of every cable as in the diagram', worst < 0.3 and all(r['worst_pct'] >= r['loading_pct'] - 1e-6 for r in rows), f'{len(rows)} cables, {worst:.3f} %')
@@ -358,7 +369,8 @@ def drawn_network(name, out):
     check(f'{name}: wind turbine elements', sum(k == 'Wind Turbine' for k in kinds) == out['summary']['turbines'] and 'Static Generator' not in kinds)
     busbars, d = out['design']['busbars'], out['design']
     sections = d['n_circuits'] * d['transformers_per_circuit']
-    want = (sections if busbars['offshore'] == 'double' else 0) + (1 if busbars['onshore'] == 'double' else 0)
+    want = (sections if busbars['offshore'] == 'double' else 0) + (1 if busbars['onshore'] == 'double' else 0) + \
+        (d['stations'] if busbars.get('offshore_export') == 'double' else 0) + (1 if busbars.get('onshore_export') == 'double' else 0)
     check(f'{name}: a coupler for every double busbar', sum(k.startswith('Switch') for k in kinds) == want, str(want))
     check(f'{name}: an earthing transformer at every array busbar', sum('aux_trafo' in e['name'] for e in data.values()) == (sections if d['aux'] else 0))
 
@@ -401,6 +413,13 @@ def part_count():
         last = r['tries'][-1]
         check(f'count {r["kv"]:g} kV: smallest number that fits', last['fits'] and not any(t['fits'] for t in r['tries'][:-1]) and r['needed_per_station'] == len(r['tries']) and r['needed'] == 2 * len(r['tries']),
               f'{r["needed_per_station"]} per substation of {r["station_mw"]:.0f} MW, {r["capacity_mw"]:.0f} MW each, loading {last["loading_pct"]:.0f} %')
+        # the load flows with the reactive power of the grid code decide
+        flows = {x['circuits']: x for x in r['with_mvar']}
+        check(f'count {r["kv"]:g} kV: the load flow decides', flows[last['circuits']]['fits'] and abs(flows[last['circuits']]['loading_pct'] - last['mvar_loading_pct']) < 1e-9 and
+              all(not x['fits'] for n, x in flows.items() if n < r['needed_per_station']), str({n: round(x['loading_pct']) for n, x in flows.items()}))
+        course = flows[last['circuits']]['course']
+        check(f'count {r["kv"]:g} kV: current along the cable in the load flow', abs(max(p['loading_pct'] for p in course['places']) - last['mvar_loading_pct']) < 0.5 and abs(course['km'][-1] - r['km']) < 0.05 and
+              all(p['current_a'] >= p['charging_a'] - 1e-6 for p in course['places']))
         # by hand: the limiting piece carries the active current next to the charging current there
         active = math.sqrt((0.97 * r['rating_a']) ** 2 - r['charging_a'] ** 2)
         check(f'count {r["kv"]:g} kV: capacity by hand', abs(math.sqrt(3) * r['kv'] * active / 1000 / r['capacity_mw'] - 1) < 0.03, f'{math.sqrt(3) * r["kv"] * active / 1000:.0f} and {r["capacity_mw"]:.0f} MW')
@@ -410,6 +429,197 @@ def part_count():
     ctx = owf.clean(dict(raw, options={'substations': [2], 'export_voltages': [220], 'circuits_rule': 'compare'}))
     r = owf.export_cables(ctx)['rows'][0]
     check('count: comparing adds one and two more', r['compare'] == [r['needed_per_station'] + i for i in range(3)] and not r['spare'], str(r['compare']))
+
+
+def part_mvar():
+    """One cable per substation carries the power without the reactive power of the grid code, but not with it: two are designed."""
+    raw = dict(request(52), options={'substations': [1], 'export_voltages': [275]}, only='export_cables')
+    ideal = None
+    for turbines in (34, 33, 32, 31, 30):              # the most power one cable carries without the Mvar
+        ctx = owf.clean(dict(request(turbines), options={'substations': [1], 'export_voltages': [275]}))
+        ctx['trafo_wt'] = lib.transformer('turbine', 17.5, 66, 0.69)
+        (stations, _), = owf.site_plan(ctx)
+        layout = {'stations': [{**s, 'mw': ctx['installed_mw']} for s in stations]}
+        owf.sizing.circuits_needed(ctx, layout, 275.0, False)
+        row = ctx['circuit_table'][275.0, 1]
+        if row['needed_per_station'] == 1:
+            ideal = turbines, row['tries'][-1]['loading_pct']
+            break
+    check('mvar: one cable is enough in the first estimate', bool(ideal), str(ideal))
+    row = owf.owf_design_study(dict(raw, **{k: v for k, v in request(ideal[0]).items() if k != 'options'}))['rows'][0]
+    one = row['tries'][0]
+    check('mvar: but not with the reactive power of the grid code', one['estimate_fits'] and not one['fits'] and one['mvar_loading_pct'] > 97 and row['needed_per_station'] == 2 and row['tries'][-1]['fits'],
+          f'{one["loading_pct"]:.0f} % without, {one["mvar_loading_pct"]:.0f} % with it, then {row["tries"][-1]["mvar_loading_pct"]:.0f} % with two')
+
+
+def part_turbine_q():
+    """The user's choice for the reactive power of the turbines: by cost, for the export cables as well, or none."""
+    from owf_network import Plant
+    import owf_sizing as sizing
+    import owf_voltage_change as rvc
+    narrow = {'pq': {'p_pu': [0, 1], 'q_min_pu': [-0.05, -0.05], 'q_max_pu': [0.05, 0.05]}, 'uq': {'u_pu': [0.95, 1.05], 'q_min_pu': [-0.05, -0.05], 'q_max_pu': [0.05, 0.05]}}
+
+    def sized(mode, grid=None, code=narrow, **options):
+        ctx = owf.clean(request(20, shore_km=45, grid_code=code, grid=grid or {}, options={'export_voltages': [220], 'circuits_per_station': [1], 'turbine_q': mode, **options}))
+        ctx['trafo_wt'] = lib.transformer('turbine', 17.5, 66, 0.69)
+        (stations, _), = owf.site_plan(ctx)
+        layout = sizing._plain_layout(ctx, [{**s, 'mw': ctx['installed_mw']} for s in stations])
+        found = sizing.options(ctx, [layout])[0]
+        return ctx, layout, sizing.size_reactive(ctx, layout, found[0])
+    installed = lambda o: (o['n_circuits'] * (o['reactor_off_mvar'] + o['reactor_on_mvar']), o['n_circuits'] * o['statcom_mvar'])
+    say = lambda o: f'{100 * o["q_share"]:.0f} %, {installed(o)[0]:.0f} Mvar of reactors, {installed(o)[1]:.0f} Mvar of STATCOMs'
+    by = {mode: sized(mode) for mode in ('cost', 'compensate', 'none')}
+    cost, comp, none = (by[k][2] for k in ('cost', 'compensate', 'none'))
+    check('turbine Q: the turbines replace reactors', installed(comp)[0] <= installed(cost)[0] - 50 and not installed(comp)[1], f'{say(comp)}; by cost {say(cost)}')
+    check('turbine Q: none', none['q_share'] == 0 and len(none['turbine_q_table']) == 1, say(none))
+    check('turbine Q: what every share would mean', len(comp['turbine_q_table']) >= 3 and all(r['share_pct'] > 0 for r in comp['turbine_q_table']) and any(r['share_pct'] == 0 for r in cost['turbine_q_table']))
+    for mode, (ctx, layout, o) in by.items():
+        plant, rows = Plant(sizing.to_design(ctx, layout, o, o['q_share'])), []
+        rating = o['statcom_mvar'] * o['n_circuits']
+        for output in (0.0, 0.3, 1.0):
+            need, r, used = plant.operate(output)
+            lo, hi = plant.q_limits(output, o['q_share'])
+            q = plant.net.sgen.q_mvar.loc[plant.turbines].to_numpy()
+            rows.append((output, round(need, 1), round(float(q.sum()), 1), round(r['q'], 2), bool((q >= lo - 1e-6).all() and (q <= hi + 1e-6).all())))
+        good = all(abs(r[3]) < 0.5 and r[4] for r in rows)
+        good = good and (all(abs(r[1]) < 1.5 for r in rows) and rows[0][2] < -20 if mode == 'compensate' else all(abs(r[2]) < 1e-6 or abs(r[1]) >= rating - 2 for r in rows))
+        check(f'turbine Q: normal operation, {mode}', good, 'output, onshore injection, turbines, Q at the connection point: ' + ', '.join(str(r[:4]) for r in rows))
+    # the tap changers on land and offshore come to rest, also where one step changes the voltage by more than its band
+    ctx, layout, o = by['compensate']
+    plant, ends = Plant(sizing.to_design(ctx, layout, {**o, 'reactor_on_mvar': 190.0}, 1.0)), []
+    for u, injection in ((1.0, 0.0), (1.0, 100.0), (0.95, 100.0), (1.05, 0.0)):
+        plant.run(1.0, u, -1, injection, 1.0)
+        vm = plant.net.res_bus.vm_pu
+        ends.append((u, injection, [int(x) for x in plant.net.trafo.tap_pos.loc[plant.controlled][:2]], round(float(vm.min()), 3), round(float(vm.max()), 3)))
+    check('turbine Q: tap changers settle', all(0.94 <= x[3] and x[4] <= 1.07 for x in ends), str(ends))
+    row = next(r for r in rvc.load_flow_events(ctx, layout, o)[0] if r['key'] == 'cable')
+    check('turbine Q: a cable can still be switched on', row['status'] == 'pass', f'{row["max_pct"]:.2f} % of {row["limit_pct"]:g} %')
+    weak = sized('compensate', {'s_sc_min_mva': 1800, 's_sc_max_mva': 9000})
+    least, row = sizing.switching_reactor(weak[0], weak[2]), next(r for r in rvc.load_flow_events(*weak)[0] if r['key'] == 'cable')
+    check('turbine Q: in a weak grid reactors stay for it', least > 10 and weak[2]['reactor_on_mvar'] >= least and row['status'] == 'pass', f'{say(weak[2])}, at least {least:.0f} per circuit, {row["max_pct"]:.2f} %')
+    low = sized('compensate', max_turbine_q_pct=40)[2]
+    check('turbine Q: the largest share is kept', max(r['share_pct'] for r in low['turbine_q_table']) <= 40.0, say(low))
+    refuses('compensation without reactive power', lambda r: r.update(options={'turbine_q': 'compensate', 'max_turbine_q_pct': 0}), 'cannot compensate')
+
+
+def part_harmonic_words():
+    """What the harmonic study says about the background of the grid: whether it exceeds a level by itself, by the resonance of the cables, or only as an assumption."""
+    import owf_checks as checks
+    listed = lambda v: ', '.join(map(str, v))
+    row = lambda h, bg, k, planning, owf=0.1: {'order': h, 'background_pct': bg, 'k_max': k, 'planning_pct': planning, 'owf_pct': owf, 'combined_pct': k * bg}
+    say = lambda orders, combined, before, given, data: checks._background_words(orders, combined, before, given, data, listed)
+    fraction = {'background_type': 'fraction', 'background_percent_of_planning': 50.0}
+    orders = [row(5, 1.0, 1.1, 2.0), row(7, 1.0, 3.2, 2.0), row(23, 0.44, 5.2, 0.89)]
+    text = say(orders, [7, 23], [], False, fraction)
+    check('harmonics: assumed background', 'by itself within the planning level at every order' in text and '5.2 times, at order 23 from 0.44 % to 2.29 %' in text and 'orders 7, 23 exceed' in text and 'safe side' in text and '50 %' in text, text)
+    text = say(orders, [7], [], True, {'background_type': 'values'})
+    check('harmonics: values of the TSO', text.startswith('The given background of the grid is by itself') and 'With it order 7 exceeds' in text and 'safe side' not in text, text)
+    text = say([row(5, 2.4, 1.0, 2.0), row(7, 0.5, 1.2, 2.0)], [5], [5], True, {'background_type': 'values'})
+    check('harmonics: a background above the level before the wind farm', 'above the planning level at orders 5 before the wind farm is connected' in text and 'for the TSO to settle' in text and 'no further order' in text, text)
+    room = checks._background_room(row(7, 1.0, 3.2, 2.0, 0.35))
+    check('harmonics: background that needs no filter', abs(checks._total(row(7, 1.0, 3.2, 2.0, 0.35), room) - 2.0) < 1e-9 and 0.5 < room < 0.625, f'{room:.3f} %')
+    check('harmonics: no room when the farm takes the whole level', checks._background_room(row(7, 1.0, 3.2, 2.0, 2.5)) == 0.0)
+
+
+def part_control():
+    """Controllers in the diagram: the target at the connection point is held, in the design and with other settings."""
+    import owf_control
+    from owf_network import Plant, build
+    import owf_sizing as sizing
+    out = owf.owf_design_study(request(24, options={'array_voltages': [66], 'export_voltages': [220]}, checks={'pq': True, 'uq': False, 'short_circuit': False, 'stability': False, 'harmonics': False, 'detail': True}))
+    c, kinds = out['checks']['control'], [e['typ'] for e in out['network']['elements'].values()]
+    n = out['design']['n_circuits']
+    check('control: controllers in the diagram', sum(k.startswith('ParkController') for k in kinds) == n and sum(k.startswith('Plant') for k in kinds) == (1 if out['design']['statcom_mvar'] else 0), str(out['controllers']))
+    check('control: 0 Mvar at the connection point at every output', c['status'] == 'pass' and all(abs(r['q_mvar']) < 1.5 for r in c['rows']), c['text'])
+    base = c['rows'][0]
+    check('control: the diagram stays as designed', abs(base['turbines_mvar']) < 1.0 and abs(base['p_mw'] - out['network']['operating_point']['p_mw']) < 0.3, f'{base["turbines_mvar"]:.2f} Mvar, {base["p_mw"]:.2f} MW')
+    drawn_network('control', out)
+    # the highest currents of the cables in the P-Q study, and its whole result
+    k, report = out['checks']['pq']['currents'], out['checks']['pq']['report']['grid_code_pq_results']
+    top = max(k['points'], key=lambda p: p['i']['sea'][0])
+    check('control: highest current of the P-Q study', set(k['highest']) >= {'sea', 'land', 'landfall'} and k['highest']['sea']['i_ka'] == top['i']['sea'][0] and
+          abs(100 * k['highest']['sea']['i_ka'] / k['highest']['sea']['max_i_ka'] - k['highest']['sea']['loading_pct']) < 0.1, str(k['highest']['sea']))
+    sizes = {row['name']: row['worst_pct'] for row in out['cable_loading']['rows']}
+    corner = max(v for name, v in sizes.items() if name.startswith('owf_sea_'))         # also at 0.95 pu, where the same power needs up to 5 % more current
+    check('control: more than at the corners of the requirement', k['highest']['sea']['loading_pct'] >= 0.95 * corner, f'{k["highest"]["sea"]["loading_pct"]:.1f} and {corner:.1f} %')
+    check('control: whole P-Q result with names', len(report['curves']['1.0000']['p_dispatch_mw']) >= 11 and report['compliance'] == {'1.0000': True} and report['pcc_bus_name'].startswith('Connection point') and
+          not any('owf_' in l['name'] for side in report['point_loadflows']['1.0000'].values() for snap in side.values() for l in snap['lines']))
+    # other targets, on the same design
+    ctx = owf.clean(request(24, control={'psc_mode': 'V_droop', 'psc_vm_pu': 1.01, 'park_mode': 'Q', 'park_q_mvar': 10}))
+    check('control: settings of the request', ctx['control']['mode'] == 'V_droop' and ctx['control']['vm_pu'] == 1.01 and ctx['control']['park_q_mvar'] == 10)
+    q_ref = owf_control._q_ref(ctx)
+    target = owf_control._target(ctx)
+    check('control: droop', abs(target(100, 0.99) - q_ref * 0.02 / 0.04) < 1e-6 and target(100, 0.9) == q_ref and target(100, 1.2) == -q_ref, f'{q_ref:.0f} Mvar')
+    ctx['control'].update(mode='cosphi', cos_phi=0.95, excitation='Underexcited')
+    check('control: power factor', abs(owf_control._target(ctx)(100, 1.0) + 100 * math.tan(math.acos(0.95))) < 1e-9)
+    ctx['control'].update(mode='QP_max')
+    check('control: edge of the requirement', abs(owf_control._target(ctx)(ctx['installed_mw'], 1.0) - ctx['pq'][-1][2] * ctx['installed_mw']) < 1e-6)
+
+
+def part_shares():
+    """Array cables between several substations: every number of turbines gets a layout, within the power limit of a substation."""
+    def layout(n, stations, tech=('ac',), **options):
+        raw = dict(request(n), options={'array_voltages': [66], 'array_material': 'aluminium', 'technology': 'ac' if 'ac' in tech else 'hvdc', **options})
+        t = raw['site']['turbines']
+        raw['site']['substations'] = [{'id': f's{k}', 'name': f'OSS {k + 1}', 'lat': t[int((k + 0.5) * n / stations)]['lat'] + 0.004,
+                                       'lng': t[int((k + 0.5) * n / stations)]['lng'] + 0.004} for k in range(stations)]
+        ctx = owf.clean(raw)
+        return owf.array_layouts(ctx, [(s, r, set(tech)) for s, r in owf.site_plan(ctx)], None, None)[0]
+    for n, stations in ((15, 2), (13, 3), (20, 3), (62, 2)):
+        try:
+            out = layout(n, stations)
+        except owf.InputError as exc:
+            check(f'shares: {n} turbines, {stations} substations', False, str(exc))
+            continue
+        most = max(math.ceil(1.12 * n * 15 / stations), 15 * math.ceil(n / stations))
+        check(f'shares: {n} turbines, {stations} substations', len(out['stations']) == stations and sum(s['mw'] for s in out['stations']) == 15 * n and max(s['mw'] for s in out['stations']) <= most,
+              f'{[(s["strings"], s["mw"]) for s in out["stations"]]}, {out["totals"]["length_km"]:.0f} km')
+    ctx = owf.clean(dict(request(280), options={'technology': 'hvdc'}))
+    check('shares: an HVDC platform takes whole turbines', [hvdc.platforms_needed(ctx, kv) for kv in (320, 525)] == [4, 3], str([hvdc.platforms_needed(ctx, kv) for kv in (320, 525)]))
+    out = layout(186, 2, ('hvdc',), dc_voltages=[320, 525])
+    check('shares: platforms within the limit of the smaller link', all(s['mw'] <= 1400 for s in out['stations']), str([s['mw'] for s in out['stations']]))
+
+
+def part_busbars():
+    """Busbars at the export voltage that all circuits share: a single one offshore, a double one onshore. Every requirement is met, the
+    diagram gives the same load flow, and short circuits there are larger than with a busbar for every circuit."""
+    gear = {'offshore_busbar': 'double', 'offshore_export_busbar': 'single', 'onshore_busbar': 'single', 'onshore_export_busbar': 'double'}
+    raw = dict(request(40), options={'export_voltages': [220], 'circuits_per_station': [2]}, checks={'availability': True, 'harmonics': False})
+    out = design('busbars', dict(raw, switchgear=gear))
+    if not out:
+        return
+    data, d = out['network']['elements'], out['design']
+    names = [e['name'] for e in data.values()]
+    check('busbars: every kind as chosen', d['busbars'] == {'offshore': 'double', 'offshore_export': 'single', 'onshore': 'single', 'onshore_export': 'double'}, str(d['busbars']))
+    check('busbars: one export busbar for both circuits', d['n_circuits'] == 2 and 'owf_oss_1' in names and 'owf_oss_2' not in names and 'owf_onshore_1_b' in names and 'owf_onshore_2' not in names and 'owf_oss_1_b' not in names)
+    trafos = {e['lv_bus'] for e in data.values() if e['name'].startswith('owf_trafo_onshore')}
+    check('busbars: the bays are shared between busbar A and B', trafos == {'owf_onshore_1', 'owf_onshore_1_b'}, str(trafos))
+    blocks = design_only('busbars, blocks', dict(raw, switchgear={**gear, 'offshore_export_busbar': 'block', 'onshore_export_busbar': 'block'}))
+    if not blocks:
+        return
+    ik = lambda x, where: next(r['ik3_ka'] for r in x['checks']['short_circuit']['rows'] if r['where'] == where)
+    for where in ('Onshore substation, export side', 'Offshore substation, export side'):
+        check(f'busbars: more short-circuit current, {where}', ik(out, where) > 1.05 * ik(blocks, where), f'{ik(out, where):.1f} and {ik(blocks, where):.1f} kA')
+    check('busbars: a bay more for every grid transformer', out['quantities'] != blocks['quantities'] and 'joined' in ' '.join(out['assumptions']) and 'separate blocks' in ' '.join(blocks['assumptions']))
+    text = lambda x: x['checks']['availability']['text']
+    check('busbars: reliability of both', 'Design availability' in text(out) and text(out) != text(blocks), text(out)[:160])
+
+
+def part_sections():
+    """The number of different cross-sections, for the array cables and the export cables."""
+    kinds = lambda d: {(c['material'], c['area_mm2']) for k, c in d['cables'].items() if c and k != 'grid'}
+    cost = {}
+    for most in (1, 2, 3):
+        out = design_only(f'sections {most}', dict(request(40), options={'export_voltages': [220], 'array_sections': most, 'export_sections': most}, checks=dict.fromkeys(('harmonics', 'stability', 'short_circuit'), False)))
+        if not out:
+            return
+        d = out['design']
+        found = len({s['cable'] for s in out['layout']['sections']})
+        check(f'sections: at most {most} for the array cables', found == len(d['array_cables']) == d['cross_sections']['array'] <= most, ', '.join(c['name'] for c in d['array_cables']))
+        check(f'sections: at most {most} for the export cables', len(kinds(d)) == d['cross_sections']['export'] <= most, str(sorted(kinds(d))))
+        check(f'sections: {most}, loading and requirement', out['checks']['pq']['status'] == 'pass' and d['loading_pct'] <= 97.01 and all(r['worst_pct'] <= 100.2 for r in out['cable_loading']['rows']))
+        cost[most] = out['capex']['array_cables']
+    check('sections: more of them make the array cables cheaper', cost[1] >= cost[2] >= cost[3] and cost[1] > cost[3], str({k: round(v) for k, v in cost.items()}))
 
 
 def part_small():
@@ -487,8 +697,233 @@ def part_rvc():
     check('rvc: reactor of the filter in steps of 5 Mvar', __import__('owf_checks').filter_reactor({'filter_compensation': 1.0}, 158) == 160 and __import__('owf_checks').filter_reactor({'filter_compensation': 0.0}, 158) == 0)
 
 
+def part_links():
+    """HVDC without a run: the rating of a DC cable by hand, the number of platforms, the request."""
+    ctx = owf.clean(request(24))
+    env = lib.env_key(ctx['env'])
+    c = hvdc.dc_cable(320, 'aluminium', 3000, env, 'sea')
+    layers, d, t123 = hvdc._study(320, 'aluminium', 3000)[1]['layers'], None, 0.0
+    outer = hvdc._study(320, 'aluminium', 3000)[2]
+    d = hvdc._study(320, 'aluminium', 3000)[1]['conductor']['d_mm']
+    for x in layers + [{'d_out': outer + 1.0, 'rho': 6.0}, {'d_out': outer + 11.0}, {'d_out': outer + 19.0, 'rho': 6.0}]:
+        t123 += x.get('rho', 0.0) / (2 * math.pi) * math.log(x['d_out'] / d)
+        d = x['d_out']
+    # two equal cables side by side, touching: IEC 60287-2-1, 4.2.4.2.2
+    t4 = c['rho'] / math.pi * (math.log(4000 * c['depth_m'] / d) - 0.451)
+    r = c['r_ohm_per_km'] / 1000
+    rise = (1000 * c['steady_i_ka']) ** 2 * r * (t123 + t4)
+    check('links: rating of a DC cable by hand', abs(rise / (c['theta_c'] - c['ambient_c']) - 1) < 0.05, f'{rise:.1f} K by hand, {c["theta_c"] - c["ambient_c"]:.1f} K')
+    amps = lambda *a: hvdc.dc_cable(a[0], a[1], a[2], env, *a[3:])['max_i_ka']
+    check('links: rating against metal, section, voltage and a second link', amps(320, 'copper', 2000) > amps(320, 'aluminium', 2000) and amps(320, 'copper', 2500) > amps(320, 'copper', 2000)
+          and amps(525, 'copper', 2000) < amps(320, 'copper', 2000) and amps(320, 'copper', 2000, 'land', 2) < amps(320, 'copper', 2000, 'land'))
+
+    def platforms(n, **options):
+        x = owf.clean(request(n, options={'technology': 'hvdc', **options}))
+        return [hvdc.platforms_needed(x, kv) for kv in (320, 525)]
+    check('links: converter platforms', platforms(67) == [1, 1] and platforms(120) == [2, 1] and platforms(150) == [2, 2], str([platforms(n) for n in (67, 120, 150)]))
+    check('links: largest loss of power', platforms(120, dc_max_loss_mw=900) == [2, 1] and platforms(120, dc_max_link_mw=1000) == [2, 2])
+    check('links: AC is the default', ctx['technology'] == 'ac' and owf.clean(request(24, options={'technology': 'compare'}))['technology'] == 'compare')
+    refuses('unknown export technology', lambda q: q.setdefault('options', {}).update(technology='gas'), 'technology')
+    refuses('unknown DC voltage', lambda q: q.setdefault('options', {}).update(technology='hvdc', dc_voltages=[400]), '320')
+    curve = hvdc.converter_curve(1100, 1000)
+    check('links: converter within its rating', all(math.hypot(p['p_mw'], p['q_max_mvar']) <= 1100.001 and p['q_max_mvar'] <= 550.001 for p in curve) and abs(curve[-1]['q_max_mvar'] - math.sqrt(1100 ** 2 - 1000 ** 2)) < 0.01)
+
+
+def dc_design(name, raw, **expected):
+    """A complete HVDC design: every requirement met, the parts of the result agree, and the network of the diagram gives the same load flow."""
+    out = design_only(name, raw)
+    if not out:
+        return None
+    json.dumps(out, allow_nan=False)
+    checks, d, h = out['checks'], out['design'], out['design']['hvdc']
+    want = [k for k in REQUIRED if raw.get('checks', {}).get(k, True)] + ['rvc', 'dc_link']
+    check(f'{name}: requirements', all(checks[k]['status'] in ('pass', 'review' if k == 'dc_link' else 'pass') for k in want) and not any(v['status'] == 'fail' for v in checks.values()),
+          ', '.join(f'{k} {v["status"]}' for k, v in checks.items()))
+    installed, delivered = out['summary']['installed_mw'], checks['load_flow']['p_poc_mw']
+    check(f'{name}: delivered power', 0.93 * installed < delivered < 0.98 * installed, f'{delivered:.1f} of {installed:g} MW')
+    check(f'{name}: a pole for every circuit, with its link', d['n_circuits'] == h['links'] * h['poles'] and sorted((c['link'], c['pole']) for c in d['circuits']) == [(i + 1, p + 1) for i in range(h['links']) for p in range(h['poles'])])
+    check(f'{name}: cost adds up, without STATCOMs and compensation of cables', abs(sum(out['capex'].values()) - out['capex_total']) < 0.001 * out['capex_total'] and not {'statcoms', 'reactors'} & {k for k, v in out['capex'].items() if v},
+          f'{out["capex_total"] / 1000:.0f} MEUR')
+    loss = checks['load_flow'] and out['energy']['losses_pct']
+    check(f'{name}: losses', 2.5 < loss < 6, f'{loss:.2f} %')
+    kinds = [e['typ'].rstrip('0123456789') for e in out['network']['elements'].values()]
+    check(f'{name}: converters and DC busbars are drawn', kinds.count('VSC') == 2 * d['n_circuits'] and kinds.count('DC Bus') >= 2 * d['n_circuits'] and 'External Grid' in kinds)
+    drawn_network(name, out)
+    for key, value in expected.items():
+        check(f'{name}: {key} {value}', {**d, **h}.get(key) == value, str({**d, **h}.get(key)))
+    return out
+
+
+def part_hvdc():
+    """400 MW over a symmetrical monopole, with all studies."""
+    out = dc_design('hvdc', request(27, shore_km=70, options={'technology': 'hvdc'}, checks={'availability': True}), dc_kv=320, links=1, poles=1)
+    if not out:
+        return
+    c = out['checks']
+    check('hvdc: the converter gives the reactive power', out['design']['statcom_mvar'] == 0 and out['design']['hvdc']['converter_mva'] >= math.hypot(1, 0.33) * 0.95 * out['summary']['installed_mw'], str(out['design']['hvdc']['converter_mva']))
+    check('hvdc: harmonics and reliability of the link', {'harmonics', 'availability'} <= set(c) and 90 < c['availability']['availability_pct'] < 100, c['availability']['text'][:150])
+    check('hvdc: loss of the link is among the voltage changes', any('Trip of the HVDC link' in r['event'] for r in c['rvc']['rows']))
+
+
+def again_request(raw, first, change=None, studies=()):
+    d, h = first['design'], first['design']['hvdc']
+    size = lambda k: d['cables'][k] and {x: d['cables'][k][x] for x in ('material', 'area_mm2')}
+    fixed = {'dc_kv': h['dc_kv'], 'converter_mva': h['converter_mva'], 'trafo_off_mva': d['trafo_off']['sn_mva'], 'trafo_on_mva': d['trafo_on']['sn_mva'], 'n_grid': d['n_grid'],
+             **{k: d[k] for k in ('transformers_per_circuit', 'filter_mvar', 'filter_reactor_mvar')}, **{k: size(k) for k in ('sea', 'landfall', 'land', 'grid')}, **(change or {})}
+    return {**raw, 'layout': first['layout'], 'fixed': fixed, 'checks': {k: k in studies for k in ('pq', 'uq', 'short_circuit', 'stability', 'harmonics', 'availability')}}
+
+
+def part_hvdc_again():
+    """Two substations with a cable route each on the map; HVDC needs one platform, placed by the design. The recalculation keeps its cable route."""
+    raw = request(24, shore_km=60, options={'technology': 'hvdc'}, checks={k: False for k in ('pq', 'uq', 'short_circuit', 'stability', 'harmonics', 'availability')})
+    s = raw['site']
+    lat, lng = s['landfall']['lat'], s['landfall']['lng']
+    s['substations'] = [{'id': f'oss{i}', 'name': f'OSS {i + 1}', 'lat': s['turbines'][0]['lat'] - 0.02, 'lng': lng + x} for i, x in enumerate((-0.05, 0.05))]
+    s['corridors'] = [{'name': f'Route {i + 1}', 'kind': 'line', 'use': 'sea', 'station': o['id'], 'coords': [[o['lat'], o['lng']], [lat + 0.25, lng + 0.25 + 0.01 * i], [lat, lng]]} for i, o in enumerate(s['substations'])]
+    first = dc_design('hvdc again', raw)
+    if not first:
+        return
+    platform = first['layout']['stations'][0]
+    straight = geo.length(np.array([geo.Plane([(platform['lat'], platform['lng'])]).xy(*p) for p in ((platform['lat'], platform['lng']), (lat, lng))])) / 1000
+    check('hvdc again: the platform of the design uses the route on the map', platform['id'] == 'owf_platform_1' and platform['sea_km'] > 1.1 * straight, f'{platform["sea_km"]:.1f} km, straight {straight:.1f} km')
+    check('hvdc again: name of the route', any(r['name'].endswith('Converter platform 1') for r in first['routes']))
+    same = owf.owf_design_study(again_request(raw, first))
+    check('hvdc again: unchanged design has the same cable, load flow and cost', not same.get('error') and abs(same['layout']['stations'][0]['sea_km'] - platform['sea_km']) < 0.01 and
+          abs(same['checks']['load_flow']['p_poc_mw'] - first['checks']['load_flow']['p_poc_mw']) < 0.01 and abs(same['economics']['lcc'] - first['economics']['lcc']) < 1, same.get('error', ''))
+    small = owf.owf_design_study(again_request(raw, first, {'converter_mva': 300, 'trafo_on_mva': 300}, ('pq',)))
+    check('hvdc again: a small converter fails the P-Q requirement', not small.get('error') and small['checks']['pq']['status'] == 'fail' and small['checks']['load_flow']['status'] == 'fail', small.get('error') or small['checks']['pq']['text'][:160])
+    other = owf.owf_design_study(again_request(raw, first, {'sea': {'material': 'copper', 'area_mm2': 1500}}))
+    check('hvdc again: a section that does not exist is refused', '1500 mm²' in other.get('error', ''), other.get('error', ''))
+
+
+def part_hvdc_compare():
+    """AC against HVDC on one site: the AC side is the design that AC alone gives."""
+    off = {k: False for k in ('pq', 'uq', 'short_circuit', 'stability', 'harmonics', 'availability')}
+    both = design_only('compare', request(24, shore_km=60, options={'technology': 'compare'}, checks=off))
+    alone = both and design_only('AC alone', request(24, shore_km=60, checks=off))
+    if not alone:
+        return
+    t = both['technology']
+    rows = {r['technology']: r for r in t['rows']}
+    check('compare: both technologies', set(rows) == {'ac', 'hvdc'} and both['design']['technology'] == min(rows, key=lambda k: rows[k]['lcc']), t['text'])
+    check('compare: AC as without HVDC', 'technology' not in alone or not alone['technology'], '')
+    same = lambda r: (round(r['economics']['lcc'], 3), r['design']['cables'], r['design']['statcom_mvar'], r['design']['reactor_on_mvar'], r['checks']['load_flow']['p_poc_mw'])
+    check('compare: the AC design is the one without HVDC', both['design']['technology'] == 'ac' and same(both) == same(alone), f'{both["economics"]["lcc"]:.0f} and {alone["economics"]["lcc"]:.0f}')
+    # the table has the options before the studies correct them
+    check('compare: cost in the table', abs(rows['ac']['lcc'] / alone['economics']['lcc'] - 1) < 0.02, f'{rows["ac"]["lcc"]:.0f}')
+    ac, dc = ([p[k] for p in t['curve'] if p[k]] for k in ('ac', 'hvdc'))
+    check('compare: cost grows with the length, AC faster', ac == sorted(ac) and dc == sorted(dc) and ac[-1] / ac[0] > dc[-1] / dc[0])
+    check('compare: HVDC becomes cheaper at some length', 60 < (t['break_even_km'] or 0) < 275, str(t['break_even_km']))
+
+
+def part_bipole():
+    """1.8 GW: one bipole instead of two monopoles; after a failure of one pole the other goes on."""
+    raw = request(120, shore_km=110, options={'technology': 'hvdc', 'dc_voltages': [525]}, checks={'pq': False, 'uq': False, 'stability': False, 'harmonics': False})
+    out = dc_design('bipole', raw, dc_kv=525, links=1, poles=2, returns=1)
+    if out:
+        check('bipole: one outage takes half of the power', 'review' == out['checks']['dc_link']['status'] and any('trip of' in r['event'].lower() and '900 MW' in r['event'] for r in out['checks']['rvc']['rows']), out['checks']['dc_link']['text'][:160])
+
+
+def part_lines():
+    """Data of the overhead lines: against the line types of pandapower, and by hand."""
+    import pandapower as pp
+    known = pp.std_types.available_std_types(pp.create_empty_network(), 'line')
+    for area, (steel, _d, r20, amps) in lib.OHL_CONDUCTORS.items():
+        row = known.loc[f'{area}-AL1/{steel}-ST1A 110.0']
+        check(f'lines: {area} mm2 as in pandapower', abs(row.r_ohm_per_km - r20) < 1e-9 and abs(1000 * row.max_i_ka - amps) < 1e-6, f'{r20} ohm/km, {amps} A')
+        one = lib.overhead_line(110.0, area)
+        check(f'lines: {area} mm2, X and C of a 110 kV line', abs(one['x_ohm_per_km'] / row.x_ohm_per_km - 1) < 0.06 and abs(one['c_nf_per_km'] / row.c_nf_per_km - 1) < 0.06,
+              f'{one["x_ohm_per_km"]:.3f} and {row.x_ohm_per_km:.3f} ohm/km, {one["c_nf_per_km"]:.2f} and {row.c_nf_per_km:.2f} nF/km')
+    twin = lib.overhead_line(400.0, 980)
+    gmr = math.sqrt(0.81 * 0.0153 * 0.4)
+    check('lines: twin bundle by hand', abs(twin['x_ohm_per_km'] - 0.0628318 * math.log(11.5 / gmr)) < 1e-4 and twin['max_i_ka'] == 1.92 and abs(twin['r_ohm_per_km'] - 0.0590 * 1.2418 / 2) < 1e-5, twin['name'])
+    check('lines: zero sequence above the positive one', 2.5 < twin['x0_ohm_per_km'] / twin['x_ohm_per_km'] < 5 and twin['c0_nf_per_km'] < twin['c_nf_per_km'])
+    check('lines: no thin conductors at high voltage', min(lib.overhead_types(400.0)) >= 900 and min(lib.overhead_types(220.0)) >= 490 and 243 in lib.overhead_types(110.0))
+    check('lines: every type of every voltage can be given for a recalculation', all(set(lib.overhead_types(kv)) <= set(owf.LAND_FIXED[lib.OVERHEAD]) for kv in (110.0, 220.0, 275.0, 400.0)))
+    raw = dict(request(40), options={'substations': [1], 'export_voltages': [220], 'land_line': 'overhead'}, only='export_cables')
+    r = owf.owf_design_study(raw)['rows'][0]
+    check('lines: the number of cables is set by the cables, not by the line', r['overhead'] and r['limit'] != 'overhead line', f'{r["needed"]} circuits, {r["limit"]}')
+
+
+def part_overhead():
+    """Overhead lines on land and to the grid through the whole study, and the same equipment recalculated."""
+    raw = dict(request(24), options={'export_voltages': [220], 'circuits_per_station': [1], 'land_line': 'overhead', 'grid_line': 'overhead'}, checks={'availability': True, 'harmonics': False})
+    out = design('overhead', raw, land_line='overhead', grid_line='overhead')
+    if not out:
+        return
+    data, d = out['network']['elements'].values(), out['design']
+    lines = {e['name']: e for e in data if e['typ'] == 'Line0'}
+    check('overhead: line types in the network', lines['owf_land_1']['type'] == 'ol' and lines['owf_grid_line_1']['type'] == 'ol' and lines['owf_sea_1']['type'] == 'cs', lines['owf_land_1']['userFriendlyName'])
+    check('overhead: costs, quantities and ratings', out['capex'].get('land_line', 0) > 0 and 'land_cables' not in out['capex'] and out['capex'].get('grid_line', 0) > 0 and sum('overhead line' in q[1] for q in out['quantities']) == 2
+          and any(r.get('overhead') for r in out['checks']['ampacity']['rows']))
+    devices = [r['device'] for r in out['checks']['availability']['report']['devices']]
+    check('overhead: reliability data of overhead lines', any('Overhead line 220' in x for x in devices) and any('Overhead line 400' in x for x in devices), ', '.join(devices)[:200])
+    check('overhead: not counted as a cross-section', d['cross_sections']['export'] <= 2, str(d['cross_sections']))
+    size = lambda k: {x: d['cables'][k][x] for x in ('material', 'area_mm2')}
+    fixed = {**{k: d[k] for k in ('export_kv', 'circuits_per_station', 'transformers_per_circuit', 'reactor_off_mvar', 'reactor_on_mvar', 'statcom_mvar', 'filter_mvar', 'q_share_pct')},
+             'trafo_off_mva': d['trafo_off']['sn_mva'], 'trafo_on_mva': d['trafo_on']['sn_mva'], 'n_grid': d['n_grid'], **{k: size(k) for k in ('sea', 'landfall', 'grid')},
+             'land': {'material': 'overhead', 'area_mm2': 980}}
+    again = owf.owf_design_study({**raw, 'layout': out['layout'], 'fixed': fixed, 'checks': {k: k == 'short_circuit' for k in ('pq', 'uq', 'short_circuit', 'stability', 'harmonics', 'availability')}})
+    check('overhead: recalculated with another line', '2x490' in (again.get('design') or {}).get('cables', {}).get('land', {}).get('name', ''), again.get('error', ''))
+
+
+def part_strings():
+    """The user's limit of turbines per string, below what the cable carries: with one and two substations, and for rings."""
+    def longest(limit, stations=1, **options):
+        raw = dict(request(30), only='cables', options={'array_voltages': [66], 'max_turbines_per_string': limit, **options})
+        t = raw['site']['turbines']
+        raw['site']['substations'] = [{'id': f's{k}', 'name': f'OSS {k + 1}', 'lat': t[i]['lat'] + 0.005, 'lng': t[i]['lng'] + 0.005} for k, i in enumerate((14,) if stations == 1 else (5, 24))]
+        out = owf.owf_design_study(raw)
+        return (out['error'], 0) if out.get('error') else (max(s['n'] for s in out['layout']['strings']), sum(s['n'] for s in out['layout']['strings']))
+    free = longest(None)
+    check('strings: without a limit the cable decides', isinstance(free[0], int) and free[0] > 3 and free[1] == 30, str(free))
+    for limit, stations in ((3, 1), (3, 2), (1, 1)):
+        n = longest(limit, stations)
+        check(f'strings: at most {limit}, {stations} substation(s)', n == (limit, 30), str(n))
+    ring = longest(6, topology='ringed')
+    check('strings: at most 6 in a whole ring', isinstance(ring[0], int) and ring[0] <= 6 and ring[1] == 30, str(ring))
+
+
+def part_cables():
+    """The cables on the map before the design: array cables that do not cross the export cables, and the interlinks the user wants."""
+    raw = dict(request(40), only='cables', options={'array_voltages': [66]})
+    t = raw['site']['turbines']
+    raw['site']['substations'] = [{'id': f's{k}', 'name': f'OSS {k + 1}', 'lat': t[i]['lat'] + 0.005, 'lng': t[i]['lng'] + 0.005} for k, i in enumerate((6, 20, 33))]
+    out = owf.owf_design_study(raw)
+    if out.get('error'):
+        check('cables: a layout', False, out['error'])
+        return
+    checks = out['layout']['checks']
+    check('cables: no array cable crosses an export cable', checks['barrier_crossings'] == 0 and checks['crossings'] == 0 and checks['all_turbines_connected'], str(checks))
+    plane = geo.Plane([(x['lat'], x['lng']) for x in t])
+    lines = [plane.polygon(x['coords']) for x in out['layout']['sections']]
+    seas = [r for r in out['routes'] if r['use'] == 'sea']
+    check('cables: the same without the solver', sum(geo.crossings(plane.polygon(r['coords']), lines) for r in seas) == 0 and any('another way out' in n for n in out['notes']), '; '.join(out['notes']))
+    check('cables: the lengths follow the new routes', all(abs(r['km'] - geo.length(plane.polygon(r['coords'])) / 1000 * 1.03) < 0.05 for r in seas), str([r['km'] for r in seas]))
+    mine = [{'name': 'mine', 'kind': 'line', 'use': 'sea', 'station': r['name'].split('route ')[1].replace('OSS ', 's'), 'coords': r['coords']} for r in seas]
+    for c in mine:
+        c['station'] = f's{int(c["station"][1:]) - 1}'
+        c['coords'] = [c['coords'][0], c['coords'][-1]]
+    kept = owf.owf_design_study(dict(raw, site=dict(raw['site'], corridors=mine)))
+    check('cables: a route the user drew is not moved', all(len(r['coords']) == 2 for r in kept['routes'] if r['use'] == 'sea') and (kept['layout']['checks']['barrier_crossings'] == 0 or any('crossing(s) of array cables' in n for n in kept['notes'])), str(kept['layout']['checks']))
+    links = [r['name'] for r in out['routes'] if r['use'] == 'interlink']
+    check('cables: the shortest tree joins three substations', len(links) == 2, str(links))
+    want = lambda **options: [r for r in owf.owf_design_study(dict(raw, options={**raw['options'], **options}))['routes'] if r['use'] == 'interlink']
+    check('cables: the pair the user chose', [r['name'] for r in want(interlink_pairs=[['s2', 's0']])] == ['Interlink OSS 1 - OSS 3'])
+    check('cables: no interlink', want(interlink='none') == [])
+    s = raw['site']['substations']
+    line = [[s[0]['lat'], s[0]['lng']], [s[0]['lat'] + 0.03, s[0]['lng'] + 0.05], [s[1]['lat'], s[1]['lng']]]
+    drawn = owf.owf_design_study(dict(raw, site=dict(raw['site'], corridors=[{'name': 'mine', 'kind': 'line', 'use': 'interlink', 'coords': line}])))
+    mine = [r for r in drawn['routes'] if r['use'] == 'interlink']
+    check('cables: an interlink the user drew', len(mine) == 1 and len(mine[0]['coords']) == 3 and mine[0]['name'] == 'Interlink OSS 1 - OSS 2', str([r['name'] for r in mine]))
+    refuses('an interlink to a substation that is not there', lambda r: r.setdefault('options', {}).update(interlink_pairs=[['x', 'y']]), 'joins two offshore substations')
+    turbines = np.array([[x, 0.0] for x in range(1000, 9000, 1000)])
+    path, _ = geo.route_around([0.0, 0.0], [10000.0, 0.0], turbines=turbines)
+    check('cables: a route passes turbines at a distance', min(geo._distance(p, np.asarray(path)) for p in turbines) > 140 and geo.length(path) < 10600, f'{geo.length(path):.0f} m')
+
+
 PARTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith('part_')}
-FAST = ('input', 'geometry', 'library', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'cancel', 'small', 'again')
+FAST = ('input', 'geometry', 'library', 'lines', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'mvar', 'turbine_q', 'harmonic_words', 'control', 'links', 'cancel', 'small', 'again')
 
 if __name__ == '__main__':
     for part in sys.argv[1:] or FAST:

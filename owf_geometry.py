@@ -207,6 +207,111 @@ def route(start, end, corridors=(), exclusions=(), line=None):
     return points, notes
 
 
+TURBINE_CLEARANCE_M = 150.0
+
+
+def route_around(start, end, corridors=(), exclusions=(), turbines=(), line=None):
+    """route() that also keeps away from the turbines it would come close to. A line drawn by the user stays as it is."""
+    found = route(start, end, corridors, exclusions, line)
+    if line is not None or not len(turbines):
+        return found
+    t = np.asarray(turbines, float)
+    # a turbine next to one of the ends cannot be avoided
+    t = t[(np.hypot(*(t - np.asarray(start)).T) > 2 * TURBINE_CLEARANCE_M) & (np.hypot(*(t - np.asarray(end)).T) > 2 * TURBINE_CLEARANCE_M)]
+    near, around = set(), np.array([[math.cos(k * math.pi / 3), math.sin(k * math.pi / 3)] for k in range(6)])
+    for _ in range(6):
+        points = np.asarray(found[0])
+        close = {i for i, p in enumerate(t) if _distance(p, points) < TURBINE_CLEARANCE_M} - near
+        if not close or 6 * (len(near) + len(close)) + sum(len(p) for p in (*corridors, *exclusions)) > MAX_CORNERS:
+            break
+        near |= close
+        found = route(start, end, corridors, [*exclusions, *(t[i] + around * (TURBINE_CLEARANCE_M * 1.16) for i in near)])
+    return found
+
+
+def crossings(path, lines, skip_m=60.0):
+    """How often a path crosses other lines, away from its start (where all cables of a substation come together)."""
+    path = np.asarray(path, float)
+    a, b = path[:-1].copy(), path[1:]
+    first = np.hypot(*(b[0] - a[0]))
+    a[0] = a[0] + (b[0] - a[0]) * min(1.0, skip_m / max(first, 1e-9))
+    if not len(lines):
+        return 0
+    c, d = (np.concatenate([np.asarray(l, float)[k] for l in lines])[None] for k in (slice(None, -1), slice(1, None)))
+    a, b = a[:, None], b[:, None]
+    side = lambda o, e, w: (e[..., 0] - o[..., 0]) * (w[..., 1] - o[..., 1]) - (e[..., 1] - o[..., 1]) * (w[..., 0] - o[..., 0])
+    return int(((side(a, b, c) * side(a, b, d) < 0) & (side(c, d, a) * side(c, d, b) < 0)).sum())
+
+
+def route_clear(start, end, lines, turbines, others=()):
+    """The way from an offshore substation out of the wind farm that crosses none of the array cables (lines), or as few as possible.
+
+    Over a grid: a step across an array cable costs as much as 100 km, one across another export cable 5 km."""
+    start, end, t = np.asarray(start, float), np.asarray(end, float), np.asarray(turbines, float)
+    everything = np.vstack([t, start[None], end[None]])
+    lo, hi = everything.min(axis=0) - 2500.0, everything.max(axis=0) + 2500.0
+    cell = max(120.0, float(np.sqrt(np.prod(hi - lo) / 22000)))
+    nx, ny = (int(math.ceil(v / cell)) + 1 for v in hi - lo)
+    lo = start - np.round((start - lo) / cell) * cell                       # the start is a point of the grid
+    xy = lo + cell * np.stack(np.meshgrid(np.arange(nx), np.arange(ny), indexing='ij'), axis=-1).reshape(-1, 2)
+    ends = lambda rows: tuple(np.concatenate([np.asarray(l, float)[k] for l in rows]) if len(rows) else np.zeros((0, 2)) for k in (slice(None, -1), slice(1, None)))
+    walls = [(ends(lines), 100000.0), (ends(others), 5000.0)]
+    near = np.min(np.hypot(xy[:, None, 0] - t[None, :, 0], xy[:, None, 1] - t[None, :, 1]), axis=1)
+    slow = np.where(near < 200.0, 4.0, 1.0)
+    index = np.arange(nx * ny).reshape(nx, ny)
+    steps = []
+    for dx, dy in ((1, 0), (0, 1), (1, 1), (1, -1), (2, 1), (1, 2), (2, -1), (1, -2)):
+        u = index[:nx - dx, max(0, -dy):ny - max(0, dy)].ravel()
+        v = u + dx * ny + dy
+        cost = cell * math.hypot(dx, dy) * (slow[u] + slow[v]) / 2
+        for (a, b), price in walls:
+            for k in range(0, len(a), 40):
+                p, q, c, d = xy[u][:, None], xy[v][:, None], a[None, k:k + 40], b[None, k:k + 40]
+                side = lambda o, e, w: (e[..., 0] - o[..., 0]) * (w[..., 1] - o[..., 1]) - (e[..., 1] - o[..., 1]) * (w[..., 0] - o[..., 0])
+                cost = cost + price * ((side(p, q, c) * side(p, q, d) <= 0) & (side(c, d, p) * side(c, d, q) <= 0)).sum(axis=1)
+        steps.append((u, v, cost))
+    u, v, cost = (np.concatenate(x) for x in zip(*steps))
+    u, v, cost = np.concatenate([u, v]), np.concatenate([v, u]), np.concatenate([cost, cost])
+    order = np.argsort(u, kind='stable')
+    v, cost, first = v[order], cost[order], np.searchsorted(u[order], np.arange(nx * ny + 1))
+    source, goal = (int(np.argmin(np.hypot(*(xy - p).T))) for p in (start, end))
+    # the cables of the substation itself begin at the start: leaving it crosses none of them
+    best, before, heap = np.full(nx * ny, np.inf), {}, [(0.0, source)]
+    best[source] = 0.0
+    while heap:
+        far, i = heapq.heappop(heap)
+        if i == goal:
+            break
+        if far > best[i]:
+            continue
+        for k in range(first[i], first[i + 1]):
+            price = cost[k] % 100000.0 % 5000.0 if i == source else cost[k]
+            if far + price < best[v[k]] - 1e-9:
+                best[v[k]] = far + price
+                before[int(v[k])] = i
+                heapq.heappush(heap, (best[v[k]], int(v[k])))
+    cells = [goal]
+    while cells[-1] != source and cells[-1] in before:
+        cells.append(before[cells[-1]])
+    points = [start, *xy[cells[::-1][1:-1]], end]
+    # straight where that crosses nothing more and passes the turbines at a distance
+    limits, out, i = [*lines, *others], [points[0]], 0
+    clear = lambda a, b: min(_distance(p, np.array([a, b])) for p in t) if len(t) else math.inf
+    while i < len(points) - 1:
+        j = len(points) - 1
+        while j > i + 1 and (crossings([points[i], points[j]], limits, 60.0 if i == 0 else 0.0) > crossings(points[i:j + 1], limits, 60.0 if i == 0 else 0.0) or clear(points[i], points[j]) < 120.0):
+            j -= 1
+        out.append(points[j])
+        i = j
+    return np.array(out)
+
+
+def _distance(p, path):
+    a, d = path[:-1], path[1:] - path[:-1]
+    s = np.clip(((p - a) * d).sum(axis=1) / np.maximum((d * d).sum(axis=1), 1e-9), 0, 1)
+    return float(np.hypot(*(a + s[:, None] * d - p).T).min())
+
+
 def substation_sites(turbines, powers, count, towards=None, exclusions=(), areas=(), clearance=500.0,
                      array_weight=8.0, export_weight=5.5):
     """Sites of `count` offshore substations: the point of a grid that minimises the power-weighted distance

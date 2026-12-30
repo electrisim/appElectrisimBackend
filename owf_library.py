@@ -8,8 +8,11 @@ and R, X and C of the network model. The dimensions are typical values for the v
 the TB 880 example of a 220 kV 3x1000 mm2 export cable is reproduced within a few per cent. A project
 replaces them with the manufacturer's datasheet.
 
-Costs are planning placeholders of Electrisim without a published source. They only have to rank the
-alternatives; the user edits them in the window and should replace them with quotations.
+Costs are planning values at the price level of 2025, set from public sources: unit investment costs of ACER
+(2026 and 2023), audited costs of offshore transmission systems (Ofgem: Seagreen, Dogger Bank A), the Guide
+to an Offshore Wind Farm 2025, and published contracts. samples/test_owf_costs.py checks them against four
+of these projects. The prices of HVDC converters and platforms doubled in recent years: the values lie between
+Dogger Bank A and the present contracts for 2 GW links. They rank the alternatives and give the order of the investment; quotations replace them.
 """
 from __future__ import annotations
 
@@ -30,35 +33,50 @@ SEA_SECTIONS = {'copper': (500, 630, 800, 1000, 1200, 1400, 1600, 1800, 2000),
 LANDFALL_SECTIONS = {'copper': SEA_SECTIONS['copper'] + (2500,), 'aluminium': SEA_SECTIONS['aluminium']}
 LAND_SECTIONS = {'copper': (630, 800, 1000, 1200, 1400, 1600, 1800, 2000, 2500),
                  'aluminium': (800, 1000, 1200, 1400, 1600, 1800, 2000, 2500)}
+# array cables: what a design may choose from, and the usual sets of three for the interlinks
+ARRAY_SECTIONS = {33: {'copper': (95, 120, 150, 185, 240, 300, 400, 500, 630), 'aluminium': (150, 185, 240, 300, 400, 500, 630, 800)},
+                  66: {'copper': (185, 240, 300, 400, 500, 630, 800), 'aluminium': (240, 300, 400, 500, 630, 800, 1000)},
+                  132: {'copper': (240, 300, 400, 500, 630, 800), 'aluminium': (300, 400, 500, 630, 800, 1000)}}
 ARRAY_SETS = {33: ((240, 400, 630), (300, 500, 800)),
               66: ((240, 500, 800), (300, 630, 1000)),
               132: ((240, 500, 800), (300, 630, 1000))}
 # share of the losses at full power that comes from the charging current, until the cable's own current is known
+# overhead lines: aluminium conductors with steel core (DIN EN 50182): section of the aluminium [mm2] -> (steel mm2, diameter mm,
+# ohm/km at 20 C, A); the current holds for 35 C air, 0.6 m/s wind and a conductor of 80 C (as in the pandapower library)
+OHL_CONDUCTORS = {243: (39, 21.8, 0.1188, 645), 305: (39, 24.1, 0.0949, 740), 490: (64, 30.6, 0.0590, 960), 679: (86, 36.0, 0.0420, 1150)}
+OHL_PHASES_M = {110: 5.0, 132: 5.5, 150: 6.0, 220: 8.0, 275: 9.0, 400: 11.5}       # geometric mean distance of the phases, typical towers
+OHL_BUNDLE_M, OHL_THETA_C, OHL_AMBIENT_C, OHL_WIND_MS, OHL_EARTH_OHM_M = 0.4, 80.0, 35.0, 0.6, 100.0
 REACTIVE_SHARE = {'array': 0.02, 'sea': 0.1, 'landfall': 0.1, 'land': 0.1}
 BREAKING_KA = (16.0, 20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0)
 
 # seabed / landfall (HDD) / land trench; the user edits them
 ENVIRONMENT = {
-    'sea_depth_m': 1.5, 'sea_rho': 0.7, 'sea_temp_c': 15.0,
+    'sea_depth_m': 1.0, 'sea_rho': 0.7, 'sea_temp_c': 15.0,
     'landfall_depth_m': 5.0, 'landfall_rho': 0.7, 'landfall_temp_c': 15.0, 'landfall_spacing_m': 10.0,
     'land_depth_m': 1.3, 'land_rho': 1.0, 'land_temp_c': 20.0, 'land_circuit_spacing_m': 5.0,
 }
 
 COSTS = {
     # k EUR per km, linear in the conductor section [mm2]
-    'array_base': 110.0, 'array_per_mm2_al': 0.22, 'array_per_mm2_cu': 0.45, 'array_install': 220.0,
+    'array_base': 130.0, 'array_per_mm2_al': 0.45, 'array_per_mm2_cu': 0.70, 'array_install': 500.0,
     'array_132_factor': 1.35,
-    'sea_base_132': 400.0, 'sea_base_220': 550.0, 'sea_base_275': 680.0,
-    'sea_per_mm2_al': 0.20, 'sea_per_mm2_cu': 0.42, 'sea_install': 500.0, 'landfall_per_circuit': 3500.0,
-    'land_base_132': 180.0, 'land_base_220': 260.0, 'land_base_275': 310.0, 'land_base_400': 420.0,
-    'land_per_mm2_al': 0.15, 'land_per_mm2_cu': 0.38, 'land_install': 700.0,
+    'sea_base_132': 560.0, 'sea_base_220': 700.0, 'sea_base_275': 800.0,
+    'sea_per_mm2_al': 0.25, 'sea_per_mm2_cu': 0.50, 'sea_install': 600.0, 'landfall_per_circuit': 7500.0,
+    'land_base_132': 200.0, 'land_base_220': 300.0, 'land_base_275': 360.0, 'land_base_400': 1000.0,
+    'land_per_mm2_al': 0.15, 'land_per_mm2_cu': 0.40, 'land_install': 1300.0,
+    # overhead lines, per km and circuit; the change from cable to line at the landfall, per circuit
+    'ohl_base_132': 200.0, 'ohl_base_220': 300.0, 'ohl_base_275': 380.0, 'ohl_base_400': 500.0, 'ohl_per_mm2': 0.20, 'ohl_transition': 800.0,
     # k EUR: fixed + per MVA / Mvar
     'trafo_fixed': 1000.0, 'trafo_per_mva': 12.0, 'offshore_factor': 1.3,
     'reactor_fixed': 800.0, 'reactor_per_mvar': 18.0,
     'statcom_fixed': 5000.0, 'statcom_per_mvar': 75.0,
     'filter_fixed': 1000.0, 'filter_per_mvar': 25.0,
-    'bay_66': 400.0, 'bay_132': 900.0, 'bay_220': 1500.0, 'bay_275': 1900.0, 'bay_400': 2600.0,
-    'platform_fixed': 45000.0, 'platform_per_mw': 110.0,
+    'bay_66': 400.0, 'bay_132': 900.0, 'bay_220': 1500.0, 'bay_275': 1900.0, 'bay_400': 2300.0,
+    'platform_fixed': 60000.0, 'platform_per_mw': 155.0,
+    # HVDC: per cable (the laying of the bundle as for one AC cable), converters without transformers, platform
+    'dc_sea_base_320': 250.0, 'dc_sea_base_525': 370.0, 'dc_sea_per_mm2_al': 0.07, 'dc_sea_per_mm2_cu': 0.15,
+    'dc_land_base_320': 400.0, 'dc_land_base_525': 500.0, 'dc_land_per_mm2_al': 0.05, 'dc_land_per_mm2_cu': 0.13, 'dc_return_factor': 0.5,
+    'dc_converter_on_per_mw': 190.0, 'dc_converter_off_per_mw': 225.0, 'dc_platform_fixed': 120000.0, 'dc_platform_per_mw': 190.0,
     'aux_trafo': 450.0, 'double_busbar_factor': 1.25,
     'onshore_station_fixed': 15000.0, 'onshore_station_per_mw': 20.0,
 }
@@ -241,6 +259,8 @@ def sea_cable(kv, material, area, env, circuits=1, where='sea', f=50.0, exact=Fa
 @functools.lru_cache(maxsize=4096)
 def land_cable(kv, material, area, env, circuits=1, f=50.0, exact=False):
     """Rated circuit of three single-core cables in a trench: flat, 0.4 m apart, cross-bonded."""
+    if material == OVERHEAD:
+        return overhead_line(kv, area, f)
     e = dict(env)
     if circuits > 1 and not exact:
         one = land_cable(kv, material, area, env, 1, f)
@@ -267,6 +287,51 @@ def land_cable(kv, material, area, env, circuits=1, f=50.0, exact=False):
     return out
 
 
+OVERHEAD = 'overhead'
+
+
+def overhead_types(kv):
+    """Conductors of an overhead line at this voltage: {aluminium of one phase in mm2: (conductors in the bundle, section of one)}.
+    Below the thinnest ones the electric field at the conductor would be too high (corona, noise)."""
+    bundles = (1, 2) if kv < 180 else (1, 2, 3) if kv < 300 else (2, 3, 4)
+    return {n * a: (n, a) for n in bundles for a in OHL_CONDUCTORS if kv < 180 or n * a >= (490 if kv < 300 else 900)}
+
+
+@functools.lru_cache(maxsize=512)
+def overhead_line(kv, area, f=50.0):
+    """One circuit of an overhead line, with the same keys as a cable. area: aluminium of one phase, see overhead_types()."""
+    n, one = next(((n, a) for n in (1, 2, 3, 4) for a in OHL_CONDUCTORS if n * a == area), (None, None))
+    if n is None:
+        raise ValueError(f'There is no overhead line with {area} mm2.')
+    steel, d_mm, r20, amps = OHL_CONDUCTORS[one]
+    w, r_one = 2 * math.pi * f, d_mm / 2000.0
+    gmd = _between(OHL_PHASES_M, kv)
+    bundle = lambda r: (r * OHL_BUNDLE_M ** (n - 1) * (math.sqrt(2) if n == 4 else 1.0)) ** (1.0 / n)
+    gmr, r_c = bundle(0.81 * r_one), bundle(r_one)
+    r = r20 * (1 + 0.00403 * (OHL_THETA_C - 20.0)) / n
+    # return in the earth (Carson), without earth wires
+    depth = 658.0 * math.sqrt(OHL_EARTH_OHM_M / f)
+    c0 = 2 * math.pi * EPS0 / math.log((2 * 2.0 * gmd) ** 3 / (r_c * gmd ** 2))          # conductors two phase distances above the ground
+    return {'name': f'{kv:g} kV overhead line {n}x{one}-AL1/{steel}-ST1A', 'kind': 'ohl', 'kv': kv, 'material': OVERHEAD, 'area_mm2': area, 'where': 'land', 'type': 'ol',
+            'endtemp_degree': 200, 'steady_i_ka': n * amps / 1000.0, 'max_i_ka': n * amps / 1000.0, 'loss_factor': 1.0, 'reactive_share': REACTIVE_SHARE['land'], 'lambda': 0.0,
+            'wd_w_per_m': 0.0, 'response': None, 'study': None,
+            'r_ohm_per_km': r, 'x_ohm_per_km': w * MU0_2PI * math.log(gmd / gmr) * 1000.0, 'c_nf_per_km': 2 * math.pi * EPS0 / math.log(gmd / r_c) * 1e12, 'g_us_per_km': 0.0,
+            'r0_ohm_per_km': r + 3 * math.pi ** 2 * f * 1e-4, 'x0_ohm_per_km': 3 * w * MU0_2PI * math.log(depth / (gmr * gmd ** 2) ** (1 / 3)) * 1000.0, 'c0_nf_per_km': c0 * 1e12}
+
+
+def is_overhead(cable):
+    return bool(cable) and cable['material'] == OVERHEAD
+
+
+def land_choices(ctx, kv, place='land'):
+    """[(material, section)] for the part on land ('land') or the grid connection ('grid'): cables, or an overhead line where the user wants one."""
+    if place == 'land' and not ctx['land_km'] and abs(kv - ctx['grid']['kv']) <= 0.06 * ctx['grid']['kv']:
+        place = 'grid'              # without a part of its own on land the circuit runs from the sea to the connection point
+    if ctx[f'{place}_line'] == OVERHEAD:
+        return [(OVERHEAD, a) for a in sorted(overhead_types(kv))]
+    return [(m, a) for m in ctx['land_materials'] for a in LAND_SECTIONS[m]]
+
+
 def env_key(env):
     """The laying conditions and the load over time (env['load'], a cable_dynamic_rating.Load) as a key for the caches."""
     return tuple(sorted((k, float(env[k])) for k in ENVIRONMENT)) + (('load', env.get('load') or dyn.CONTINUOUS),)
@@ -282,13 +347,14 @@ def resistance_factor(load_pu, theta_amb=15.0, theta_max=90.0):
 # ---------------------------------------------------------------------------------------- transformers
 
 def transformer(kind, sn, kv_hv, kv_lv):
-    """Data of a two-winding transformer. kind: 'offshore', 'onshore' or 'turbine'."""
+    """Data of a two-winding transformer. kind: 'offshore', 'onshore', 'converter' (HVDC on land,
+    delta on the side of the converter) or 'turbine'."""
     if kind == 'turbine':
         return {'sn_mva': sn, 'vn_hv_kv': kv_hv, 'vn_lv_kv': kv_lv, 'vk_percent': 9.0, 'vkr_percent': 0.7,
                 'pfe_kw': 0.8 * sn, 'i0_percent': 0.1, 'vector_group': 'Dyn', 'tap_step_percent': 2.5, 'tap_range': 2}
-    grid = kind == 'onshore'
+    grid = kind in ('onshore', 'converter')
     return {'sn_mva': sn, 'vn_hv_kv': kv_hv, 'vn_lv_kv': kv_lv, 'vk_percent': 14.0 if grid else 15.0, 'vkr_percent': 0.25,
-            'pfe_kw': 0.4 * sn, 'i0_percent': 0.06, 'vector_group': 'YNyn' if grid else 'YNd',
+            'pfe_kw': 0.4 * sn, 'i0_percent': 0.06, 'vector_group': 'YNyn' if kind == 'onshore' else 'YNd',
             'tap_step_percent': 1.25, 'tap_range': 12}
 
 
@@ -322,7 +388,11 @@ def breaking_class(ik_ka):
 
 
 def _per_class(costs, prefix, kv):
-    table = {int(k[len(prefix):]): v for k, v in costs.items() if k.startswith(prefix) and k[len(prefix):].isdigit()}
+    return _between({int(k[len(prefix):]): v for k, v in costs.items() if k.startswith(prefix) and k[len(prefix):].isdigit()}, kv)
+
+
+def _between(table, kv):
+    """The value of a table keyed by voltages, between two of them on the line that joins them."""
     known = sorted(table)
     if kv in table or kv <= known[0] or kv >= known[-1]:
         return table[voltage_class(kv, table)]
@@ -332,6 +402,8 @@ def _per_class(costs, prefix, kv):
 
 def cable_cost(costs, cable):
     """k EUR per km and circuit, supply and installation."""
+    if cable['kind'] == 'ohl':
+        return _per_class(costs, 'ohl_base_', cable['kv']) + costs['ohl_per_mm2'] * cable['area_mm2']
     metal = 'cu' if cable['material'] == 'copper' else 'al'
     if cable['kind'] == 'array':
         supply = costs['array_base'] + costs[f'array_per_mm2_{metal}'] * cable['area_mm2']

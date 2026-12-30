@@ -251,6 +251,33 @@ def warn_converters_without_fault_current(net):
                    "A converter with voltage control adds about its rated current.")
 
 
+def leave_out_converter_grids(net):
+    """Short circuit: a network that only a converter feeds (an offshore grid behind an HVDC link, control mode 'slack') has no source
+    pandapower knows. It is taken out of the network with a warning; the rest is calculated."""
+    vscs = getattr(net, 'vsc', None)
+    if vscs is None or not len(vscs) or 'control_mode_ac' not in vscs.columns:
+        return []
+    forming = [i for i in vscs.index if bool(vscs.at[i, 'in_service']) and str(vscs.at[i, 'control_mode_ac']) == 'slack']
+    if not forming:
+        return []
+    import pandapower.topology as top
+    graph, buses = top.create_nxgraph(net), set()
+    sources = set(net.ext_grid.bus[net.ext_grid.in_service.astype(bool)]) | (set(net.gen.bus[net.gen.in_service.astype(bool)]) if len(net.gen) else set())
+    for i in forming:
+        bus = vscs.at[i, 'bus']
+        part = set(top.connected_component(graph, bus)) if bus in graph else set()
+        if not part & sources:
+            buses |= part
+    if not buses:
+        return []
+    names = list(dict.fromkeys(_label(net, 'vsc', i) for i in forming))
+    _warn(net, f"The network that {', '.join(names)} feeds ({len(buses)} busbars) is left out of the short circuit: a converter that forms the grid has no "
+               "IEC 60909 model here. Its fault currents are about the rated current of the converters.")
+    from pandapower.toolbox import drop_buses
+    drop_buses(net, buses)
+    return sorted(buses)
+
+
 def opf_obstacle(net):
     """Text when the OPF cannot be calculated because pandapower has no model of an element there, '' otherwise. It
     crashed on converters and left the others out without a word, a network behind a TCSC included."""

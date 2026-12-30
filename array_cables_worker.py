@@ -79,9 +79,15 @@ class StudyError(Exception):
     """A problem of the input, worded for the user."""
 
 
+class BarrierError(StudyError):
+    """The array cables cannot all stay on their side of the export cables."""
+
+
 # ---- the problem ---------------------------------------------------------------------------------
 
 BORDER_MARGIN_M = 20.0          # turbines placed exactly on the edge of the area stay inside it
+BARRIER_M = 15.0                # half the width of the strip along another cable that array cables do not cross
+BARRIER_GAP_M = 40.0            # the strip leaves out the surroundings of a substation, and of a turbine it would touch
 TOPOLOGIES = ('radial', 'branched', 'ringed')
 
 
@@ -142,6 +148,15 @@ class Problem:
         zones = [polygon(z['coords'], f"Exclusion zone {z.get('name') or i + 1}")
                  for i, z in enumerate(req.get('exclusions') or [])]
         self.zones = shp.unary_union(zones) if zones else None
+        self.lines = [shp.LineString([fwd(*c) for c in b['coords']]) for b in req.get('barriers') or []]
+        stations = points[self.T:]
+        every_line = shp.unary_union(self.lines) if self.lines else None
+        # beside a turbine the strip only gets narrower: with a gap there a cable could slip through
+        nodes_at = shp.unary_union([p.buffer(BARRIER_GAP_M) for p in stations] + [p.buffer(max(1.0, min(BARRIER_GAP_M, 0.8 * every_line.distance(p)))) for p in points[:self.T]]) if self.lines else None
+        # what counts as a crossing: away from the substation, where all cables come together
+        self.crossable = every_line.difference(shp.unary_union([p.buffer(1.5 * BARRIER_GAP_M) for p in stations] + [p.buffer(1.0) for p in points[:self.T]])) if self.lines else None
+        strips = shp.unary_union([l.buffer(BARRIER_M, cap_style='flat', join_style='mitre') for l in self.lines]).difference(nodes_at) \
+            if self.lines and not req.get('ignore_barriers') else None
         if self.zones is not None:
             inside = [n for n, p in zip(nodes, points) if self.zones.distance(p) < 1.0]
             if inside:
@@ -170,6 +185,12 @@ class Problem:
             border = shp.box(x0 - margin, y0 - margin, x1 + margin, y1 + margin)
         self.border = border
         free = border if self.zones is None else border.difference(self.zones)
+        if strips is not None:
+            free = free.difference(strips)
+            if free.geom_type != 'Polygon':     # slivers between strips that run side by side
+                free = max((p for p in free.geoms), key=lambda p: (sum(p.covers(pt) for pt in points), p.area))
+                if not all(free.covers(pt) for pt in points):
+                    raise BarrierError('The export cables cut the wind farm into separate parts.')
         if free.geom_type != 'Polygon':
             parts = [p for p in free.geoms if all(p.covers(pt) for pt in points)]
             if not parts:
@@ -405,6 +426,25 @@ def _cross(line, s, other_line, other, VertexC, T):
     return not rest.is_empty
 
 
+def _cable_types(cables, sections, most, has_costs):
+    """The cable types that make the layout cheapest with at most `most` different ones; all of them without a limit."""
+    import numpy as np
+    everything = list(range(len(cables)))
+    if not most or most >= len(cables):
+        return everything
+    price = lambda k: cables[k]['cost_per_km'] if has_costs else cables[k]['cap_mw']
+    km = lambda s: float(np.hypot(*np.diff(np.asarray(s['xy'], float), axis=0).T).sum())
+    needs = [(s['design'], km(s)) for s in sections]
+    # the largest load needs a cable of its size, or the largest one there is
+    top = min(max(n[0] for n in needs), max(c['cap_mw'] for c in cables))
+
+    def total(some):
+        if max(cables[k]['cap_mw'] for k in some) < top - 1e-6:
+            return math.inf
+        return sum(length * min((price(k) for k in some if cables[k]['cap_mw'] >= min(mw, top) - 1e-6), default=math.inf) for mw, length in needs)
+    return list(min(itertools.combinations(everything, int(most)), key=total))
+
+
 def evaluate(problem, G, label):
     """Electrical data, lengths, costs and checks of a routed OptiWindNet network."""
     import shapely as shp
@@ -492,12 +532,13 @@ def evaluate(problem, G, label):
     allow, ends_km = 1 + req['length_allowance_pct'] / 100.0, 2 * req['extra_per_end_m'] / 1000.0
     name_of = lambda v: problem.turbines[v] if v >= 0 else problem.substations[R + v]
     inv = problem.proj.inverse
+    use = _cable_types(cables, sections, req.get('max_cable_types'), problem.has_costs)
     out, over = [], 0
     for s in sections:
-        fits = [k for k, c in enumerate(cables) if c['cap_mw'] >= s['design'] - 1e-6]
+        fits = [k for k in use if cables[k]['cap_mw'] >= s['design'] - 1e-6]
         if not fits:
             over += 1
-            fits = [max(range(len(cables)), key=lambda k: cables[k]['cap_mw'])]
+            fits = [max(use, key=lambda k: cables[k]['cap_mw'])]
         k = min(fits, key=(lambda k: (cables[k]['cost_per_km'], cables[k]['cap_mw'])) if problem.has_costs
                 else (lambda k: (cables[k]['cap_mw'], cables[k]['r_ohm_per_km'])))
         c = cables[k]
@@ -535,6 +576,8 @@ def evaluate(problem, G, label):
     if problem.keep_in_area:
         big = problem.border.buffer(2.0)
         left_area = sum(1 for s in sections if not big.covers(s['line']))
+
+    over_barrier = 0 if problem.crossable is None or problem.crossable.is_empty else sum(1 for s in sections if s['line'].crosses(problem.crossable))
 
     farm_mw = sum(problem.powers)
     losses_mw = sum(s['loss_kw'] for s in out) / 1000.0
@@ -576,13 +619,18 @@ def evaluate(problem, G, label):
             'detoured_sections': sum(1 for s in out if s['passes']),
         },
         'checks': {'all_turbines_connected': connected, 'crossings': crossings, 'overloaded_sections': over,
-                   'tight_detours': tight,
+                   'tight_detours': tight, 'barrier_crossings': over_barrier,
                    'sections_in_exclusion_zones': in_zone, 'sections_outside_area': left_area},
         '_solver_m': float(G.size(weight='length')),
     }
 
 
 # ---- solving -----------------------------------------------------------------------------------------
+
+def crossed(checks):
+    """Crossings of array cables with each other and with export cables."""
+    return checks['crossings'] + checks['barrier_crossings']
+
 
 class Study:
     def __init__(self, req, emit):
@@ -596,7 +644,8 @@ class Study:
         self.t0 = time.time()
 
     # -- helpers
-    def constraints(self, counted):
+    def constraints(self, size, counted, more=0):
+        """size: turbines per string at most. more: strings (rings) above the fewest possible ones; None: strings of unequal length, as many as it takes."""
         from optiwindnet.api import NetworkConstraints
         p, req = self.p, self.req
         kw = {'topology': p.topology}
@@ -609,11 +658,18 @@ class Study:
                                           for m in loads]
             if any(m is not None and m < 1 for m in kw['max_substation_loads']):
                 raise StudyError('A substation limit is below the rating of one turbine.')
-        if req.get('balanced') and counted:
-            kw.update(feeders='min', balanced=True)
+        if req.get('balanced') and counted and more is not None:
+            ends = 2 if p.topology == 'ringed' else 1
+            kw.update(feeders=f'min+{more * ends}' if more else 'min', balanced=True)
+            if 'max_substation_loads' in kw:
+                # OptiWindNet starts from the nearest substation of every turbine and only adds strings to that. Saying how many
+                # strings of this length fit a substation leads it to the split that keeps the limits
+                shortest = max(1, p.T // (math.ceil(p.T / (ends * size)) + more))
+                kw['max_substation_feeders'] = [f if m is None else min(ends * (m // shortest), math.inf if f is None else f)
+                                                for f, m in zip(feeders, kw['max_substation_loads'])]
         return NetworkConstraints(**kw)
 
-    def network(self, size, counted=True):
+    def network(self, size, counted=True, more=0):
         from optiwindnet.api import WindFarmNetwork
         p = self.p
         kw = {}
@@ -624,7 +680,7 @@ class Study:
         return WindFarmNetwork(cables=[(capacity, 0.0)], turbinesC=p.turbinesC.copy(),
                                substationsC=p.substationsC.copy(), borderC=p.borderC.copy(),
                                obstacleC_=[o.copy() for o in p.obstaclesC],
-                               constraints=self.constraints(counted), **kw)
+                               constraints=self.constraints(size, counted, more), **kw)
 
     def value(self, r):
         return r['totals']['cost'] if self.p.has_costs else r['totals']['plan_km']
@@ -638,13 +694,26 @@ class Study:
         alt = self.alternatives.get(size)
         if not broken and (alt is None or self.value(r) < self.value(alt)):
             self.alternatives[size] = r
-        better = self.best is None or (broken, checks['crossings'], self.value(r)) < (
-            self.best['broken'], self.best['checks']['crossings'], self.value(self.best))
+        better = self.best is None or (broken, crossed(checks), self.value(r)) < (
+            self.best['broken'], crossed(self.best['checks']), self.value(self.best))
         if better:
             r['broken'] = broken
             self.best = r
             self.emit({'type': 'incumbent', 'data': self.payload()})
         return r
+
+    def genetic(self, size, seconds):
+        """Genetic search for one string size. The fewest equally long strings often cannot be shared out within the power limits of the
+        substations, e.g. 5 strings of 6 turbines between two substations for up to 16 turbines each: then with one string more, and
+        so on, and with strings of unequal length where no number of equal ones fits."""
+        from optiwindnet.api import HGSRouter
+        shared = self.req.get('balanced') and self.p.R > 1
+        for more in (*range(self.p.R + 1), None) if shared else (0,):
+            self.last_refusal = None
+            r = self.attempt(self.network(size, more=more), HGSRouter(time_limit=seconds, seed=1, max_retries=1), size, 'Hybrid genetic search')
+            # next to export cables the first layout can have crossings that another number of strings does not need
+            if (r is not None and not (self.p.lines and crossed(r['checks']))) or (r is None and not self.last_refusal):
+                break
 
     def attempt(self, wfn, router, size, label):
         """One router run; what it cannot do is reported and leaves the best layout so far."""
@@ -693,12 +762,10 @@ class Study:
         share = budget * (0.25 if optimal else 1.0) * (0.5 if real_ratings and not optimal else 1.0)
         hgs_s = max(1.0, share / len(tried))
         for size in tried:
-            wfn = self.network(size)
             if not limited and not req.get('balanced'):
-                self.attempt(wfn, EWRouter(), size, 'Esau-Williams heuristic')
+                self.attempt(self.network(size), EWRouter(), size, 'Esau-Williams heuristic')
             if method != 'fast' or limited or req.get('balanced'):
-                self.attempt(wfn, HGSRouter(time_limit=hgs_s if method != 'fast' else 1.0, seed=1, max_retries=1),
-                             size, 'Hybrid genetic search')
+                self.genetic(size, hgs_s if method != 'fast' else 1.0)
         threads = max(1, min(8, (os.cpu_count() or 2)))
         milp = lambda seconds: MILPRouter('ortools.cp_sat', time_limit=max(5.0, seconds),
                                           mip_gap=req['gap_pct'] / 100.0, solver_options={'threads': threads})
@@ -740,6 +807,8 @@ class Study:
         if checks['crossings']:
             better = {'fast': ' Run the Standard method.', 'standard': ' Run the Optimal method.'}.get(self.req['method'], '')
             warn.append(f"{checks['crossings']} pair(s) of cables cross or lie on each other.{better}")
+        if checks['barrier_crossings']:
+            warn.append(f"{checks['barrier_crossings']} array cable section(s) cross an export cable: no layout without a crossing was found.")
         if checks['tight_detours']:
             warn.append(f"Cables pass {checks['tight_detours']} turbine(s) closer than {self.req['detour_clearance_m']:g} m, "
                         'because other cables run there. Check these places on the map.')
@@ -753,6 +822,13 @@ class Study:
         if self.bound_m and r['string_size'] == getattr(self, 'bound_size', None) and r['_solver_m'] > 0:
             gap = max(0.0, 100 * (r['_solver_m'] - self.bound_m) / r['_solver_m'])
         data = {k: v for k, v in r.items() if k not in ('wfn', 'broken', '_solver_m', 'string_size', 'label')}
+        # two string sizes can end in the same layout, when more strings than the fewest are needed
+        others = {}
+        for _, a in sorted(self.alternatives.items()):
+            t = a['totals']
+            key = t['max_string_turbines'], t['strings'], t['length_km'], t['cost']
+            if a is r or key not in others:
+                others[key] = a
         data.update({
             'ok': True,
             'engine': {'name': 'OptiWindNet', 'version': version('optiwindnet'), 'method': req['method'],
@@ -768,7 +844,7 @@ class Study:
                               'strings': a['totals']['strings'], 'length_km': a['totals']['length_km'],
                               'cost': a['totals']['cost'], 'losses_mw': a['totals']['losses_mw'],
                               'chosen': a is r}
-                             for _, a in sorted(self.alternatives.items())],
+                             for a in others.values()],
             'warnings': warn,
         })
         return data
@@ -792,7 +868,17 @@ def main():
             import optiwindnet  # noqa: F401
         except ImportError as exc:
             raise StudyError(f'OptiWindNet is not installed in this Python environment ({exc}).')
-        emit({'type': 'result', 'data': Study(req, emit).run()})
+        best = None
+        try:
+            best = Study(req, emit).run()
+        except Exception as exc:
+            if not req.get('barriers') or isinstance(exc, StudyError) and not isinstance(exc, BarrierError) and 'No cable layout' not in str(exc):
+                raise
+            print(f'not possible without crossing an export cable: {exc}', file=sys.stderr)
+        if best is None or req.get('barriers') and crossed(best['checks']):       # then with as few crossings as possible
+            other = Study({**req, 'ignore_barriers': True}, emit if best is None else lambda message: None).run()
+            best = other if best is None or crossed(other['checks']) < crossed(best['checks']) else best
+        emit({'type': 'result', 'data': best})
     except StudyError as exc:
         emit({'type': 'error', 'message': str(exc)})
     except Exception as exc:
