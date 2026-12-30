@@ -15,11 +15,11 @@ _RATES = ' '.join(f'rate{n}' for n in range(1, 13))
 _WINDING = 'windv nomv ang {rates} cod cont {node}rma rmi vma vmi ntp tab cr cx cnxa'
 _DC_END = 'ip{e} nb{e} anmx{e} anmn{e} rc{e} xc{e} ebas{e} tr{e} tap{e} tmx{e} tmn{e} stp{e} ic{e} {node}if{e} it{e} id{e} xcap{e}'
 _VSC_END = 'ibus type mode dcset acset aloss bloss minloss smax imax pwf maxq minq vsreg {node}rmpct'
-_TEXT = {'name', 'loadid', 'machid', 'shntid', 'ckt', 'vecgrp', 'imid', 'met', 'rmidnt', 'idr', 'idi', 'eqid', 'mname', 'loadtype', 'model'}
+_TEXT = {'name', 'loadid', 'machid', 'shntid', 'ckt', 'vecgrp', 'imid', 'met', 'rmidnt', 'idr', 'idi', 'eqid', 'mname', 'loadtype', 'model', 'arname', 'zoname'}
 _BLOCKS = ' '.join(f'n{k} b{k}' for k in range(1, 9))
 
 # What follows "BEGIN" in the line between two sections, and the order for files without these words
-_SECTIONS = {'BUS': 'bus', 'LOAD': 'load', 'FIXED SHUNT': 'fixshunt', 'FIXED BUS SHUNT': 'fixshunt', 'GENERATOR': 'generator', 'BRANCH': 'acline', 'NONTRANSFORMER BRANCH': 'acline',
+_SECTIONS = {'AREA': 'area', 'AREA INTERCHANGE': 'area', 'ZONE': 'zone', 'BUS': 'bus', 'LOAD': 'load', 'FIXED SHUNT': 'fixshunt', 'FIXED BUS SHUNT': 'fixshunt', 'GENERATOR': 'generator', 'BRANCH': 'acline', 'NONTRANSFORMER BRANCH': 'acline',
              'SYSTEM SWITCHING DEVICE': 'sysswd', 'TRANSFORMER': 'transformer', 'TWO-TERMINAL DC': 'twotermdc', 'TWO-TERMINAL DC LINE': 'twotermdc', 'VSC DC LINE': 'vscdc',
              'VOLTAGE SOURCE CONVERTER': 'vscdc', 'IMPEDANCE CORRECTION': 'impcor', 'TRANSFORMER IMPEDANCE CORRECTION': 'impcor', 'MULTI-TERMINAL DC': 'ntermdc', 'MULTI-TERMINAL DC LINE': 'ntermdc',
              'FACTS DEVICE': 'facts', 'FACTS CONTROL DEVICE': 'facts', 'FACTS': 'facts', 'SWITCHED SHUNT': 'swshunt', 'GNE': 'gne', 'GNE DEVICE': 'gne', 'INDUCTION MACHINE': 'indmach'}
@@ -47,7 +47,9 @@ def _fields(version):
         'swshunt': ('ibus shntid modsw adjm stat vswhi vswlo swreg nreg rmpct rmidnt binit ' + ' '.join(f's{k} n{k} b{k}' for k in range(1, 9))) if v35 else
                    ('ibus modsw vswhi vswlo swreg rmpct rmidnt binit ' + _BLOCKS) if version < 32 else ('ibus modsw adjm stat vswhi vswlo swreg rmpct rmidnt binit ' + _BLOCKS),
         'indmach': 'ibus imid stat sc dc area zone owner tc bc mbase ratekv pcode pset',
-        'gne': 'name model nterm bus1 bus2'}
+        'gne': 'name model nterm bus1 bus2',
+        'area': 'iarea isw pdes ptol arname',
+        'zone': 'izone zoname'}
     lines = {
         'transformer': ['ibus jbus kbus ckt cw cz cm mag1 mag2 nmet name stat o1 f1 o2 f2 o3 f3 o4 f4 vecgrp zcod',
                         'r1_2 x1_2 sbase1_2 r2_3 x2_3 sbase2_3 r3_1 x3_1 sbase3_1 vmstar anstar', *(_numbered(winding, n) for n in '123')],

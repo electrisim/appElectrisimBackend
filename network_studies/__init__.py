@@ -48,6 +48,7 @@ STUDIES = {
     'outage_planning': ('outage_planning', True),
     'investment_comparison': ('investment_comparison', False),
     'energy_yield': ('energy_yield', True),
+    'site_hourly': ('site_hourly', True),
     'contingency_cases': ('contingency_cases', True),
     'loop_flows': ('loop_flows', True),
     'backbone': ('backbone', True),

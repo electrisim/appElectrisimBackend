@@ -45,6 +45,7 @@ class BusBranch(Builder):
         super().__init__(program, name, f_hz)
         self.tables, self.s, self.f = tables, sbase, f_hz
         self.bus, self.kv, self.vm, self.label, self.kind = {}, {}, {}, {}, {}
+        self.regions = None                         # names of the areas and zones, see region()
         self.set_at = {}                            # voltage set point of a busbar: machines at one busbar share it
 
     def of(self, table):
@@ -73,6 +74,20 @@ class BusBranch(Builder):
         ident = row.text(key)
         return row.text('name') or f'{word} {self.label[abs(row.int(number))]}' + (f' #{ident}' if ident not in ('', '1') else '')
 
+    def region(self, table, index, row, number):
+        """Area and zone of a load or machine, for studies that give every area its own hourly load (site_hourly.py)."""
+        if self.regions is None:
+            self.regions = {'area': {a.int('iarea'): a.text('arname') for a in self.of('area')}, 'zone': {z.int('izone'): z.text('zoname') for z in self.of('zone')}}
+            self.bus_rows = {b.int('ibus'): b for b in self.of('bus')}
+        bus = self.bus_rows.get(abs(int(number)), {})
+        found = {}
+        for key in ('area', 'zone'):
+            n = row.int(key) or (bus.int(key) if bus else 0)
+            if n and len(self.regions[key]) > 1:        # one area for everything says nothing
+                found[key] = self.regions[key].get(n) or str(n)
+        if found:
+            self.attribute(table, index, **found)
+
     # ---- busbars
 
     def buses(self):
@@ -81,6 +96,7 @@ class BusBranch(Builder):
         for b in rows:
             count[b.text('name')] = count.get(b.text('name'), 0) + 1
         for b in rows:
+            self.short('bus')
             number, name, kv = b.int('ibus'), b.text('name'), b.num('baskv')
             if not name:
                 name = f'Bus {number}'
@@ -122,6 +138,7 @@ class BusBranch(Builder):
     def lines(self):
         least = self.zero_impedance
         for l in self.of('acline'):
+            self.short('line', 'shunt')
             ends = self.ends(l, 'ibus', 'jbus')
             if not ends or ends[0] == ends[1]:
                 continue
@@ -226,6 +243,7 @@ class BusBranch(Builder):
         for c in self.of('impcor'):
             self.corrections.setdefault(c.int('itable'), []).append((c.num('tap'), c.num('refact', 1.0)))
         for t in self.of('transformer'):
+            self.short('trafo', 'shunt')
             if t.int('kbus'):
                 self._three_windings(t)
             else:
@@ -342,6 +360,7 @@ class BusBranch(Builder):
     def loads(self):
         split = 0
         for l in self.of('load'):
+            self.short('load')
             ends = self.ends(l, 'ibus')
             if not ends:
                 continue
@@ -354,13 +373,16 @@ class BusBranch(Builder):
             if alike or not parts:
                 share = {k: 100 * (a if p else b) for k, (a, b) in shares.items()}
                 z, i = share.get('impedance', 0.0), share.get('current', 0.0)
-                pp.create_load(self.net, bus, p_mw=p, q_mvar=q, const_z_p_percent=z, const_i_p_percent=i, const_z_q_percent=z, const_i_q_percent=i, name=self.unique('load', name), in_service=on)
+                made = [pp.create_load(self.net, bus, p_mw=p, q_mvar=q, const_z_p_percent=z, const_i_p_percent=i, const_z_q_percent=z, const_i_q_percent=i, name=self.unique('load', name), in_service=on)]
             else:                                   # P and Q depend on the voltage in different ways
                 split += 1
+                made = []
                 for kind, (p, q) in parts.items():
                     z, i = 100.0 * (kind == 'impedance'), 100.0 * (kind == 'current')
-                    pp.create_load(self.net, bus, p_mw=p, q_mvar=q, const_z_p_percent=z, const_i_p_percent=i, const_z_q_percent=z, const_i_q_percent=i,
-                                   name=self.unique('load', f'{name} (constant {kind})'), in_service=on)
+                    made.append(pp.create_load(self.net, bus, p_mw=p, q_mvar=q, const_z_p_percent=z, const_i_p_percent=i, const_z_q_percent=z, const_i_q_percent=i,
+                                               name=self.unique('load', f'{name} (constant {kind})'), in_service=on))
+            for index in made:
+                self.region('load', index, l, l.int('ibus'))
             if l.int('dgenm') and (l.num('dgenp') or l.num('dgenq')):
                 pp.create_sgen(self.net, bus, p_mw=l.num('dgenp'), q_mvar=l.num('dgenq'), name=self.unique('sgen', f'{name} generation'), in_service=on)
         if split:
@@ -368,10 +390,12 @@ class BusBranch(Builder):
 
     def shunts(self):
         for s in self.of('fixshunt'):
+            self.short('shunt')
             ends = self.ends(s, 'ibus')
             if ends and (s.num('gl') or s.num('bl')):
                 self.admittance(ends[0], s.num('gl') / self.s, s.num('bl') / self.s, self.beside('Shunt', s, 'shntid'), s.on())
         for s in self.of('swshunt'):
+            self.short('shunt')
             ends = self.ends(s, 'ibus')
             if not ends:
                 continue
@@ -395,6 +419,7 @@ class BusBranch(Builder):
             if self.ends(g, 'ibus'):
                 machines.setdefault(abs(g.int('ibus')), []).append(g)
         for number, group in machines.items():
+            self.short('gen', 'sgen')
             bus, kv, kind = self.bus[number], self.kv[number], self.kind[number]
             running = [g for g in group if g.on()]
             # a busbar of type 1 holds no voltage; in PSS/E neither does a machine whose limits leave nothing to choose
@@ -411,6 +436,7 @@ class BusBranch(Builder):
                     q = g.num('qt') if kind == 2 else g.num('qg')
                     index = pp.create_sgen(self.net, bus, p_mw=g.num('pg'), q_mvar=q, sn_mva=s, name=self.unique('sgen', name), in_service=on, type='WP' if g.int('wmod') else 'wye', **limits, **power)
                     self.made('sgen', index, g)
+                    self.machine_region('sgen', index, g, number)
                     continue
                 if remote and on:
                     self.list('Generators that control the voltage of another busbar hold the present voltage of their own: {names}.', name)
@@ -418,6 +444,7 @@ class BusBranch(Builder):
                 index = pp.create_gen(self.net, bus, p_mw=g.num('pg'), vm_pu=volts, sn_mva=s, name=self.unique('gen', name), in_service=on, vn_kv=kv, cos_phi=0.85,
                                       xdss_pu=x if 0 < x < 5 else 0.2, rdss_ohm=max(g.num('zr') + g.num('rt'), 0.0) * kv * kv / s, **limits, **power)
                 self.made('gen', index, g)
+                self.machine_region('gen', index, g, number)
                 if on:
                     self.machines.append((s, 'gen', index))
                     if kind == 3 and g is lead:
@@ -427,6 +454,11 @@ class BusBranch(Builder):
             if kind == 3 and not any(g.on() for g in machines.get(number, [])):
                 self.slack.append(pp.create_ext_grid(self.net, self.bus[number], vm_pu=self.vm[number], va_degree=0.0, name=self.unique('ext_grid', f'Grid {self.label[number]}')))
                 self.list('Swing busbars without a generator have an external grid; enter its short-circuit power: {names}.', self.label[number])
+
+    def machine_region(self, table, index, row, number):
+        self.region(table, index, Row(), number)
+        if row.int('wmod'):                         # PSS/E: a wind machine (1 to 3) or another converter-connected source (4)
+            self.attribute(table, index, resource='wind' if row.int('wmod') < 4 else 'renewable')
 
     def made(self, table, index, row):
         """For readers that know more about a machine (costs in MATPOWER)."""
@@ -545,6 +577,7 @@ class BusBranch(Builder):
     def build(self):
         for step in (self.buses, self.switching_devices, self.lines, self.transformers, self.loads, self.shunts, self.generators, self.dc_links, self.motors, self.unsupported, self.missing, self.balance):
             step()
+            self.join()
         net = self.finish()
         net.electrisim_results = self.stored_results()
         net.electrisim_numbers = dict(self.bus)     # number in the file -> row

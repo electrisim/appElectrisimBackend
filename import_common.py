@@ -6,6 +6,7 @@ import math
 import networkx as nx
 import numpy as np
 import pandapower as pp
+import pandas as pd
 from pandapower import topology as top
 
 
@@ -20,9 +21,25 @@ class Builder:
         self.program = program
         self.net = pp.create_empty_network(name=name, f_hz=f_hz)
         self.lists, self.notes, self.attributes, self.names = {}, [], {}, {}
+        self._listed = set()
         self.slack, self.reference = [], []         # rows of ext_grid; rows of gen that the file says to balance the network
         self.types = {'line': {}, 'trafo': {}}      # row -> name of the type
         self.machines = []                          # (rated power, table, row) of what can take over the balance
+        self._parts = {}                            # table -> its first rows, see short()
+
+    def short(self, *tables, rows=300):
+        """Puts the rows of long tables aside. pandapower copies the whole table for every new element, so a case of 9,000 busbars
+        spent most of its time on that. The last row stays: it gives the next element its number. join() before reading a table."""
+        for table in tables:
+            frame = self.net[table]
+            if len(frame) > rows:
+                self._parts.setdefault(table, []).append(frame.iloc[:-1])
+                self.net[table] = frame.iloc[-1:].copy()
+
+    def join(self):
+        for table, parts in self._parts.items():
+            self.net[table] = pd.concat([*parts, self.net[table]])
+        self._parts = {}
 
     def note(self, text):
         if text not in self.notes:
@@ -31,7 +48,8 @@ class Builder:
     def list(self, text, name):
         """A note with the names it is about; ``text`` has {n} for their number and {names} for them."""
         names = self.lists.setdefault(text, [])
-        if name not in names:
+        if (text, name) not in self._listed:
+            self._listed.add((text, name))
             names.append(name)
 
     def unique(self, table, name):
