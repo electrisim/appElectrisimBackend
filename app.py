@@ -1983,6 +1983,13 @@ def pandapower_net_to_json(net):
             return []
         return df.replace({np.nan: None, pd.NA: None}).values.tolist()
 
+    def _table_rows(df):
+        """(index, {column: value}) of every row: DataFrame.iterrows and .loc build a Series per row, which took
+        most of the time of an import of thousands of busbars."""
+        columns = list(df.columns)
+        for idx, *values in df.itertuples(index=True, name=None):
+            yield idx, dict(zip(columns, values))
+
     def _is_blank_name(val):
         if val is None:
             return True
@@ -2106,8 +2113,7 @@ def pandapower_net_to_json(net):
         if df.empty:
             return []
         rows = []
-        for idx in df.index:
-            r = df.loc[idx]
+        for idx, r in _table_rows(df):
             nm = r['name'] if 'name' in df.columns else None
             if _is_blank_name(nm):
                 nm = f'ExtGrid_{idx}'
@@ -2131,8 +2137,7 @@ def pandapower_net_to_json(net):
         if df.empty:
             return []
         rows = []
-        for idx in df.index:
-            r = df.loc[idx]
+        for idx, r in _table_rows(df):
             nm = r['name'] if 'name' in df.columns else None
             if _is_blank_name(nm):
                 nm = f'Gen_{idx}'
@@ -2183,7 +2188,7 @@ def pandapower_net_to_json(net):
         }
         costs = {}
         if 'poly_cost' in net and len(net.poly_cost):
-            for _, c in net.poly_cost.iterrows():
+            for _, c in _table_rows(net.poly_cost):
                 costs[(str(c['et']), int(c['element']))] = {
                     'opf_marginal_cost_eur_per_mwh': _scalar(c.get('cp1_eur_per_mw')),
                     'opf_cp2_eur_per_mw2': _scalar(c.get('cp2_eur_per_mw2')),
@@ -2194,7 +2199,7 @@ def pandapower_net_to_json(net):
             if df is None or df.empty:
                 continue
             rows = []
-            for idx, r in df.iterrows():
+            for idx, r in _table_rows(df):
                 extra = {}
                 for c in wanted:
                     value = _scalar(r[c]) if c in df.columns else None
@@ -2220,7 +2225,7 @@ def pandapower_net_to_json(net):
         sidecar = {'switch': {}, 'gen': {}, 'sgen': {}, 'storage': {}, 'trafo': {},
                    'rows': import_element_rows(), 'f_hz': _scalar(getattr(net, 'f_hz', None))}
         if hasattr(net, 'switch') and net.switch is not None and not net.switch.empty:
-            for idx, r in net.switch.iterrows():
+            for idx, r in _table_rows(net.switch):
                 nm = r.get('name', f'Switch_{idx}')
                 if _is_blank_name(nm):
                     nm = f'Switch_{idx}'
@@ -2232,7 +2237,7 @@ def pandapower_net_to_json(net):
                     'ansi_device_class': _scalar(r.get('ansi_device_class')),
                 }
         if hasattr(net, 'gen') and not net.gen.empty:
-            for idx, r in net.gen.iterrows():
+            for idx, r in _table_rows(net.gen):
                 nm = r.get('name', f'Gen_{idx}')
                 if _is_blank_name(nm):
                     nm = f'Gen_{idx}'
@@ -2262,7 +2267,7 @@ def pandapower_net_to_json(net):
                     'max_p_mw': _scalar(r.get('max_p_mw')),
                 }
         if hasattr(net, 'sgen') and not net.sgen.empty:
-            for idx, r in net.sgen.iterrows():
+            for idx, r in _table_rows(net.sgen):
                 nm = r.get('name', f'Sgen_{idx}')
                 if _is_blank_name(nm):
                     nm = f'Sgen_{idx}'
@@ -2276,7 +2281,7 @@ def pandapower_net_to_json(net):
                     'lrc_pu': _scalar(r.get('lrc_pu')),
                 }
         if hasattr(net, 'storage') and not net.storage.empty:
-            for idx, r in net.storage.iterrows():
+            for idx, r in _table_rows(net.storage):
                 nm = r.get('name', f'Storage_{idx}')
                 if _is_blank_name(nm):
                     nm = f'Storage_{idx}'
@@ -2286,7 +2291,7 @@ def pandapower_net_to_json(net):
                     'current_source': _scalar(r.get('current_source')),
                 }
         if hasattr(net, 'trafo') and not net.trafo.empty:
-            for idx, r in net.trafo.iterrows():
+            for idx, r in _table_rows(net.trafo):
                 nm = r.get('name', f'Trafo_{idx}')
                 if _is_blank_name(nm):
                     nm = f'Trafo_{idx}'
@@ -2306,8 +2311,7 @@ def pandapower_net_to_json(net):
         if df.empty:
             return []
         rows = []
-        for idx in df.index:
-            r = df.loc[idx]
+        for idx, r in _table_rows(df):
             nm = r['name'] if 'name' in df.columns else None
             if _is_blank_name(nm):
                 nm = f'Load_{idx}'
@@ -2354,8 +2358,7 @@ def pandapower_net_to_json(net):
             return rest - 360.0 if rest > 180.0 else rest
 
         rows = []
-        for idx in df.index:
-            r = df.loc[idx]
+        for idx, r in _table_rows(df):
             nm = r['name'] if 'name' in df.columns else None
             if _is_blank_name(nm):
                 nm = f'Trafo_{idx}'
@@ -2406,8 +2409,7 @@ def pandapower_net_to_json(net):
         if df is None or df.empty:
             return []
         rows = []
-        for idx in df.index:
-            r = df.loc[idx]
+        for idx, r in _table_rows(df):
             row = []
             for c in trafo3w_cols:
                 v = _scalar(r[c]) if c in df.columns else None
@@ -2444,8 +2446,7 @@ def pandapower_net_to_json(net):
         if df.empty:
             return []
         rows = []
-        for idx in df.index:
-            r = df.loc[idx]
+        for idx, r in _table_rows(df):
             row = []
             for c in line_cols + line_sc_cols:
                 v = _scalar(r[c]) if c in df.columns else None
@@ -2469,8 +2470,7 @@ def pandapower_net_to_json(net):
         if df is None or df.empty:
             return []
         rows = []
-        for idx in df.index:
-            r = df.loc[idx]
+        for idx, r in _table_rows(df):
             nm = _scalar(r['name']) if 'name' in df.columns else None
             if _is_blank_name(nm):
                 nm = f'Sgen_{idx}'

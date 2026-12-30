@@ -10,6 +10,8 @@ of the 2224-bus GB network, and more than half of the time of an ordinary study.
 
 * ``_set_entries`` appends the row to the numpy blocks of the table (all columns of one dtype together), or column by
   column where one changes its dtype, and puts them back in one step;
+* ``_check_branch_element`` looks its two buses up in the index instead of making a set of all buses for every branch
+  (a third of the time of an import with 7,000 buses);
 * ``_set_value_if_not_nan`` writes a number into the new row directly when the column already has that dtype.
 
 In ``pandapower.run``:
@@ -353,6 +355,14 @@ def _fast_set_value_if_not_nan(net, index, value, column, element_type, dtype=np
             utils._try_astype(df, column, dtype)
 
 
+def _fast_check_branch_element(net, element_name, index, from_node, to_node, node_name='bus', plural='es'):
+    if node_name in net:
+        nodes = net[node_name].index
+        if _is_int(from_node) and _is_int(to_node) and from_node in nodes and to_node in nodes:
+            return
+    _original['_check_branch_element'](net, element_name, index, from_node, to_node, node_name, plural)
+
+
 def _auto_start_voltage(net):
     """Mean voltage setpoint of the external grids, generators and slack converters in service, or None."""
     total, count = 0.0, 0
@@ -438,6 +448,9 @@ def install(verify=False):
         _original.update({name: getattr(utils, name) for name in fast})
     if verify:
         fast = {name: _checked(name, function) for name, function in fast.items()}
+    if callable(getattr(utils, '_check_branch_element', None)):
+        _original.setdefault('_check_branch_element', utils._check_branch_element)
+        fast['_check_branch_element'] = _fast_check_branch_element
     modules = [utils, package] + [
         importlib.import_module(f'pandapower.create.{m.name}') for m in pkgutil.iter_modules(package.__path__)]
     for module in modules:
