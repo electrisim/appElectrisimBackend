@@ -406,7 +406,7 @@ def loading_with_mvar(ctx, stations, kv, n, stopped=lambda: False):
         return {'places': places, 'km': [round(p[0], 3) for p in points], 'current_a': [1000 * p[1] for p in points], 'charging_a': [1000 * p[2] for p in points]}
 
     best = None
-    for share in sorted(ctx['q_shares']):
+    for share in sorted({0.0, *ctx['q_shares']}):           # turbines that compensate the cables also give less where that loads them least
         if stopped():
             return None
         seen = {}
@@ -622,6 +622,16 @@ def fixed_option(ctx, layout, fixed):
     return o
 
 
+TIGHT_PCT = 85.0         # loading of the largest cables in the first estimate, above which the charging has to be shared between both ends
+
+
+def _tight(ctx, kv, stations, n):
+    """True where even the largest cables come close to their rating with n export circuits per substation. The reactor offshore relieves them at every
+    corner of the requirement; the turbines cannot, where the grid asks them to supply."""
+    row = ctx['circuit_table'].get((kv, stations)) or {'tries': []}
+    return any(t['circuits'] == n and t['loading_pct'] > TIGHT_PCT for t in row['tries'])
+
+
 def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_turbine, fixed=None):
     costs, eco, f, grid = ctx['costs'], ctx['eco'], ctx['frequency'], ctx['grid']
     sea, fall, land = cables
@@ -670,7 +680,7 @@ def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_tu
     absorbed = -top['q_sea']                  # the cable pushes this into the offshore busbar at full power
     x_off = off['vk_percent'] / 100.0 * (worst / k / 0.98) ** 2 / off['sn_mva'] * k
     relief = 0.0
-    if ctx['turbine_q'] == 'compensate':      # what the turbines behind this busbar can absorb at full power
+    if ctx['turbine_q'] == 'compensate' and not _tight(ctx, kv, len(stations), n):      # what the turbines behind this busbar can absorb at full power
         relief = min(max(ctx['q_shares']), array_share_limit(ctx, layout)) * abs(plant_q_curve(ctx['turbine'])[-1]['q_min_mvar']) / ctx['turbine']['p_mw'] * worst
     q_off = max(0.0, absorbed - x_off - 0.15 * worst - relief)
     q_off = 0.0 if q_off < 30 else round(q_off / 10) * 10.0
@@ -916,7 +926,7 @@ def size_reactive(ctx, layout, option, cancelled=lambda: False):
                 continue
             trial, changed = _compensation(ctx, option, rows, share, plant)
             price_option(ctx, layout, trial)
-            trials.append((bool(trial.get('notes')), trial['lcc'], changed, trial))
+            trials.append((2 if trial.get('notes') else 1 if trial.get('raised') else 0, trial['lcc'], changed, trial))       # first the ones that need no help
             if _span(rows) <= 0 and not changed and not compensate:        # the turbines cover it; more of it changes nothing
                 break
         if not trials:
@@ -971,13 +981,14 @@ def _compensation(ctx, option, rows, share, plant):
     n, f, env = option['n_circuits'], ctx['frequency'], lib.env_key(ctx['env'])
     o = {**option, 'cables': dict(option['cables']), 'loss_mwh': dict(option['loss_mwh']), 'q_share': share}
     o.pop('notes', None)
+    o.pop('raised', None)
     _shunts(ctx, option, o, rows, n)
     changed, limit = False, 100.0 * ctx['loading_limit'] + 0.05                   # the loading the user permits holds with the Mvar as well
     given, rating = n * (option['reactor_on_mvar'] - o['reactor_on_mvar']), n * o['statcom_mvar'] / ctx['statcom_margin']       # against the reactors in the load flows
     rows = o['need'] = _settled(plant, rows, ctx['installed_mw'], share, given - rating, given + rating, lambda r: max(r['sea'], r['landfall'], r['land']) > limit or max(r['trafo_on'], r['trafo_off']) > 100.0)
     aim = limit - 0.25
     places = [k for k in ('sea', 'landfall', 'land') if o['cables'][k] is not None]
-    few, wide = ctx['export_sections'] < len(places) and not ctx['fixed'], {}
+    few, wide, short = ctx['export_sections'] < len(places) and not ctx['fixed'], {}, []
     for key in ('sea', 'landfall', 'land'):
         now, top = o['cables'][key], max((r[key] for r in rows), default=0.0)
         if now is None or top <= limit and not few:
@@ -997,8 +1008,8 @@ def _compensation(ctx, option, rows, share, plant):
             amps = max(c['mw'] for c in option['circuits']) / (SQ3 * o['export_kv'])
             o['cables'][key] = _segment(fits, km, amps, ctx['eco'], ctx['costs'], o['export_kv'], math.inf)
             changed = True
-        elif top > 100.0:
-            o['notes'] = [f'The export cable reaches {top:.0f} % at a corner of the reactive power requirement and no larger section is available.']
+        else:
+            short.append(top)
     if few and max(top for _, top in wide.values()) > limit:     # all of them together, or there would be more cross-sections than allowed
         amps = max(c['mw'] for c in option['circuits']) / (SQ3 * o['export_kv'])
         km = {k: max(c[f'{k}_km'] for c in option['circuits']) for k in places}
@@ -1006,10 +1017,16 @@ def _compensation(ctx, option, rows, share, plant):
         if sets:
             o['cables'].update(sets[0])
             changed = True
-        elif max(top for _, top in wide.values()) > 100.0:
-            top = max(top for _, top in wide.values())
-            o['notes'] = [f'An export cable reaches {top:.0f} % at a corner of the reactive power requirement, and no larger sections are available with at most '
-                          f'{ctx["export_sections"]} different cross-section(s).']
+        else:
+            short.append(max(top for _, top in wide.values()))
+    if short:                                                    # no larger cable: a larger reactor offshore takes charging current off it
+        more = _relief(ctx, option, max(short))
+        if more:
+            o['reactor_off_mvar'], o['relieved'], o['raised'] = option['reactor_off_mvar'] + more, max(short), True
+            changed = True
+        else:
+            o['notes'] = [f'The export cable reaches {max(short):.0f} % of its rating at a corner of the reactive power requirement, more than the {100 * ctx["loading_limit"]:g} % of the input data, and no larger '
+                          + (f'sections are available with at most {ctx["export_sections"]} different cross-section(s).' if few else 'section is available.')]
     for key in ('trafo_on', 'trafo_off'):                        # transformers follow the requirement
         top = max((r[key] for r in rows), default=0.0)
         if o[key] and top > 100.0:
@@ -1017,6 +1034,18 @@ def _compensation(ctx, option, rows, share, plant):
             o[key] = lib.transformer('onshore' if key == 'trafo_on' else 'offshore', lib.standard_mva(t['sn_mva'] * top / 100.0),
                                      t['vn_hv_kv'], t['vn_lv_kv'])
     return o, changed
+
+
+RELIEF_PCT = 5.0         # current a reactor offshore can take off a cable that is close to its rating anyway
+
+
+def _relief(ctx, option, top):
+    """How much larger the shunt reactor offshore has to be (Mvar per circuit) for a cable at `top` % that has no larger section; 0 where a reactor is
+    not wanted, is not enough for so much current, or did not help the last time."""
+    if ctx['fixed'] or ctx['offshore_reactor'] == 'none' or top > 100.0 * ctx['loading_limit'] + RELIEF_PCT or option.get('relieved', math.inf) < top + 0.2:
+        return 0.0
+    charging = option['charging_mvar'] / option['n_circuits']
+    return max(0.0, min(max(20.0, round(charging / 100) * 10.0), math.floor(0.6 * charging / 10) * 10.0 - option['reactor_off_mvar']))
 
 
 def _shunts(ctx, option, o, rows, n):

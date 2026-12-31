@@ -508,6 +508,15 @@ def site_plan(ctx, home=None):
     return plans
 
 
+def _station_mw(ctx, row, least):
+    """Most power of one offshore substation with the calculated number of export cables (a row of ctx['circuit_table']). With the reactive
+    power of the grid code a cable carries less than in the first estimate, but the turbines can always be shared out equally (least)."""
+    n = row['needed_per_station']
+    first = n * min(row['capacity_mw'], row['max_circuit_mw'])
+    flows = [row['station_mw'] * 100.0 * ctx['loading_limit'] / x['loading_pct'] for x in row.get('with_mvar') or [] if x['fits'] and x.get('loading_pct') and x['circuits'] == n]
+    return first if first < least else max(least, min([first] + flows))
+
+
 def array_layouts(ctx, plans, report, cancel_event):
     """One OptiWindNet layout per array voltage and set of substations, with electrical data."""
     env, f = lib.env_key(ctx['env']), ctx['frequency']
@@ -522,7 +531,7 @@ def array_layouts(ctx, plans, report, cancel_event):
         shared out like that. Otherwise one turbine too many would ask for another export cable."""
         least = math.ceil(len(ctx['turbines']) / n) * ctx['turbine']['p_mw']
         loose = max(math.ceil(1.12 * ctx['installed_mw'] / n), least)
-        limits = [r['needed_per_station'] * min(r['capacity_mw'], r['max_circuit_mw']) for (_kv, count), r in ctx['circuit_table'].items() if count == n and r['needed_per_station']]
+        limits = [_station_mw(ctx, r, least) for (_kv, count), r in ctx['circuit_table'].items() if count == n and r['needed_per_station']]
         return min([x for x in limits if x >= least] + [loose])
 
     def station_limit(n, tech):
