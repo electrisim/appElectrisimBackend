@@ -20,8 +20,12 @@
 # different workers then never read each other's file. Imports are unaffected, as gunicorn puts the
 # app folder on sys.path as an absolute path, and the app opens no files by relative path.
 
+import logging
 import os
+import sys
 import tempfile
+
+from gunicorn.glogging import Logger
 
 # Read when numpy is loaded; app.py explains it and sets it too
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
@@ -30,6 +34,28 @@ worker_class = "gthread"
 workers = 2
 threads = 1
 graceful_timeout = 30
+
+
+class logger_class(Logger):
+    """Gunicorn's own messages: INFO and WARNING to stdout, ERROR and CRITICAL to stderr.
+
+    Gunicorn sends all of them to stderr, and Railway shows every stderr line as an error, so a
+    normal start looked like a failure."""
+
+    def setup(self, cfg):
+        super().setup(cfg)
+        log = self.error_log
+        for handler in [h for h in log.handlers if getattr(h, '_electrisim_stdout', False)]:
+            log.removeHandler(handler)        # setup() runs again on a reload
+        to_stderr = self._get_gunicorn_handler(log)
+        if cfg.errorlog != '-' or to_stderr is None:
+            return
+        to_stderr.setLevel(logging.ERROR)
+        to_stdout = logging.StreamHandler(sys.stdout)
+        to_stdout.addFilter(lambda record: record.levelno < logging.ERROR)
+        to_stdout.setFormatter(to_stderr.formatter)
+        to_stdout._electrisim_stdout = True
+        log.addHandler(to_stdout)
 
 
 def post_fork(server, worker):

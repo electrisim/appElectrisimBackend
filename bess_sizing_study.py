@@ -155,5 +155,5 @@ def bess_sizing(net, params):
         return json.dumps({**_NOTHING, 'error': str(reason), 'converged': False, 'iterations': 0})
     except Exception as error:
         import traceback
-        print(traceback.format_exc())
+        traceback.print_exc()
         return json.dumps({**_NOTHING, 'error': f'BESS sizing calculation failed: {error}', 'converged': False, 'iterations': 0})
