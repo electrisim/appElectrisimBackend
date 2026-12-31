@@ -287,6 +287,9 @@ def clean(raw):
     pq, uq, corners = _requirement(code)
     env = {k: _number(_dict(raw, 'environment').get(k), k.replace('_', ' '), 0.01 if 'temp' not in k else -5, 200, default=v)
            for k, v in lib.ENVIRONMENT.items()}
+    for k in ('sea_armour', 'landfall_armour'):
+        env[k] = _dict(raw, 'options').get(k) if _dict(raw, 'options').get(k) in lib.ARMOUR else 'steel'
+    env['landfall_form'] = 'single_core' if _dict(raw, 'options').get('landfall_form') == 'single_core' else 'three_core'
     costs = {k: _number(_dict(raw, 'costs').get(k), f'Cost {k}', 0, 1e7, default=v) for k, v in lib.COSTS.items()}
     kv = _number(grid.get('kv'), 'Grid voltage (kV)', 60, 800, default=400)
     level = math.sqrt(3) * kv * (31.5 if kv < 160 else 40.0 if kv < 300 else 50.0)          # typical breaking capacity of the grid
@@ -344,7 +347,7 @@ def clean(raw):
         # None: calculated from the power and the ratings (owf_sizing.circuits_needed); 'needed' takes that number, 'compare' also one and two more
         'circuits_per_station': _choices(opt.get('circuits_per_station'), [1, 2, 3, 4, 5, 6, 7, 8], [], 'Export circuits per substation') or None,
         'circuits_rule': _choices(opt.get('circuits_rule'), ('needed', 'compare'), ['needed'], 'Rule for the number of export cables')[0],
-        'circuit_table': {}, 'flow_count': {}, 'harmonic': _harmonic_data(_dict(raw, 'harmonic')),
+        'circuit_table': {}, 'flow_count': {}, 'keep_reactor': set(), 'harmonic': _harmonic_data(_dict(raw, 'harmonic')),
         'offshore_reactor': _choices(opt.get('offshore_reactor'), ('auto', 'half', 'none'), ['auto'], 'Offshore shunt reactors')[0],
         'fixed': _fixed(raw.get('fixed')),
         'reliability': {'connection_mw': _number(rel.get('connection_mw'), 'Connection capacity (MW)', 1, 20000, default=0),
@@ -1178,7 +1181,7 @@ def summary(ctx, layout, o, energy, checks):
 
 
 def _cable(c):
-    return None if c is None else {k: c[k] for k in ('name', 'kv', 'material', 'area_mm2', 'max_i_ka', 'steady_i_ka', 'loss_factor', 'r_ohm_per_km', 'x_ohm_per_km', 'c_nf_per_km', 'where')}
+    return None if c is None else {k: c[k] for k in ('name', 'kv', 'material', 'area_mm2', 'max_i_ka', 'steady_i_ka', 'loss_factor', 'r_ohm_per_km', 'x_ohm_per_km', 'c_nf_per_km', 'where', 'armour', 'ducts') if k in c}
 
 
 def _busbars(ctx, o):
@@ -1237,7 +1240,7 @@ def quantities(ctx, layout, o):
     rows.append(['Offshore substation', f"GIS bay {o['array_kv']:g} kV", o['bays']['array'], 'pcs'])
     rows.append(['Export cables', f"Submarine cable {c['sea']['name']}", round(sum(x['sea_km'] for x in o['circuits']), 2), 'km'])
     if c['landfall']:
-        rows.append(['Export cables', f"Landfall cable {c['landfall']['name']} in drilled ducts", round(sum(x['landfall_km'] for x in o['circuits']), 2), 'km'])
+        rows.append(['Export cables', f"Landfall cable {c['landfall']['name']}, {'every single-core cable in its own drilled duct' if c['landfall'].get('ducts', 1) > 1 else 'in drilled ducts'}", round(sum(x['landfall_km'] for x in o['circuits']), 2), 'km'])
     if c['land']:
         rows.append(['Export cables', f"{'Circuit of the' if lib.is_overhead(c['land']) else 'Land cable circuit'} {c['land']['name']}", round(sum(x['land_km'] for x in o['circuits']), 2), 'km'])
     link = o['interlink'] and o['interlink']['design']
@@ -1282,6 +1285,17 @@ def _turbine_words(ctx, o):
     return rows
 
 
+def _armour_words(env):
+    sea, fall = env['sea_armour'], env['landfall_armour']
+    names = {'steel': 'galvanised steel wires', 'stainless': 'stainless steel wires'}
+    if env['landfall_form'] == 'single_core':
+        fall = sea
+    where = f'an armour of {names[sea]}' + ('' if sea == fall else f', and of {names[fall]} in the landfall')
+    return (f'Three-core cables have {where}. ' + ('The losses in magnetic steel wires follow IEC 60287, which is on the safe side. ' if 'steel' in (sea, fall) else '') +
+            ('In stainless steel wires they are neglected. ' if 'stainless' in (sea, fall) else '') +
+            ('The landfall has three single-core cables for each circuit, every one in its own drilled duct, with a joint to the three-core cable at the sea end of the drilling.' if env['landfall_form'] == 'single_core' else '')).strip()
+
+
 def assumptions(ctx, layout, o):
     ring = ['The normally open links of the rings are in the layout, the quantities and the costs, not in the calculated network.'
             ] if ctx['topology'] == 'ringed' else []
@@ -1299,6 +1313,7 @@ def assumptions(ctx, layout, o):
         ('Cable ratings: IEC 60287 for continuous full load' if ctx['env']['load'].continuous else
          f'Cable ratings: IEC 60287 raised for the load over time with the transient method of IEC 60853-2 ({ctx["env"]["load"].name}); '
          'the charging current counts as constant') + ', typical cable dimensions for the voltage. '
+        f'{_armour_words(ctx["env"])} '
         'J-tubes and crossings are not rated; the array cables carry a rating factor of '
         f'{ctx["array_rating_factor"]:g} for them.',
         'The shunt reactors are fixed while the P-Q and U-Q capability is checked. Reactors with tap changers would allow a smaller STATCOM.',
