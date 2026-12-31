@@ -3,8 +3,10 @@
 
 import copy
 import json
+import logging
 import math
-import sys
+import time
+from contextlib import contextmanager
 
 import opendss_electrisim as ods
 from storage_q_capability import (
@@ -414,7 +416,6 @@ def _build_circuit(in_data, frequency_hz):
     opendss_commands = []
 
     def execute_dss_command(command):
-        print(f"[OpenDSS BESS P-step] {command}", file=sys.stderr, flush=True)
         dss.Text.Command(command)
         opendss_commands.append(command)
 
@@ -463,19 +464,69 @@ def _restore_opender_time_step(previous):
             cls.t_s = value
 
 
+class _OncePerRun(logging.Filter):
+    """Lets each OpenDER message through once.
+
+    OpenDER checks its nameplate settings again whenever one is set, and the study sets the
+    Q limits at every time step, so one notice would be logged hundreds of times."""
+
+    def __init__(self):
+        super().__init__()
+        self._seen = set()
+
+    def filter(self, record):
+        if 'opender' not in record.pathname.replace('\\', '/').split('/'):
+            return True
+        message = record.getMessage()
+        if message in self._seen:
+            return False
+        self._seen.add(message)
+        return True
+
+
+@contextmanager
+def _opender_messages_once():
+    # OpenDER logs with logging.warning(), i.e. on the root logger
+    root, once = logging.getLogger(), _OncePerRun()
+    root.addFilter(once)
+    try:
+        yield
+    finally:
+        root.removeFilter(once)
+
+
+def _log_summary(result, seconds):
+    """One line per study. The OpenDSS commands are not logged: a run has thousands of them, and the
+    hosting drops log lines above 500 per second, other users' errors included."""
+    if result.get('error'):
+        print(f"BESS dispatch reversal stopped after {seconds:.1f} s: {result.get('message')}", flush=True)
+        return
+    duration = result['pre_hold_s'] + result['ramp_s'] + result['post_hold_s']
+    print(
+        f"BESS dispatch reversal done in {seconds:.1f} s: engine={result['engine']} "
+        f"P {result['p_start_mw']} -> {result['p_end_mw']} MW, {duration:g} s in steps of {result['dt']} s, "
+        f"converged={result['converged']}, V {result['v_min']}-{result['v_max']} pu",
+        flush=True)
+
+
 def bess_dispatch_reversal(in_data, params):
     """Time-domain BESS P ramp with POC voltage tracking."""
     previous_t_s = {}
+    started = time.perf_counter()
     try:
-        return _run_bess_dispatch_reversal(in_data, params, previous_t_s)
+        with _opender_messages_once():
+            result = _run_bess_dispatch_reversal(in_data, params, previous_t_s)
     finally:
         # Keep OpenDER's snapshot default for any other caller in this process.
         _restore_opender_time_step(previous_t_s)
+    _log_summary(result, time.perf_counter() - started)
+    return json.dumps(result)
 
 
 def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
+    """The study; returns the answer as a dict."""
     if dss is None:
-        return json.dumps({'error': True, 'message': 'OpenDSS (opendssdirect) is not installed on the server.'})
+        return {'error': True, 'message': 'OpenDSS (opendssdirect) is not installed on the server.'}
 
     storage_id = params.get('storage_id') or params.get('storageId') or ''
     poc_bus_id = params.get('poc_bus_id') or params.get('pocBusId') or ''
@@ -492,10 +543,10 @@ def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
     engine = str(params.get('engine') or 'opender').lower()
 
     if engine == 'opender' and not _OPENDER_AVAILABLE:
-        return json.dumps({
+        return {
             'error': True,
             'message': 'OpenDER (pip install opender>=2.2.0) is not installed. Choose "OpenDSS only" or install opender on the backend.',
-        })
+        }
 
     clean = {}
     for k, v in in_data.items():
@@ -508,10 +559,10 @@ def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
 
     storage_el = ods._dg_find_der_element(clean, storage_id, 'Storage')
     if storage_el is None:
-        return json.dumps({
+        return {
             'error': True,
             'message': f'Storage element not found (id={storage_id}). Select a Storage element on the canvas.',
-        })
+        }
 
     q_source = _q_source_for_study(params, storage_el)
     storage_name = ods._sanitize_opendss_name(storage_el.get('name') or storage_el.get('userFriendlyName') or 'storage')
@@ -544,7 +595,7 @@ def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
     try:
         execute_dss_command, bus_map, storages_id_map = _build_circuit(clean, frequency_hz)
     except Exception as exc:
-        return json.dumps({'error': True, 'message': f'Failed to build OpenDSS circuit: {exc}'})
+        return {'error': True, 'message': f'Failed to build OpenDSS circuit: {exc}'}
 
     # The Storage is built from the start setpoint, so OpenDSS would cap the other
     # direction at |P start| (e.g. 24.2 MW charge -> 24.6 MW discharge stopped at 24.2).
@@ -565,7 +616,7 @@ def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
                 break
         poc_bus_name = _resolve_bus_name(storage_el.get('bus'), bus_map)
     if not poc_bus_name:
-        return json.dumps({'error': True, 'message': 'POC bus could not be resolved. Select a POC bus in the study dialog.'})
+        return {'error': True, 'message': 'POC bus could not be resolved. Select a POC bus in the study dialog.'}
 
     der = None
     p_max_mw = abs(_sf(study_storage.get('sn_mva'), 50.0))
@@ -584,10 +635,10 @@ def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
         _ensure_snapshot_voltages(execute_dss_command)
         v_init = _read_bus_v_pu(poc_bus_name)
     if v_init is None or v_init <= 0.05:
-        return json.dumps({
+        return {
             'error': True,
             'message': f'POC bus "{poc_bus_name}" has no valid voltage after initial power flow. Check external grid and connections.',
-        })
+        }
 
     if engine == 'opender' and der is not None:
         # Three response times, so the response-time filter has settled before t = 0.
@@ -693,7 +744,7 @@ def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
             q_max_series.append(None)
 
     if not time_s:
-        return json.dumps({'error': True, 'message': 'Simulation produced no time steps.'})
+        return {'error': True, 'message': 'Simulation produced no time steps.'}
 
     v_min = min(v_poc)
     v_max = max(v_poc)
@@ -780,4 +831,4 @@ def _run_bess_dispatch_reversal(in_data, params, previous_t_s):
         'q_voltage_dependent': volt_dep,
         'warnings': warnings,
     }
-    return json.dumps(result)
+    return result

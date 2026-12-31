@@ -5,7 +5,6 @@ The cache is per process. A multi-worker server rebuilds when the next request
 hits a worker that does not hold the model.
 """
 import json
-import sys
 import threading
 import time
 from collections import OrderedDict
@@ -61,13 +60,7 @@ def _flag(value):
 
 
 def _log(msg):
-    text = str(msg)
-    try:
-        sys.stderr.write(text + '\n')
-        sys.stderr.flush()
-    except Exception:
-        pass
-    print(text, flush=True)
+    print(str(msg), flush=True)
 
 
 def _eligible(net, algorithm):

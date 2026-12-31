@@ -4147,12 +4147,12 @@ def _electrisim_validate_ssc(net):
             x_pu = None
         # powerflow() redirects stdout/stderr into a buffer, so write to the real console.
         try:
-            sys.__stderr__.write(
+            sys.__stdout__.write(
                 f"SSC '{name}' bus={bus_name or bus} vn_kv={vn_kv}: r_ohm={r_ohm}, x_ohm={x_ohm}, "
                 f"x_pu={None if x_pu is None else round(x_pu, 6)}, set_vm_pu={set_vm}, "
                 f"vm_internal_pu={vm_int}, in_service={in_service}\n"
             )
-            sys.__stderr__.flush()
+            sys.__stdout__.flush()
         except Exception:
             pass
         if not in_service:
@@ -4223,8 +4223,8 @@ def _electrisim_diagnose_ssc_failure(net, calculate_voltage_angles=True):
                 continue
     msg = ' '.join(lines)
     try:
-        sys.__stderr__.write('[SSC diagnosis] ' + msg + '\n')
-        sys.__stderr__.flush()
+        sys.__stdout__.write('[SSC diagnosis] ' + msg + '\n')
+        sys.__stdout__.flush()
     except Exception:
         pass
     return msg
@@ -8412,12 +8412,12 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                 # Neither may move the tap unless Load Flow "Shunt reactor tap changer" is ticked.
                 if not rcs and (shunt_ctrl_list or lf_shunt_list):
                     try:
-                        sys.__stderr__.write(
+                        sys.__stdout__.write(
                             "Shunt reactor tap changer is off: ignoring "
                             f"{len(shunt_ctrl_list)} discrete and {len(lf_shunt_list)} "
                             "Line P→step controller(s) from the shunt dialog.\n"
                         )
-                        sys.__stderr__.flush()
+                        sys.__stdout__.flush()
                     except Exception:
                         pass
                     shunt_ctrl_list = []
@@ -8764,10 +8764,10 @@ def powerflow(net, algorithm, calculate_voltage_angles, init, export_python=Fals
                             net.shunt.at[_si, 'step'] = _s0
                             shunt_step_moved = True
                             try:
-                                sys.__stderr__.write(
+                                sys.__stdout__.write(
                                     f"Shunt reactor tap changer is off: shunt {_si} step {_s1} restored to diagram step {_s0}.\n"
                                 )
-                                sys.__stderr__.flush()
+                                sys.__stdout__.flush()
                             except Exception:
                                 pass
                     if shunt_step_moved and successful_kwargs is not None:

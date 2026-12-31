@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import logging
 import os
 import sys
 
@@ -55,6 +56,27 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
 sys.stderr.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
 
 
+def _log_warnings_to_stdout():
+    """Library warnings to stdout, errors to stderr.
+
+    Railway shows every stderr line as an error, so stderr is kept for real errors. Without
+    this, the first logging.warning() of a library would send all levels to stderr."""
+    root = logging.getLogger()
+    if root.handlers:
+        return
+    below_error = logging.StreamHandler(sys.stdout)
+    below_error.setLevel(logging.WARNING)
+    below_error.addFilter(lambda record: record.levelno < logging.ERROR)
+    errors = logging.StreamHandler(sys.stderr)
+    errors.setLevel(logging.ERROR)
+    for handler in (below_error, errors):
+        handler.setFormatter(logging.Formatter(logging.BASIC_FORMAT))
+        root.addHandler(handler)
+
+
+_log_warnings_to_stdout()
+
+
 _DEV_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'electrisim-dev.log')
 
 
@@ -72,13 +94,8 @@ def _rotate_dev_log_if_large():
 
 
 def _console(msg):
-    """Main-thread stderr plus a file. Windows hides prints from Flask worker threads."""
+    """A normal message: stdout plus a file. Not stderr, which Railway shows as an error."""
     line = str(msg)
-    try:
-        sys.stderr.write(line + '\n')
-        sys.stderr.flush()
-    except Exception:
-        pass
     try:
         sys.stdout.write(line + '\n')
         sys.stdout.flush()
@@ -2688,7 +2705,7 @@ def import_pandapower():
     except Exception as e:
         import traceback
         error_details = traceback.format_exc()
-        print(f"Error in import_pandapower: {error_details}")
+        print(f"Error in import_pandapower: {error_details}", file=sys.stderr)
         return jsonify({'error': str(e), 'details': error_details}), 400
 
 
@@ -2760,7 +2777,7 @@ def import_network():
         return jsonify({'error': str(problem)}), 400
     except Exception as e:
         import traceback
-        print(f'Error in import_network ({kind}): {traceback.format_exc()}')
+        print(f'Error in import_network ({kind}): {traceback.format_exc()}', file=sys.stderr)
         return jsonify({'error': f'The file could not be read ({type(e).__name__}: {e}).'}), 400
 
 
@@ -3715,7 +3732,7 @@ def import_opendss():
     except Exception as e:
         import traceback
         error_details = traceback.format_exc()
-        print(f"Error in import_opendss: {error_details}")
+        print(f"Error in import_opendss: {error_details}", file=sys.stderr)
         return jsonify({'error': str(e), 'details': error_details}), 400
 
 #DLA PRODUKCJI USUWAJ PONIŻSZE WERSJE        
