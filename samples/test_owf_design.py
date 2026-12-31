@@ -129,6 +129,26 @@ def part_library():
     c = lib.sea_cable(220.0, 'copper', 1000, env)
     q = 2 * math.pi * 50 * c['c_nf_per_km'] * 1e-9 * 220e3 ** 2 / 1e6
     check('charging of a 220 kV cable', 2.0 < q < 4.0, f'{q:.2f} Mvar/km')
+    # armour: the published ratings of three-core cables (ABB, XLPE submarine cable systems, table 34: 1.0 m, 1.0 Km/W, 20 C) hold for
+    # galvanised steel wires, the 220 kV example of CIGRE TB 880 (1.0 m, 0.7 Km/W, 15 C: 1135 A) for stainless steel
+    table = {**lib.ENVIRONMENT, 'sea_rho': 1.0, 'sea_temp_c': 20.0}
+    for metal, published in (('copper', 825), ('aluminium', 720)):
+        own = 1000 * lib.sea_cable(220.0, metal, 1000, lib.env_key(table))['steady_i_ka']
+        check(f'steel armour, 1000 mm2 {metal}: near the published rating, not above', 0.93 < own / published <= 1.0, f'{own:.0f} A, published {published} A')
+    bright = lib.sea_cable(220.0, 'copper', 1000, lib.env_key({**lib.ENVIRONMENT, 'sea_armour': 'stainless'}))
+    check('stainless steel armour: as in TB 880', abs(1000 * bright['steady_i_ka'] / 1134.8 - 1) < 0.02, f"{1000 * bright['steady_i_ka']:.0f} A")
+    check('steel armour costs rating, and only where it is', c['steady_i_ka'] < 0.9 * bright['steady_i_ka'] and c['armour'] == 'steel' and
+          lib.sea_cable(220.0, 'copper', 1000, lib.env_key({**lib.ENVIRONMENT, 'landfall_armour': 'stainless'}))['steady_i_ka'] == c['steady_i_ka'])
+    # a landfall 30 m deep: three single-core cables in ducts of their own carry far more than one three-core cable, for three drillings
+    deep = {**lib.ENVIRONMENT, 'landfall_depth_m': 30.0}
+    three, single = (lib.sea_cable(275.0, 'copper', 2000, lib.env_key({**deep, 'landfall_form': form}), 2, 'landfall') for form in ('three_core', 'single_core'))
+    check('deep landfall: single-core cables carry more than twice as much', 2.0 < single['steady_i_ka'] / three['steady_i_ka'] < 3.0 and single['ducts'] == 3 and '3x1x' in single['name'],
+          f"{1000 * three['steady_i_ka']:.0f} -> {1000 * single['steady_i_ka']:.0f} A")
+    exact = lib.sea_cable(275.0, 'copper', 2000, lib.env_key({**deep, 'landfall_form': 'single_core'}), 2, 'landfall', exact=True)
+    check('deep landfall: neighbours in the quick calculation as in the full one', abs(single['steady_i_ka'] / exact['steady_i_ka'] - 1) < 0.03, f"{single['steady_i_ka']:.3f} and {exact['steady_i_ka']:.3f} kA")
+    check('array cables keep the usual armour', lib.sea_cable(66.0, 'aluminium', 500, lib.env_key({**lib.ENVIRONMENT, 'sea_armour': 'stainless'}), 1, 'array')['armour'] == 'steel')
+    big = lib.sea_cable(275.0, 'copper', 2000, env)['steady_i_ka']
+    check('275 kV 3x2000 mm2: within the 400 to 500 MW a manufacturer gives for one cable', 400 < math.sqrt(3) * 275 * big < 500, f'{1000 * big:.0f} A, {math.sqrt(3) * 275 * big:.0f} MVA')
     check('hot conductor has more resistance', lib.resistance_factor(1.0) > lib.resistance_factor(0.2))
 
 
@@ -214,7 +234,10 @@ def part_again():
         return
     d, row = first['design'], first['circuits'][0]
     check('again: reactor on the offshore substation', d['reactor_off_mvar'] > 0, f'{d["reactor_off_mvar"]:g} Mvar')
-    check('again: number of circuits follows from the ratings', row['needed'] == math.ceil(row['station_mw'] / min(row['capacity_mw'], row['max_circuit_mw'])) and not row['given'], str(row['needed']))
+    least = math.ceil(row['station_mw'] / min(row['capacity_mw'], row['max_circuit_mw']))        # by the ratings; the load flow with the Mvar of the grid code may ask for one more
+    fewer = [x for x in row['tries'] if x['circuits'] == row['needed'] - 1]
+    check('again: number of circuits follows from the ratings and the load flow', not row['given'] and (row['needed'] == least or row['needed'] > least and fewer and not fewer[0]['fits']),
+          f"{row['needed']}, by the ratings {least}; one fewer: {[(round(x['loading_pct']), x.get('mvar_loading_pct') and round(x['mvar_loading_pct'])) for x in fewer]} %")
     check('again: continuous load carries less', row['steady_mw'] < row['capacity_mw'], f'{row["steady_mw"]:.0f} < {row["capacity_mw"]:.0f} MW')
     a = first['checks'].get('availability') or {}
     check('again: reliability study', 95 < a.get('availability_pct', 0) < 100 and len(a['devices']) > 3, a.get('text', '')[:90])
@@ -326,6 +349,10 @@ def design(name, raw, **expected):
     v = checks['rvc']
     check(f'{name}: rapid voltage changes', {'cable', 'trafo_off', 'trafo_wt', 'farm'} <= {r['key'] for r in v.get('rows', [])} and len(v['curves']) >= 2, v['text'][:150])
     e = checks['energisation']
+    c = max(d['circuits'], key=lambda x: x['sea_km'])
+    own = sum(2 * math.pi * raw.get('frequency', 50) * d['cables'][k]['c_nf_per_km'] * 1e-9 * c[f'{k}_km'] * d['export_kv'] ** 2 for k in ('sea', 'landfall', 'land') if d['cables'][k])
+    check(f'{name}: charging of an energised circuit, and the part the reactors compensate', abs(e['charging_mvar'] / own - 1) < 0.12 and
+          abs(e['compensation_pct'] - 100 * (d['reactor_off_mvar'] + d['reactor_on_mvar']) / e['charging_mvar']) < 0.1, f"{e['charging_mvar']:.0f} Mvar, {e['compensation_pct']:.0f} %")
     row = next(r for r in v['rows'] if r['key'] == 'cable')
     check(f'{name}: the cable exchanges the same reactive power in both checks', abs(row['delta_q_mvar'] - e['net_mvar']) < 0.05 * e['charging_mvar'] + 1, f'{row["delta_q_mvar"]:.1f} and {e["net_mvar"]:.1f} Mvar')
     if d['filter_mvar']:
@@ -431,12 +458,16 @@ def part_count():
     check('count: comparing adds one and two more', r['compare'] == [r['needed_per_station'] + i for i in range(3)] and not r['spare'], str(r['compare']))
 
 
+# with the usual armour one 275 kV cable never carries so much; these two parts are about what happens close to its rating
+LOW_LOSS = {'sea_armour': 'stainless', 'landfall_armour': 'stainless'}
+
+
 def part_mvar():
     """One cable per substation carries the power without the reactive power of the grid code, but not with it: two are designed."""
-    raw = dict(request(52), options={'substations': [1], 'export_voltages': [275]}, only='export_cables')
+    raw = dict(request(52), options={'substations': [1], 'export_voltages': [275], **LOW_LOSS}, only='export_cables')
     ideal = None
     for turbines in (34, 33, 32, 31, 30):              # the most power one cable carries without the Mvar
-        ctx = owf.clean(dict(request(turbines), options={'substations': [1], 'export_voltages': [275]}))
+        ctx = owf.clean(dict(request(turbines), options={'substations': [1], 'export_voltages': [275], **LOW_LOSS}))
         ctx['trafo_wt'] = lib.transformer('turbine', 17.5, 66, 0.69)
         (stations, _), = owf.site_plan(ctx)
         layout = {'stations': [{**s, 'mw': ctx['installed_mw']} for s in stations]}
@@ -452,13 +483,23 @@ def part_mvar():
           f'{one["loading_pct"]:.0f} % without, {one["mvar_loading_pct"]:.0f} % with it, then {row["tries"][-1]["mvar_loading_pct"]:.0f} % with two')
 
 
+def part_keep_reactor():
+    """Turbines that compensate the export cables must not cost another cable: where the grid asks them to supply, the reactors offshore stay."""
+    needed = {}
+    for choice in ('cost', 'compensate'):
+        out = owf.owf_design_study(request(70, shore_km=47, land_km=7, grid_km=0.7, only='export_cables', environment={'landfall_depth_m': 30.0},
+                                           options={'substations': [2], 'export_voltages': [275], 'max_cable_loading_pct': 100, 'turbine_q': choice}))
+        needed[choice] = [(r['needed_per_station'], [round(t['mvar_loading_pct'], 1) for t in r['tries'] if t.get('mvar_loading_pct')]) for r in out['rows']]
+    check('compensating turbines do not raise the number of export cables', needed['cost'][0][0] == needed['compensate'][0][0], str(needed))
+
+
 def part_relief():
     """A cable close to its rating for which no larger section exists: a reactor offshore takes charging current off it. Without a reactor the
     design says that the cable is above the permitted loading."""
     import owf_sizing as sizing
 
     def sized(n, mode='cost', **options):
-        ctx = owf.clean(request(n, shore_km=45, options={'export_voltages': [275], 'circuits_per_station': [1], 'turbine_q': mode, **options}))
+        ctx = owf.clean(request(n, shore_km=45, options={'export_voltages': [275], 'circuits_per_station': [1], 'turbine_q': mode, **LOW_LOSS, **options}))
         ctx['trafo_wt'] = lib.transformer('turbine', 17.5, 66, 0.69)
         (stations, _), = owf.site_plan(ctx)
         layout = sizing._plain_layout(ctx, [{**s, 'mw': ctx['installed_mw']} for s in stations])
@@ -471,7 +512,7 @@ def part_relief():
           f'{first:.0f} -> {o["reactor_off_mvar"]:.0f} Mvar, {top(o):.1f} %, {o["cables"]["landfall"]["name"]}')
     _, bare = sized(33, offshore_reactor='none')
     check('relief: without it the design says so', any('more than the 97 %' in n for n in bare.get('notes', [])) == (top(bare) > 97.05), f'{top(bare):.1f} % {bare.get("notes")}')
-    ctx = owf.clean(request(31, shore_km=45, options={'export_voltages': [275]}))
+    ctx = owf.clean(request(31, shore_km=45, options={'export_voltages': [275], **LOW_LOSS}))
     row = {'needed_per_station': 1, 'capacity_mw': 523.0, 'max_circuit_mw': 520.0, 'station_mw': 504.0, 'with_mvar': [{'circuits': 1, 'loading_pct': 96.3, 'fits': True}]}
     check('relief: the turbines are shared out for the loading with the reactive power', 504 < owf._station_mw(ctx, row, 504.0) < 510 and owf._station_mw(ctx, row, 516.0) == 516.0
           and owf._station_mw(ctx, {**row, 'with_mvar': []}, 504.0) == 520.0)
@@ -948,7 +989,7 @@ def part_cables():
 
 
 PARTS = {k[5:]: v for k, v in list(globals().items()) if k.startswith('part_')}
-FAST = ('input', 'geometry', 'library', 'lines', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'mvar', 'relief', 'turbine_q', 'harmonic_words', 'control', 'links', 'cancel', 'small', 'again')
+FAST = ('input', 'geometry', 'library', 'lines', 'rvc', 'dynamic', 'interlink', 'split', 'count', 'mvar', 'keep_reactor', 'relief', 'turbine_q', 'harmonic_words', 'control', 'links', 'cancel', 'small', 'again')
 
 if __name__ == '__main__':
     for part in sys.argv[1:] or FAST:

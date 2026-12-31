@@ -424,6 +424,7 @@ def energisation(ctx, layout, o):
     pieces = [(cables[k], c[f'{k}_km']) for k in ('land', 'landfall', 'sea') if cables[k] and c[f'{k}_km'] > 0]
     v_open, q = sizing.open_end_voltage(pieces, o['export_kv'], ctx['frequency'], 1.0, o['reactor_off_mvar'])
     net_q = q - o['reactor_on_mvar']
+    q += o['reactor_off_mvar']                  # the charging of the cable itself; seen from the shore the offshore reactor has taken its part
     s_min = ctx['grid']['s_sc_min_mva']
     if o['trafo_on']:
         s_trafo = o['trafo_on']['sn_mva'] / (o['trafo_on']['vk_percent'] / 100.0)

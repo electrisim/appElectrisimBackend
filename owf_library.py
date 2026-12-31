@@ -5,8 +5,9 @@ Cables are described by one construction from which everything follows: the curr
 IEC 60287 (cable_ampacity_iec60287, checked against CIGRE TB 880) for the burial conditions of the
 project, raised for the varying load of a wind farm (cable_dynamic_rating: CIGRE TB 610, IEC 60853-2),
 and R, X and C of the network model. The dimensions are typical values for the voltage class;
-the TB 880 example of a 220 kV 3x1000 mm2 export cable is reproduced within a few per cent. A project
-replaces them with the manufacturer's datasheet.
+the TB 880 example of a 220 kV 3x1000 mm2 export cable (stainless steel armour) is reproduced within a few
+per cent, and so are the published ratings of three-core cables with an armour of galvanised steel wires, the usual
+one. A project replaces them with the manufacturer's datasheet.
 
 Costs are planning values at the price level of 2025, set from public sources: unit investment costs of ACER
 (2026 and 2023), audited costs of offshore transmission systems (Ofgem: Seagreen, Dogger Bank A), the Guide
@@ -46,6 +47,10 @@ ARRAY_SETS = {33: ((240, 400, 630), (300, 500, 800)),
 OHL_CONDUCTORS = {243: (39, 21.8, 0.1188, 645), 305: (39, 24.1, 0.0949, 740), 490: (64, 30.6, 0.0590, 960), 679: (86, 36.0, 0.0420, 1150)}
 OHL_PHASES_M = {110: 5.0, 132: 5.5, 150: 6.0, 220: 8.0, 275: 9.0, 400: 11.5}       # geometric mean distance of the phases, typical towers
 OHL_BUNDLE_M, OHL_THETA_C, OHL_AMBIENT_C, OHL_WIND_MS, OHL_EARTH_OHM_M = 0.4, 80.0, 35.0, 0.6, 100.0
+# Armour of three-core cables. Galvanised steel wires are magnetic: IEC 60287-1-1 (2.4.2.3) gives them losses of up to 0.7 times those of the
+# conductor, which measurements put lower (CIGRE TB 908), so the rating is on the safe side. In stainless steel they are neglected (TB 880).
+ARMOUR = {'steel': {'name': 'galvanised steel wire armour', 'material': 'steel', 'magnetic': True},
+          'stainless': {'name': 'stainless steel wire armour', 'material': 'stainless_steel', 'magnetic': False}}
 REACTIVE_SHARE = {'array': 0.02, 'sea': 0.1, 'landfall': 0.1, 'land': 0.1}
 BREAKING_KA = (16.0, 20.0, 25.0, 31.5, 40.0, 50.0, 63.0, 80.0)
 
@@ -61,7 +66,7 @@ COSTS = {
     'array_base': 130.0, 'array_per_mm2_al': 0.45, 'array_per_mm2_cu': 0.70, 'array_install': 500.0,
     'array_132_factor': 1.35,
     'sea_base_132': 560.0, 'sea_base_220': 700.0, 'sea_base_275': 800.0,
-    'sea_per_mm2_al': 0.25, 'sea_per_mm2_cu': 0.50, 'sea_install': 600.0, 'landfall_per_circuit': 7500.0,
+    'sea_per_mm2_al': 0.25, 'sea_per_mm2_cu': 0.50, 'sea_install': 600.0, 'landfall_per_circuit': 7500.0, 'sea_stainless_extra': 100.0,
     'land_base_132': 200.0, 'land_base_220': 300.0, 'land_base_275': 360.0, 'land_base_400': 1000.0,
     'land_per_mm2_al': 0.15, 'land_per_mm2_cu': 0.40, 'land_install': 1300.0,
     # overhead lines, per km and circuit; the change from cable to line at the landfall, per circuit
@@ -106,7 +111,7 @@ def _conductor(material, area):
     return r20, math.sqrt(4.0 * area / (math.pi * 0.88))       # stranded, longitudinally water-blocked
 
 
-def sea_cable_study(kv, material, area, f=50.0, dynamic=None):
+def sea_cable_study(kv, material, area, f=50.0, armour='steel'):
     """Three-core submarine cable as a study of cable_ampacity_iec60287 (without the installation)."""
     r20, dc = _conductor(material, area)
     d_cs = dc + 3.4
@@ -137,8 +142,7 @@ def sea_cable_study(kv, material, area, f=50.0, dynamic=None):
         {'type': 'core_assembly'},
         {'type': 'sl_filler', 'name': 'fillers and binder', 'rho': 6.0, 'D_under_armour': d_ua, 'D_assembly': d_ass,
          'D_core': d_core},
-        {'type': 'armour_wires', 'name': 'stainless steel wire armour', 'material': 'stainless_steel', 'magnetic': False,
-         'n': n_wires, 'd_wire': dw, 'd_out': d_ua + 2 * dw},
+        {'type': 'armour_wires', **ARMOUR[armour], 'c_mm': d_core / SQ3, 'n': n_wires, 'd_wire': dw, 'd_out': d_ua + 2 * dw},
         {'name': 'PP yarn serving', 'd_out': d_ua + 2 * dw + 8.0, 'rho': 6.0},
     ]
     cable = {
@@ -231,7 +235,10 @@ def _with_neighbours(one, offsets_m, depth_m, rho, rise, cores, study, env, near
 def sea_cable(kv, material, area, env, circuits=1, where='sea', f=50.0, exact=False):
     """Rated submarine cable; env: tuple(sorted(dict.items())) of the burial conditions."""
     e = dict(env)
-    study, geometry = sea_cable_study(kv, material, area, f)
+    if where == 'landfall' and e['landfall_form'] == 'single_core':
+        return _single_core_landfall(kv, material, area, env, circuits, f, exact)
+    armour = {'landfall': e['landfall_armour'], 'sea': e['sea_armour']}.get(where, 'steel')          # array cables have the usual armour
+    study, geometry = sea_cable_study(kv, material, area, f, armour)
     if where == 'landfall':
         if circuits > 1 and not exact:
             one = sea_cable(kv, material, area, env, 1, 'landfall', f)
@@ -252,7 +259,38 @@ def sea_cable(kv, material, area, env, circuits=1, where='sea', f=50.0, exact=Fa
     geometry['s_gmd'] = geometry['s']
     near = [e['landfall_spacing_m'] * k for k in _neighbours(circuits)] if where == 'landfall' else []
     out = _finish('array' if kv < 100 and where == 'array' else 'sea', kv, material, area, amp.rate_cable(study), geometry, f, study, env, near)
-    out['where'], out['study'] = where, study
+    out['where'], out['study'], out['armour'] = where, study, armour
+    return out
+
+
+@functools.lru_cache(maxsize=2048)
+def _single_core_landfall(kv, material, area, env, circuits=1, f=50.0, exact=False):
+    """Landfall of three single-core cables for each circuit, every one in its own drilled duct, all ducts in a row at the same distance. It takes a
+    joint to the three-core cable at the sea end of the drilling, and carries far more than one three-core cable in one duct: the heat of a
+    circuit leaves through three bores."""
+    e = dict(env)
+    gap = e['landfall_spacing_m']
+    offsets = [3 * gap * k + d for k in _neighbours(circuits) for d in (-gap, 0.0, gap)]
+    if circuits > 1 and not exact:
+        one = _single_core_landfall(kv, material, area, env, 1, f)
+        return {**_with_neighbours(one, offsets, e['landfall_depth_m'], e['landfall_rho'], 90.0 - e['landfall_temp_c'], 1, one['study'], env, (-gap, gap)), 'where': 'landfall', 'study': one['study']}
+    r20, dc = _conductor(material, area)
+    t_ins, t_sheath, t_over = insulation_mm(kv), 1.2, 4.5
+    d_in = round(1.5 * (dc + 2 * (t_ins + 3.0 + t_sheath + t_over)), 0)
+    study, _ = amp.build_single_core_study({
+        'voltage_kv': kv, 'frequency_hz': f, 'area_mm2': area, 'conductor_material': material, 'd_conductor_mm': dc,
+        'r20_ohm_per_km': r20, 'conductor_construction': 'milliken' if material == 'copper' and area >= 1200 else 'round_stranded',
+        't_insulation_mm': t_ins, 'screen_type': 'aluminium_sheath', 't_sheath_mm': t_sheath, 't_oversheath_mm': t_over,
+        'installation_type': 'ducts', 'formation': 'flat', 'touching': False, 'spacing_mm': gap * 1000.0, 'bonding': 'single_point', 'transposed': True,
+        'depth_mm': e['landfall_depth_m'] * 1000.0, 'rho_soil': e['landfall_rho'], 'theta_ambient': e['landfall_temp_c'],
+        'duct_inner_mm': d_in, 'duct_outer_mm': 1.2 * d_in, 'duct_filling': 'filled', 'rho_fill': e['landfall_rho'], 'rho_duct': 3.5,
+        'circuits': circuits, 'circuit_spacing_mm': 3 * gap * 1000.0})
+    d_sheath = next(l['d_out'] for l in study['cable']['layers'] if l.get('type') == 'sheath')
+    geometry = {'dc': dc, 'dcs': study['cable']['dielectric']['dc_screen_mm'], 'di': study['cable']['dielectric']['Di_mm'], 's_gmd': gap * 1000.0 * 2 ** (1 / 3),
+                'd_sheath': d_sheath, 't_sheath': t_sheath, 'sheath': 'aluminium'}
+    near = [-gap, gap] + offsets
+    out = _finish('land', kv, material, area, amp.rate_cable(study), geometry, f, study, env, near)
+    out.update(where='landfall', study=study, ducts=3)
     return out
 
 
@@ -333,8 +371,10 @@ def land_choices(ctx, kv, place='land'):
 
 
 def env_key(env):
-    """The laying conditions and the load over time (env['load'], a cable_dynamic_rating.Load) as a key for the caches."""
-    return tuple(sorted((k, float(env[k])) for k in ENVIRONMENT)) + (('load', env.get('load') or dyn.CONTINUOUS),)
+    """The laying conditions, the armour of the submarine cables and the load over time (env['load'], a cable_dynamic_rating.Load) as a key
+    for the caches."""
+    return tuple(sorted((k, float(env[k])) for k in ENVIRONMENT)) + tuple((k, env.get(k) or 'steel') for k in ('sea_armour', 'landfall_armour')) + \
+        (('landfall_form', env.get('landfall_form') or 'three_core'), ('load', env.get('load') or dyn.CONTINUOUS),)
 
 
 def resistance_factor(load_pu, theta_amb=15.0, theta_max=90.0):
@@ -409,7 +449,8 @@ def cable_cost(costs, cable):
         supply = costs['array_base'] + costs[f'array_per_mm2_{metal}'] * cable['area_mm2']
         return supply * (costs['array_132_factor'] if cable['kv'] > 100 else 1.0) + costs['array_install']
     kind = cable['kind']
-    return _per_class(costs, f'{kind}_base_', cable['kv']) + costs[f'{kind}_per_mm2_{metal}'] * cable['area_mm2'] + \
+    extra = costs['sea_stainless_extra'] if kind == 'sea' and cable.get('armour') == 'stainless' else 0.0
+    return extra + _per_class(costs, f'{kind}_base_', cable['kv']) + costs[f'{kind}_per_mm2_{metal}'] * cable['area_mm2'] + \
         costs[f'{kind}_install']
 
 

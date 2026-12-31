@@ -26,7 +26,7 @@ from owf_network import STATCOM_VK, Plant, shared_busbar, statcom_bays
 
 SQ3 = math.sqrt(3.0)
 MAX_TRAFO_MVA = 500.0
-MAX_CIRCUIT_MW = 520.0
+MAX_CIRCUIT_MW = 600.0       # on one AC export cable; the largest being built carry about 540 MW (Thor, 1080 MW on two 275 kV cables)
 STATCOM_LOSS = 0.005            # of the rating, average over the year
 REACTOR_LOSS = 0.002
 POWER_LEVELS = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
@@ -367,6 +367,21 @@ def _plain_layout(ctx, stations):
 
 
 def loading_with_mvar(ctx, stations, kv, n, stopped=lambda: False):
+    """Loading with n export circuits per substation at the hardest corner of the grid code (_loading_with_mvar). Turbines that compensate the cables
+    replace the reactors offshore, but where the grid asks them to supply they cannot absorb the charging as well. If n circuits are not enough
+    this way, the reactors stay (ctx['keep_reactor'], read by _tight) before another cable is taken."""
+    out, key = _loading_with_mvar(ctx, stations, kv, n, stopped), (kv, len(stations), n)
+    if ctx['turbine_q'] != 'compensate' or ctx['offshore_reactor'] == 'none' or key in ctx['keep_reactor'] or stopped() or (out and out['fits']):
+        return out
+    ctx['keep_reactor'].add(key)
+    again = _loading_with_mvar(ctx, stations, kv, n, stopped)
+    if again and (not out or again['loading_pct'] < out['loading_pct'] - 0.5):
+        return {**again, 'reactor_kept': True}
+    ctx['keep_reactor'].discard(key)
+    return out
+
+
+def _loading_with_mvar(ctx, stations, kv, n, stopped):
     """Load flows with n export circuits per substation and the largest cables at every corner of the P-Q and U-Q requirement, with the
     reactive power the grid code asks for. The turbines give as much of theirs as loads the cables least; STATCOMs and shunt reactors
     give the rest. Returns the hardest corner and the current along the cable there, or None without a solution."""
@@ -629,7 +644,7 @@ def _tight(ctx, kv, stations, n):
     """True where even the largest cables come close to their rating with n export circuits per substation. The reactor offshore relieves them at every
     corner of the requirement; the turbines cannot, where the grid asks them to supply."""
     row = ctx['circuit_table'].get((kv, stations)) or {'tries': []}
-    return any(t['circuits'] == n and t['loading_pct'] > TIGHT_PCT for t in row['tries'])
+    return (kv, stations, n) in ctx['keep_reactor'] or any(t['circuits'] == n and t['loading_pct'] > TIGHT_PCT for t in row['tries'])
 
 
 def _option(ctx, layout, kv, direct, n, k, splits, power, cables, kms, top, q_turbine, fixed=None):
@@ -776,7 +791,7 @@ def price_option(ctx, layout, o):
     capex['submarine_cables'] = sum(c['sea_km'] * lib.cable_cost(costs, cable['sea']) for c in o['circuits'])
     if cable['landfall']:
         capex['landfall'] = sum(c['landfall_km'] * lib.cable_cost(costs, cable['landfall']) for c in o['circuits']) + \
-            n * costs['landfall_per_circuit']
+            n * cable['landfall'].get('ducts', 1) * costs['landfall_per_circuit']
     if cable['land']:
         overhead = lib.is_overhead(cable['land'])
         capex['land_line' if overhead else 'land_cables'] = sum(c['land_km'] * lib.cable_cost(costs, cable['land']) for c in o['circuits']) + (n * costs['ohl_transition'] if overhead else 0.0)
