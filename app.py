@@ -383,8 +383,7 @@ def simulation():
         cable_amp_params = in_data.get('cable_ampacity_params')
         if isinstance(cable_amp_params, dict) and cable_amp_params.get('typ') == 'CableAmpacityIEC60287':
             import cable_ampacity_iec60287
-            user_email = cable_amp_params.get('user_email', 'unknown@user.com')
-            _console(f"=== CABLE AMPACITY (IEC 60287) REQUESTED BY USER: {user_email} ===")
+            _console("=== CABLE AMPACITY (IEC 60287) REQUESTED ===")
             response_data = cable_ampacity_iec60287.cable_ampacity_study(cable_amp_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
@@ -400,8 +399,7 @@ def simulation():
         array_cable_params = in_data.get('array_cables_params')
         if isinstance(array_cable_params, dict) and array_cable_params.get('typ') == 'ArrayCablesOptiWindNet':
             import array_cables_electrisim
-            user_email = array_cable_params.get('user_email', 'unknown@user.com')
-            _console(f"=== ARRAY CABLE LAYOUT (OPTIWINDNET) REQUESTED BY USER: {user_email} ===")
+            _console("=== ARRAY CABLE LAYOUT (OPTIWINDNET) REQUESTED ===")
 
             def _array_cables_ndjson_stream():
                 q = queue.Queue()
@@ -451,23 +449,20 @@ def simulation():
         owf_design_params = in_data.get('owf_design_params')
         if isinstance(owf_design_params, dict) and owf_design_params.get('typ') == 'OffshoreWindFarmDesign':
             import owf_design_electrisim
-            user_email = owf_design_params.get('user_email', 'unknown@user.com')
-            _console(f"=== OFFSHORE WIND FARM DESIGN REQUESTED BY USER: {user_email} ===")
+            _console("=== OFFSHORE WIND FARM DESIGN REQUESTED ===")
             return _stream_steps(lambda progress, cancel_event: owf_design_electrisim.owf_design_study(owf_design_params, progress, cancel_event))
 
         # Microgrid of a whole commune: solar farms, battery, heat pumps, network and price - it builds the network itself
         microgrid_params = in_data.get('microgrid_design_params')
         if isinstance(microgrid_params, dict) and microgrid_params.get('typ') == 'MicrogridDesign':
             import microgrid_design_electrisim
-            user_email = microgrid_params.get('user_email', 'unknown@user.com')
-            _console(f"=== MICROGRID DESIGN REQUESTED BY USER: {user_email} ===")
+            _console("=== MICROGRID DESIGN REQUESTED ===")
             return _stream_steps(lambda progress, cancel_event: microgrid_design_electrisim.microgrid_design_study(microgrid_params, progress, cancel_event))
 
         # BESS dispatch reversal / P-step voltage screening (OpenDER + OpenDSS)
         bess_rev_params = in_data.get('bess_dispatch_reversal_params')
         if isinstance(bess_rev_params, dict) and bess_rev_params.get('typ') == 'BessDispatchReversalOpenDss':
-            user_email = bess_rev_params.get('user_email', 'unknown@user.com')
-            _console(f"=== BESS DISPATCH REVERSAL REQUESTED BY USER: {user_email} ===")
+            _console("=== BESS DISPATCH REVERSAL REQUESTED ===")
             response_data = opender_electrisim.bess_dispatch_reversal(in_data, bess_rev_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
@@ -482,8 +477,7 @@ def simulation():
         # DG Interconnection Screening (OpenDSS)
         dg_params = in_data.get('dg_interconnection_params')
         if isinstance(dg_params, dict) and 'DgInterconnectionOpenDss' in str(dg_params.get('typ', '')):
-            user_email = dg_params.get('user_email', 'unknown@user.com')
-            print(f"=== DG INTERCONNECTION SCREENING REQUESTED BY USER: {user_email} ===")
+            print("=== DG INTERCONNECTION SCREENING REQUESTED ===")
             response_data = opendss_electrisim.dg_interconnection_screening(in_data, dg_params)
             accept_encoding = request.headers.get('Accept-Encoding', '')
             if 'gzip' in accept_encoding and len(response_data) > 1024:
@@ -499,7 +493,7 @@ def simulation():
         pf_export_params = in_data.get('powerfactory_export_params')
         if isinstance(pf_export_params, dict) and pf_export_params.get('typ') == 'PowerFactoryExport':
             import powerfactory_export
-            print(f"=== POWERFACTORY EXPORT REQUESTED BY USER: {pf_export_params.get('user_email', 'unknown@user.com')} ===")
+            print("=== POWERFACTORY EXPORT REQUESTED ===")
             try:
                 out = powerfactory_export.export(pf_export_params, in_data)
             except Exception as ex:
@@ -515,7 +509,7 @@ def simulation():
         network_export_params = in_data.get('network_export_params')
         if isinstance(network_export_params, dict) and network_export_params.get('typ') == 'NetworkExport':
             import bus_branch_export
-            print(f"=== EXPORT ({network_export_params.get('format')}) REQUESTED BY USER: {network_export_params.get('user_email', 'unknown@user.com')} ===")
+            print(f"=== EXPORT ({network_export_params.get('format')}) REQUESTED ===")
             try:
                 out = bus_branch_export.export(network_export_params, in_data)
             except Exception as ex:
@@ -532,8 +526,7 @@ def simulation():
         bess_prelim_params = in_data.get('bess_preliminary_params')
         if isinstance(bess_prelim_params, dict) and bess_prelim_params.get('typ') == 'BessPreliminaryPandaPower':
             import bess_preliminary_electrisim
-            user_email = bess_prelim_params.get('user_email', 'unknown@user.com')
-            print(f"=== BESS PRELIMINARY DESIGN REQUESTED BY USER: {user_email} ===")
+            print("=== BESS PRELIMINARY DESIGN REQUESTED ===")
             frequency = float(bess_prelim_params.get('frequency', 50))
             net = pp.create_empty_network(f_hz=frequency)
             Busbars = pandapower_electrisim.create_busbars(in_data, net)
@@ -614,9 +607,7 @@ def simulation():
         # Check for BESS sizing request first (it's in a nested structure)
         bess_params = in_data.get('bess_sizing_params')
         if isinstance(bess_params, dict) and bess_params.get('typ') == 'BessSizingPandaPower':
-            # Extract user email for logging
-            user_email = bess_params.get('user_email', 'unknown@user.com')
-            print(f"=== BESS SIZING REQUESTED BY USER: {user_email} ===")
+            print("=== BESS SIZING REQUESTED ===")
             
             # Extract BESS sizing parameters
             frequency = float(bess_params.get('frequency', 50))
@@ -693,14 +684,11 @@ def simulation():
             if not typ:
                 continue
             if "FuseCharacteristicPreviewPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== FUSE CHARACTERISTIC PREVIEW: {user_email} ===")
+                print("=== FUSE CHARACTERISTIC PREVIEW ===")
                 body = pandapower_electrisim.fuse_characteristic_preview(in_data[x])
                 return Response(body, mimetype='application/json')
 
             if "OptimalPowerFlowPandaPower" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
                 
                 # Extract OPF parameters
                 opf_params = {
@@ -741,9 +729,9 @@ def simulation():
                 return jsonify(response) # Changed to jsonify for direct dict return
             
             if "PowerFlowPandaPower" in typ:
-                # Extract user email for logging
+                # Keeps the cached load-flow models of users apart; not logged
                 user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== LOAD FLOW SIMULATION REQUESTED BY USER: {user_email} ===")
+                print("=== LOAD FLOW SIMULATION REQUESTED ===")
 
                 response_data = warm_loadflow.solve_if_cached(in_data, x)
                 if response_data is None:
@@ -789,8 +777,7 @@ def simulation():
             
             
             if "RPCAnalysisPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== RPC ANALYSIS REQUESTED BY USER: {user_email} ===")
+                print("=== RPC ANALYSIS REQUESTED ===")
 
                 frequency = float(in_data[x].get('frequency', 50))
                 net = pp.create_empty_network(f_hz=frequency)
@@ -898,8 +885,7 @@ def simulation():
                     return response_data
 
             if "GridCodePqPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== GRID CODE COMPLIANCE (P-Q) REQUESTED BY USER: {user_email} ===")
+                print("=== GRID CODE COMPLIANCE (P-Q) REQUESTED ===")
 
                 frequency = float(in_data[x].get('frequency', 50))
                 net = pp.create_empty_network(f_hz=frequency)
@@ -1004,8 +990,7 @@ def simulation():
                     return response_data
 
             if "GridCodeVqPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== GRID CODE COMPLIANCE (V-Q) REQUESTED BY USER: {user_email} ===")
+                print("=== GRID CODE COMPLIANCE (V-Q) REQUESTED ===")
 
                 frequency = float(in_data[x].get('frequency', 50))
                 net = pp.create_empty_network(f_hz=frequency)
@@ -1110,8 +1095,6 @@ def simulation():
                     return response_data
 
             if "ShortCircuitPandaPower" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
 
                 # The system frequency sets the DC time constant of the breaking current and the
                 # line charging (C0) that carries single-phase faults on unearthed systems.
@@ -1137,8 +1120,7 @@ def simulation():
                     return response_data
 
             if "ShortCircuitAnsi" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== ANSI/IEEE C37 SHORT CIRCUIT REQUESTED BY USER: {user_email} ===")
+                print("=== ANSI/IEEE C37 SHORT CIRCUIT REQUESTED ===")
 
                 import ansi_shortcircuit_electrisim
                 net = pp.create_empty_network()
@@ -1179,8 +1161,7 @@ def simulation():
                 return response_data
 
             if "ArcFlashPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== ARC FLASH REQUESTED BY USER: {user_email} ===")
+                print("=== ARC FLASH REQUESTED ===")
 
                 net = pp.create_empty_network()
                 Busbars = pandapower_electrisim.create_busbars(in_data, net)
@@ -1199,8 +1180,7 @@ def simulation():
                     return response_data
 
             if "MotorStartingPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== MOTOR STARTING REQUESTED BY USER: {user_email} ===")
+                print("=== MOTOR STARTING REQUESTED ===")
 
                 mode = str(in_data[x].get('mode', 'steady')).lower()
                 if mode in ('dynamic', 'transient', 'tds', 'andes'):
@@ -1226,8 +1206,7 @@ def simulation():
                     return response_data
 
             if "TransientStabilityAndes" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== TRANSIENT STABILITY (ANDES) REQUESTED BY USER: {user_email} ===")
+                print("=== TRANSIENT STABILITY (ANDES) REQUESTED ===")
                 response_data = andes_electrisim.run_tds(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
@@ -1240,8 +1219,7 @@ def simulation():
                 return response_data
 
             if "EigenvalueAndes" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== EIGENVALUE ANALYSIS (ANDES) REQUESTED BY USER: {user_email} ===")
+                print("=== EIGENVALUE ANALYSIS (ANDES) REQUESTED ===")
                 response_data = andes_electrisim.run_eig(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
@@ -1254,8 +1232,6 @@ def simulation():
                 return response_data
 
             if "ShortCircuitOpenDss" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
                 frequency = int(in_data[x].get('frequency', 50))
                 fault_type = in_data[x].get('fault', '3ph')
                 export_open_dss_results = _coerce_export_flag(in_data[x].get('exportOpenDSSResults', False))
@@ -1284,8 +1260,7 @@ def simulation():
                     return response_data
            
             if "DgInterconnectionOpenDss" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== DG INTERCONNECTION SCREENING REQUESTED BY USER: {user_email} ===")
+                print("=== DG INTERCONNECTION SCREENING REQUESTED ===")
                 response_data = opendss_electrisim.dg_interconnection_screening(in_data, in_data[x])
                 accept_encoding = request.headers.get('Accept-Encoding', '')
                 if 'gzip' in accept_encoding and len(response_data) > 1024:
@@ -1298,8 +1273,6 @@ def simulation():
                 return response_data
 
             if "PowerFlowOpenDss" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
                 
                 # Extract OpenDSS parameters based on OpenDSS documentation
                 # Reference: https://opendss.epri.com/PowerFlow.html
@@ -1369,7 +1342,6 @@ def simulation():
                     return response_data
             
             if "DataCenterSiteScreeningPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
                 import data_center_site_screening_electrisim
 
                 screening_params = {
@@ -1496,8 +1468,7 @@ def simulation():
             if "TransientAnalysisPandaPower" in typ:
                 # Transient analysis: EMT waveforms (with an ATP-EMTP file), ANDES stability, or both coupled
                 import transient_analysis_electrisim
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== TRANSIENT ANALYSIS ({in_data[x].get('mode') or 'fast'}) REQUESTED BY USER: {user_email} ===")
+                print(f"=== TRANSIENT ANALYSIS ({in_data[x].get('mode') or 'fast'}) REQUESTED ===")
 
                 def _transient_network(key=x):
                     net = pp.create_empty_network(f_hz=_parse_frequency(in_data[key].get('frequency', '50')))
@@ -1538,7 +1509,7 @@ def simulation():
             if typ.startswith("NetworkStudy"):
                 import network_studies
                 study = str(in_data[x].get('study') or '')
-                print(f"=== NETWORK STUDY '{study}' REQUESTED BY USER: {in_data[x].get('user_email', 'unknown@user.com')} ===")
+                print(f"=== NETWORK STUDY '{study}' REQUESTED ===")
                 net = None
                 if network_studies.needs_network(study):
                     net = pp.create_empty_network(f_hz=_parse_frequency(in_data[x].get('frequency', '50')))
@@ -1548,8 +1519,7 @@ def simulation():
 
             if "VoltageStabilityPandaPower" in typ:
                 import voltage_stability_electrisim
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== VOLTAGE STABILITY (P-V CURVES) REQUESTED BY USER: {user_email} ===")
+                print("=== VOLTAGE STABILITY (P-V CURVES) REQUESTED ===")
 
                 net = pp.create_empty_network(f_hz=_parse_frequency(in_data[x].get('frequency', '50')))
                 Busbars = pandapower_electrisim.create_busbars(in_data, net)
@@ -1570,8 +1540,7 @@ def simulation():
                 # Harmonic performance, resonance and harmonic stability assessment (scope of work,
                 # CIGRE TB 766 / TB 928): long study, streamed as NDJSON when rpc_stream is set.
                 import harmonic_assessment_electrisim
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== HARMONIC ASSESSMENT (TB 766 / TB 928) REQUESTED BY USER: {user_email} ===")
+                print("=== HARMONIC ASSESSMENT (TB 766 / TB 928) REQUESTED ===")
                 use_stream = in_data[x].get('rpc_stream') in (True, 'true', '1', 1, 'yes')
 
                 if use_stream:
@@ -1649,8 +1618,7 @@ def simulation():
 
             if "WeakGridConnectionTB671" in typ:
                 import weak_grid_connection_electrisim
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== WEAK GRID CONNECTION (CIGRE TB 671) REQUESTED BY USER: {user_email} ===")
+                print("=== WEAK GRID CONNECTION (CIGRE TB 671) REQUESTED ===")
                 response_data = weak_grid_connection_electrisim.weak_grid_connection_study(in_data, x)
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
@@ -1665,8 +1633,7 @@ def simulation():
 
             if "OffshoreExportAvailability" in typ:
                 import export_availability_electrisim
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== OFFSHORE EXPORT SYSTEM AVAILABILITY REQUESTED BY USER: {user_email} ===")
+                print("=== OFFSHORE EXPORT SYSTEM AVAILABILITY REQUESTED ===")
                 use_stream = in_data[x].get('rpc_stream') in (True, 'true', '1', 1, 'yes')
 
                 if use_stream:
@@ -1733,8 +1700,7 @@ def simulation():
 
             if "GridFormingStatcomEmt" in typ:
                 import grid_forming_emt_electrisim
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== GRID-FORMING STATCOM EMT TEST REQUESTED BY USER: {user_email} ===")
+                print("=== GRID-FORMING STATCOM EMT TEST REQUESTED ===")
                 response_data = grid_forming_emt_electrisim.grid_forming_emt_study(in_data, x)
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
@@ -1749,8 +1715,7 @@ def simulation():
 
             if "GridFormingStatcomSizing" in typ:
                 import grid_forming_statcom_electrisim
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== GRID-FORMING STATCOM SIZING REQUESTED BY USER: {user_email} ===")
+                print("=== GRID-FORMING STATCOM SIZING REQUESTED ===")
                 response_data = grid_forming_statcom_electrisim.grid_forming_statcom_study(in_data, x)
 
                 accept_encoding = request.headers.get('Accept-Encoding', '')
@@ -1764,8 +1729,6 @@ def simulation():
                 return response_data
 
             if "ContingencyAnalysisPandaPower" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
                 
                 # Extract contingency analysis parameters
                 contingency_params = {
@@ -1801,8 +1764,7 @@ def simulation():
                     return response_data
 
             if "ProtectionCoordinationPandaPower" in typ:
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== PROTECTION COORDINATION REQUESTED BY USER: {user_email} ===")
+                print("=== PROTECTION COORDINATION REQUESTED ===")
 
                 prot_params = {
                     'fault_type': in_data[x].get('fault_type', '3ph'),
@@ -1847,9 +1809,7 @@ def simulation():
                     return response_data
 
             if "EconomicAnalysisPandaPower" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
-                print(f"=== ECONOMIC ANALYSIS REQUESTED BY USER: {user_email} ===")
+                print("=== ECONOMIC ANALYSIS REQUESTED ===")
                 
                 # Extract economic analysis parameters
                 economic_params = {
@@ -1879,8 +1839,6 @@ def simulation():
                 return jsonify(response)
                 
             if "ControllerSimulationPandaPower Parameters" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
                 
                 # Extract controller simulation parameters
                 controller_params = {
@@ -1904,8 +1862,6 @@ def simulation():
                 return jsonify(response)
                 
             if "TimeSeriesSimulationPandaPower Parameters" in typ:
-                # Extract user email for logging
-                user_email = in_data[x].get('user_email', 'unknown@user.com')
                 
                 # Extract time series simulation parameters
                 timeseries_params = {
