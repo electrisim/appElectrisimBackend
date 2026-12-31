@@ -6,6 +6,7 @@ It is a test case for imports and studies of large networks. Nothing in it is ER
 Places are drawn at random around cities, lines join neighbours, and ratings are chosen from the flows of nine operating points.
 
     python tools/synthetic_texas_case.py texas_style_6800.raw
+    python tools/synthetic_texas_case.py texas_style_n_1.raw --n-1       ratings that also hold after any single outage
 """
 import sys
 
@@ -48,7 +49,7 @@ def lines_between(xy, extra, rng):
     return chosen, (np.linalg.norm(points[chosen[:, 0]] - points[chosen[:, 1]], axis=1) + .5) * 1.15
 
 
-def build(seed=345):
+def build(seed=345, secure=False):
     rng = np.random.default_rng(seed)
     kv, zone, name, where = [], [], [], []
     counter = {}
@@ -139,11 +140,33 @@ def build(seed=345):
         if not heavy:
             break
         branches += [list(branches[k]) for k in heavy]
+    if secure:
+        top = np.maximum(top, _after_outages(f, t, y, matrix, angle, top) / 1.08)
     ratings = []
     for branch, mw in zip(branches, top):
         steps = LINES[branch[5]][3] if branch[6] == 'line' else (150, 220, 300, 450, 600, 800, 1100, 1500, 2000, 2600, 3300) if branch[5] == 138 else (50, 75, 100, 150, 225, 300, 450, 600, 800)
         ratings.append(branch[7] if branch[6] == 'unit' else next((s for s in steps if s >= 1.12 * mw), 1.2 * mw))
     return dict(kv=kv, zone=zone, name=name, branches=branches, ratings=ratings, load=load, machines=machines, gas=gas)
+
+
+def _after_outages(f, t, y, matrix, angle, top):
+    """The highest flow on every branch in the operating points after any single outage that leaves the network in one piece."""
+    solver, flow = splu(matrix[1:, 1:]), (angle[f] - angle[t]) * y[:, None]
+    for start in range(0, len(f), 256):
+        lost = np.arange(start, min(start + 256, len(f)))
+        inject = np.zeros((matrix.shape[0], len(lost)))
+        inject[f[lost], lost - start], inject[t[lost], lost - start] = 1.0, -1.0
+        moved = np.vstack([np.zeros((1, len(lost))), solver.solve(inject[1:])])
+        share = (moved[f] - moved[t]) * y[:, None]
+        left = 1 - share[lost, lost - start]
+        whole = np.flatnonzero(left > 1e-6)
+        if not len(whole):
+            continue
+        share = share[:, whole] / left[whole]
+        share[lost[whole], np.arange(len(whole))] = 0
+        for case in range(flow.shape[1]):
+            top = np.maximum(top, np.abs(flow[:, case][:, None] + share * flow[lost[whole], case]).max(axis=1))
+    return top
 
 
 def raw(case):
@@ -182,7 +205,7 @@ def raw(case):
 
 
 if __name__ == '__main__':
-    made = build()
+    made = build(secure='--n-1' in sys.argv)
     with open(sys.argv[1], 'w', newline='') as out:
         out.write(raw(made))
     print(f"{len(made['kv'])} buses, {len(made['branches'])} branches, {len(made['machines'])} machines, {sum(made['load'].values()):.0f} MW load, gas at {made['gas']:.2f}")

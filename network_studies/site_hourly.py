@@ -20,6 +20,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import splu
 
+from . import site_outages
 from .common import Result, StudyError, fmt, plural
 from .hourly_profiles import HOURS, MONTH_OF_HOUR, MONTH_START, MONTHS, own_table, site_shape, typical, when
 
@@ -289,7 +290,8 @@ def calculate(ctx):
     from_low = parts[:, -1] - (parts[:, -3] / low if low else parts[:, -2] / high)
     from_high = parts[:, -1] - (parts[:, -2] / high if high else parts[:, -3] / low)
     from_surplus = parts[:, -1] - ((parts[:, -5] + parts[:, -4]) / (wind_mw + solar_mw) if wind_mw + solar_mw else 0.0)
-    limit = ratings(network) * limit_share
+    rating = ratings(network)
+    limit = rating * limit_share
     voltage = np.array([max(_kv(net, network.element.get(k))) for k in range(network.count)])
     watched = np.flatnonzero(np.isfinite(limit) & (voltage >= lowest_kv) & (network.part[network.f] == network.part[where]))
     if not len(watched):
@@ -326,8 +328,12 @@ def calculate(ctx):
                     mw, row = headroom(flow0[mine][strong][:, picked], sign * effect[strong], limit[near][strong], only_new)
                     room[sign][0][hours][picked] = mw
                     room[sign][1][hours][picked] = near[strong][row]
-    seconds = time.perf_counter() - started
-    return SimpleNamespace(**{k: v for k, v in locals().items() if k != 'ctx'})
+    draws = bool(site_load.max() >= site_generation.max())
+    year = SimpleNamespace(**{k: v for k, v in locals().items() if k != 'ctx'})
+    # ---- the same hours with one line or transformer out of service
+    year.outage = site_outages.check(year, ctx.num('outage_limit_percent', 100.0, 10, 200) / 100, -1 if draws else 1) if ctx.flag('n_1') else None
+    year.seconds = time.perf_counter() - started
+    return year
 
 
 def run(ctx):
@@ -360,42 +366,67 @@ def _kv(net, element):
 def _report(ctx, v):
     net, near, site, network, bus = ctx.net, v.near, v.net_site, v.network, v.bus
     worst, over0, over1, top0, top1 = v.worst, v.over0, v.over1, v.top0, v.top1
-    draws = v.site_load.max() >= v.site_generation.max()
+    # loadings are kept as a share of the limit; people read them in % of the rating
+    worst, top0, top1 = worst * v.limit_share, top0 * v.limit_share, top1 * v.limit_share
+    draws, outage = v.draws, v.outage
     sign, word = (-1, 'draw') if draws else (1, 'feed in')
-    room, room_row = v.room[sign]
+    intact, room_row = v.room[sign]
+    room = outage.room if outage else intact
     wanted = np.clip(sign * site, 0, None)
     lost = np.clip(wanted - room, 0, None)
     limited = lost > 1e-3
     energy, wanted_energy = float(lost.sum()), float(wanted.sum())
+    intact_hours = int((wanted - intact > 1e-3).sum())
     name = lambda k: ctx.name(*network.element[k][:2])  # noqa: E731
+    lost_name = lambda o: ctx.name(*outage.outages[o][:2])  # noqa: E731
+
+    def pair(number):
+        """(row of the watched branch, outage) of a number the outage check gave."""
+        return divmod(int(number), len(outage.outages))
+
+    def limiter(h):
+        if outage and outage.room_id[h] >= 0:
+            m, o = pair(outage.room_id[h])
+            return f'{name(int(v.watched[m]))} after the outage of {lost_name(o)}'
+        return name(room_row[h])
     firm = float(room.min())
     site_name = ctx.name('bus', bus)
     result = Result('Site Study: DC Power Flow for 8,760 Hours')
     size = f'{fmt(wanted.max(), 0)} MW'
     if limited.any():
         hour = int(np.argmax(lost))
-        result.verdict('bad', f'{site_name} cannot {word} its full power in {int(limited.sum()):,} of 8,760 hours.',
-                       f'{fmt(energy / 1000, 1)} GWh a year ({fmt(100 * energy / wanted_energy, 2)} %) would overload a line or transformer. The tightest hour is {when(hour)}: {fmt(room[hour], 0)} MW of {fmt(wanted[hour], 0)} MW, limited by {name(room_row[hour])}.')
+        result.verdict('bad', f'{site_name} cannot {word} its full power in {int(limited.sum()):,} of 8,760 hours{" if any one line or transformer may be out" if outage else ""}.',
+                       ((f'With everything in service it is {intact_hours:,} hours. ' if intact_hours else 'With everything in service it has its full power all year. ') if outage else '')
+                       + f'{fmt(energy / 1000, 1)} GWh a year ({fmt(100 * energy / wanted_energy, 2)} %) would overload a line or transformer{" now or after an outage" if outage else ""}. The tightest hour is {when(hour)}: {fmt(room[hour], 0)} MW of {fmt(wanted[hour], 0)} MW, limited by {limiter(hour)}.')
     else:
-        result.verdict('good', f'{site_name} can {word} {size} in all 8,760 hours.', f'The network has room for at least {fmt(firm, 0)} MW in every hour.')
+        result.verdict('good', f'{site_name} can {word} {size} in all 8,760 hours{", also with any one line or transformer out" if outage else ""}.', f'The network has room for at least {fmt(firm, 0)} MW in every hour.')
+    if outage and outage.cut_off:
+        cut = [lost_name(o) for o in outage.cut_off]
+        said = result.data['verdict']
+        result.verdict('bad' if limited.any() else 'warn', said['text'] if limited.any() else f'{site_name} can {word} {size} in all 8,760 hours, but it depends on one connection.',
+                       f'The outage of {" or ".join(cut[:3])}{" or others" if len(cut) > 3 else ""} cuts the site off from the network. Apart from that: {said["detail"]}')
     for value, label in ((f'{len(net.bus):,}', 'buses in the network'), ('8,760', f'hours solved in {fmt(v.seconds, 1)} s'), (size, f'highest power of the site ({"load" if draws else "generation"})'),
-                         (f'{fmt(firm, 0)} MW', 'available in every hour'), (f'{int(limited.sum()):,} h', 'with less than the site needs'), (f'{fmt(100 * worst.max(), 0)} %', 'highest loading of the branches it affects')):
+                         (f'{fmt(firm, 0)} MW', f'available in every hour{(", with any other outage" if outage.cut_off else ", with any one outage") if outage else ""}'), (f'{int(limited.sum()):,} h', 'with less than the site needs'), (f'{fmt(100 * worst.max(), 0)} %', f'highest loading of the branches it affects{", all in service" if outage else ""}'),
+                         *(((f'{len(outage.outages) - len(outage.split):,}', 'outages checked in each hour'), (f'{fmt(100 * outage.worst.max() * outage.share, 0)} %', 'highest loading after an outage')) if outage else ())):
         result.tile(value, label)
 
-    grid = (100 * worst).reshape(365, 24).T
-    result.data['charts'].append({
-        'title': 'Highest loading in every hour of the year', 'note': 'The most loaded of the lines and transformers that the site affects. One column per day, midnight at the bottom.', 'type': 'heatmap', 'x_label': 'Day of the year', 'y_label': 'Hour',
-        'unit': '%', 'height': 230, 'x': list(range(1, 366)), 'y': list(range(24)), 'z': np.round(grid, 1).tolist(), 'x_ticks': [[int(d) + 1, m] for d, m in zip(MONTH_START, MONTHS)], 'y_ticks': [[0, '0:00'], [6, '6:00'], [12, '12:00'], [18, '18:00'], [23, '23:00']]})
+    for title, note, values in ((f'Highest loading in every hour of the year{", all in service" if outage else ""}', 'The most loaded of the lines and transformers that the site affects.', worst),
+                                *((('Highest loading after an outage, in every hour of the year', 'The most loaded line or transformer after the worst single outage of the hour.', outage.worst * outage.share),) if outage else ())):
+        result.data['charts'].append({
+            'title': title, 'note': f'{note} One column per day, midnight at the bottom.', 'type': 'heatmap', 'x_label': 'Day of the year', 'y_label': 'Hour',
+            'unit': '%', 'height': 230, 'x': list(range(1, 366)), 'y': list(range(24)), 'z': np.round((100 * values).reshape(365, 24).T, 1).tolist(), 'x_ticks': [[int(d) + 1, m] for d, m in zip(MONTH_START, MONTHS)], 'y_ticks': [[0, '0:00'], [6, '6:00'], [12, '12:00'], [18, '18:00'], [23, '23:00']]})
     order = np.linspace(0, HOURS - 1, 220).astype(int)
     shown = min(max(3 * wanted.max(), 1.0), max(room.max(), wanted.max()))
+    label = 'Room for the site with any one outage' if outage else 'Room for the site'
+    all_in = lambda x, y: [{'name': 'Room with all in service', 'x': x, 'y': np.minimum(y, shown).tolist()}] if outage else []  # noqa: E731
     result.chart(f'Power the network can {"supply" if draws else "take"} at the site, sorted', [
-        {'name': f'Room for the site{" (cut at " + fmt(shown, 0) + " MW)" if room.max() > shown else ""}', 'x': order.tolist(), 'y': np.minimum(np.sort(room)[::-1][order], shown).tolist()},
-        {'name': 'Site, sorted', 'x': order.tolist(), 'y': np.sort(wanted)[::-1][order].tolist()}], 'Hours of the year', 'MW')
+        {'name': f'{label}{" (cut at " + fmt(shown, 0) + " MW)" if room.max() > shown else ""}', 'x': order.tolist(), 'y': np.minimum(np.sort(room)[::-1][order], shown).tolist()},
+        *all_in(order.tolist(), np.sort(intact)[::-1][order]), {'name': 'Site, sorted', 'x': order.tolist(), 'y': np.sort(wanted)[::-1][order].tolist()}], 'Hours of the year', 'MW')
     centre = int(np.argmax(lost)) if limited.any() else int(np.argmin(room))
     first = min(max(0, centre // 24 * 24 - 72), HOURS - 168)
     week = np.arange(first, first + 168)
     result.chart(f'The tightest week, from {when(first)}', [
-        {'name': 'Room for the site', 'x': list(range(168)), 'y': np.minimum(room[week], shown).tolist()}, {'name': 'Site', 'x': list(range(168)), 'y': wanted[week].tolist()}], 'Hour of the week', 'MW')
+        {'name': label, 'x': list(range(168)), 'y': np.minimum(room[week], shown).tolist()}, *all_in(list(range(168)), intact[week]), {'name': 'Site', 'x': list(range(168)), 'y': wanted[week].tolist()}], 'Hour of the week', 'MW')
 
     ranked = sorted(near, key=lambda k: (-int(over1[k]), -top1[k]))
     rows = []
@@ -405,18 +436,22 @@ def _report(ctx, v):
         rows.append({'name': name(k), 'kv': float(v.voltage[k]), 'mw': float(v.limit[k]), 'share': 100 * abs(float(effect)), 'top0': 100 * float(top0[k]), 'top1': 100 * float(top1[k]), 'h0': int(over0[k]), 'h1': int(over1[k]),
                      'when': when(int(v.worst_hour[k])), **ctx.row_ref(table, i), **({'_tone': 'bad'} if over1[k] else {})})
     percent = fmt(100 * v.limit_share, 0)
-    result.table('Lines and transformers the site affects', [('name', 'Element'), ('kv', 'kV', 1), ('mw', 'Limit (MW)', 0), ('share', 'Share of the site (%)', 1), ('top0', 'Highest loading without the site (%)', 1), ('top1', 'with the site (%)', 1),
+    if outage:
+        _outage_tables(ctx, v, result, room, limited, name, lost_name, pair)
+    result.table(f'Lines and transformers the site affects{", all in service" if outage else ""}', [('name', 'Element'), ('kv', 'kV', 1), ('mw', 'Limit (MW)', 0), ('share', 'Share of the site (%)', 1), ('top0', 'Highest loading without the site (%)', 1), ('top1', 'with the site (%)', 1),
                                                              ('h0', 'Hours over the limit without', 0), ('h1', 'with the site', 0), ('when', 'Worst hour')], rows,
                  f'{plural(len(near), "branch", "branches")} carry {fmt(100 * v.cutoff, 1)} % or more of the site\'s power{"; the first 100 are listed" if len(near) > 100 else ""}. Limit: {percent} % of the rating.')
-    months = [{'month': MONTHS[m], 'site': float(wanted[MONTH_OF_HOUR == m].sum()) / 1000, 'hours': int(limited[MONTH_OF_HOUR == m].sum()), 'lost': float(lost[MONTH_OF_HOUR == m].sum()) / 1000, 'room': float(room[MONTH_OF_HOUR == m].min()), 'top': 100 * float(worst[MONTH_OF_HOUR == m].max())} for m in range(12)]
-    result.table('Months', [('month', 'Month'), ('site', 'Energy of the site (GWh)', 1), ('hours', 'Hours with too little room', 0), ('lost', 'Energy beyond the room (GWh)', 2), ('room', 'Least room (MW)', 0), ('top', 'Highest loading (%)', 1)], months)
+    months = [{'month': MONTHS[m], 'site': float(wanted[MONTH_OF_HOUR == m].sum()) / 1000, 'hours': int(limited[MONTH_OF_HOUR == m].sum()), 'lost': float(lost[MONTH_OF_HOUR == m].sum()) / 1000, 'room': float(room[MONTH_OF_HOUR == m].min()), 'top': 100 * float(worst[MONTH_OF_HOUR == m].max()),
+               **({'after': 100 * float(outage.worst[MONTH_OF_HOUR == m].max() * outage.share)} if outage else {})} for m in range(12)]
+    result.table('Months', [('month', 'Month'), ('site', 'Energy of the site (GWh)', 1), ('hours', 'Hours with too little room', 0), ('lost', 'Energy beyond the room (GWh)', 2), ('room', 'Least room (MW)', 0), ('top', f'Highest loading{", all in service" if outage else ""} (%)', 1), *((('after', 'after an outage (%)', 1),) if outage else ())], months)
 
     system, missing = v.system, v.missing
     curtailed = float(((1 - v.used) * (v.wind_mw * v.wind + v.solar_mw * v.solar)).sum())
     own = [c for c in v.own if c in ('load', 'wind', 'solar', 'site_load_mw', 'site_generation_mw') or c.startswith('load:') and c in system.patterns]
     unknown = [c for c in v.own if c.startswith('load:') and c not in system.patterns]
     result.note(
-        'Method: DC power flow (active power, no losses, all voltages 1 p.u.). It says nothing about voltages or reactive power. All lines and transformers are in service: outages (N-1) are not part of this study.',
+        f'Method: DC power flow (active power, no losses, all voltages 1 p.u.). It says nothing about voltages or reactive power. {_outage_note(v)}',
+        f'Not calculated: {plural(len(outage.split) - len(outage.cut_off), "outage", "outages")} that cut a part of the network off (radial lines, for example). The site would keep its supply.' if outage and len(outage.split) > len(outage.cut_off) else '',
         f'Hourly values from your table: {", ".join(own)}. Everything else follows typical shapes, not measured data.' if own else 'Load, wind and sun follow typical shapes of a hot-summer system, not measured data. Load a table of hourly values for a real year.',
         f'The case is taken as the peak hour: {fmt(sum(system.load_mw.values()) * v.factor, 0)} MW of load at the highest value of the load profile. Rated power: wind {fmt(v.wind_mw, 0)} MW, sun {fmt(v.solar_mw, 0)} MW.',
         'The other power plants cover the rest: together down from their output in the case, up in proportion to what is left to their maximum. There are no prices in the study, so real dispatch can load lines differently.',
@@ -425,14 +460,69 @@ def _report(ctx, v):
         f'Already over the limit without the site: {plural(int((over0[v.watched] > 0).sum()), "branch", "branches")} in the whole network. {"These overloads are not counted against the site in the hours in which they exist without it." if v.only_new else "Where the site makes such an overload worse, it has no room in these hours."}' if (over0[v.watched] > 0).any() else '',
         f'No area or zone of the loads is called {", ".join(c[5:] for c in unknown)}; the diagram has {", ".join(sorted(system.known_areas)[:12]) or "none"}.' if unknown else '', v.note)
     table = io.StringIO()
-    table.write('hour,month,day,clock,site_mw,room_mw,shortfall_mw,highest_loading_percent,most_loaded,limiting_element\n')
-    names = {int(k): '"' + name(int(k)).replace('"', "'") + '"' for k in set(v.worst_row) | set(room_row)}
+    table.write('hour,month,day,clock,site_mw,room_mw,shortfall_mw,highest_loading_percent,most_loaded,limiting_element'
+                + (',room_after_outage_mw,shortfall_after_outage_mw,limiting_outage,limiting_element_after_outage,highest_loading_after_outage_percent,worst_outage,most_loaded_after_outage' if outage else '') + '\n')
+    quoted = lambda text: '"' + text.replace('"', "'") + '"'  # noqa: E731
+    names = {int(k): quoted(name(int(k))) for k in set(v.worst_row) | set(room_row)}
+    after = {-1: ','}
+    for number in set(outage.worst_id.tolist()) | set(outage.room_id.tolist()) if outage else ():
+        if number >= 0:
+            m, o = pair(number)
+            after[number] = f'{quoted(lost_name(o))},{quoted(name(int(v.watched[m])))}'
     for h in range(HOURS):
         m = int(MONTH_OF_HOUR[h])
-        table.write(f'{h + 1},{m + 1},{h // 24 - int(MONTH_START[m]) + 1},{h % 24},{sign * site[h]:.2f},{room[h]:.2f},{lost[h]:.2f},{100 * worst[h]:.2f},{names[int(v.worst_row[h])]},{names[int(room_row[h])]}\n')
+        table.write(f'{h + 1},{m + 1},{h // 24 - int(MONTH_START[m]) + 1},{h % 24},{sign * site[h]:.2f},{intact[h]:.2f},{max(wanted[h] - intact[h], 0):.2f},{100 * worst[h]:.2f},{names[int(v.worst_row[h])]},{names[int(room_row[h])]}'
+                    + (f',{room[h]:.2f},{lost[h]:.2f},{after[int(outage.room_id[h])]},{100 * outage.worst[h] * outage.share:.2f},{after[int(outage.worst_id[h])]}' if outage else '') + '\n')
     result.file('site-8760-hours.csv', '\ufeff' + table.getvalue(), 'text/csv')
     result.overlay(ctx.ref('bus', bus), f'Site {size}: {int(limited.sum()):,} h limited', 'bad' if limited.any() else 'good')
+    if outage:
+        rows, ranked = _after_outage(v, ctx, name, lost_name, pair)
     for row, k in zip(rows[:12], ranked):
         table_name, i, _w = network.element[k]
-        result.overlay(ctx.ref(table_name, i), f'max {row["top1"]:.0f} %, {row["h1"]:,} h over', 'bad' if row['h1'] else 'info')
-    return result.done(seconds=v.seconds, hours=HOURS, limited_hours=int(limited.sum()), firm_mw=firm, shortfall_mwh=energy, buses=len(net.bus))
+        result.overlay(ctx.ref(table_name, i), f'max {row["top1"]:.0f} %{" after an outage" if outage else ""}, {row["h1"]:,} h over', 'bad' if row['h1'] else 'info')
+    return result.done(seconds=v.seconds, hours=HOURS, limited_hours=int(limited.sum()), firm_mw=firm, shortfall_mwh=energy, buses=len(net.bus), limited_hours_all_in_service=intact_hours)
+
+
+def _outage_note(v):
+    outage = v.outage
+    if not outage:
+        return 'All lines and transformers are in service: outages (N-1) are not part of this calculation. Tick them in the window to include them.'
+    count = len(outage.outages) - len(outage.split)
+    return (f'Every hour is calculated with everything in service and with each of {count:,} lines and transformers of {fmt(v.lowest_kv, 1)} kV or more out of service, one at a time (N-1). '
+            f'The power plants do not change their output after an outage. Outages of power plants, busbars and double circuits are not included. Loading allowed after an outage: {fmt(100 * outage.share, 0)} % of the rating.')
+
+
+def _outage_tables(ctx, v, result, room, limited, name, lost_name, pair):
+    outage, network = v.outage, v.network
+    numbers, hours = np.unique(outage.room_id[limited], return_counts=True)
+    found = []
+    for number, count in sorted(zip(numbers.tolist(), hours.tolist()), key=lambda x: -x[1])[:100]:
+        mine = np.flatnonzero(limited & (outage.room_id == number))
+        h = int(mine[np.argmin(room[mine])])
+        if number >= 0:
+            m, o = pair(number)
+            k, lost = int(v.watched[m]), lost_name(o)
+        else:
+            k, lost = int(v.room[outage.sign][1][h]), 'none (all in service)' if len(set(v.room[outage.sign][1][mine])) == 1 else 'none (all in service), several elements'
+        found.append({'outage': lost, 'name': name(k), 'hours': count, 'room': float(room[h]), 'when': when(h), **ctx.row_ref(*network.element[k][:2]), '_tone': 'bad'})
+    if found:
+        result.table('Outages that limit the site', [('outage', 'Out of service'), ('name', 'Overloaded without a limit on the site'), ('hours', 'Hours in which this limits the site', 0), ('room', 'Least room (MW)', 0), ('when', 'Hour of the least room')], found,
+                     f'What sets the limit in the {int(limited.sum()):,} hours in which the site gets less than it needs{"; the first 100 of " + format(len(numbers), ",") if len(numbers) > 100 else ""}.')
+    rows, _branches = _after_outage(v, ctx, name, lost_name, pair)
+    if rows:
+        more = int((outage.top_id >= 0).sum())
+        result.table('Lines and transformers after an outage', [('name', 'Element'), ('kv', 'kV', 1), ('mw', 'Limit (MW)', 0), ('outage', 'Worst outage'), ('top0', 'Highest loading without the site (%)', 1), ('top1', 'with the site (%)', 1),
+                                                                ('h0', 'Hours over the limit without', 0), ('h1', 'with the site', 0), ('when', 'Worst hour')], rows,
+                     f'Hours in which at least one outage would load the element beyond {fmt(100 * outage.share, 0)} % of its rating{"; the first 100 of " + format(more, ",") + " are listed" if more > 100 else ""}. Only outages after which it carries {fmt(100 * v.cutoff, 1)} % or more of the site\'s power count.')
+
+
+def _after_outage(v, ctx, name, lost_name, pair):
+    """Rows of the 100 most loaded branches after an outage, and the branches."""
+    outage, network = v.outage, v.network
+    rows, branches = [], []
+    for m in sorted(np.flatnonzero(outage.top_id >= 0), key=lambda m: (-int(outage.hours_over1[m]), -outage.top1[m]))[:100]:
+        k = int(v.watched[m])
+        branches.append(k)
+        rows.append({'name': name(k), 'kv': float(v.voltage[k]), 'mw': float(outage.limit[m]), 'outage': lost_name(pair(outage.top_id[m])[1]), 'top0': 100 * float(outage.top0[m] * outage.share), 'top1': 100 * float(outage.top1[m] * outage.share),
+                     'h0': int(outage.hours_over0[m]), 'h1': int(outage.hours_over1[m]), 'when': when(int(outage.top_hour[m])), **ctx.row_ref(*network.element[k][:2]), **({'_tone': 'bad'} if outage.hours_over1[m] else {})})
+    return rows, branches
